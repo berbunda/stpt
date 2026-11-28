@@ -41,6 +41,12 @@ pub const AUTH_RESULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// File name of the user key in the Client configuration directory.
 pub const USER_KEY_FILE: &str = "id_ed25519";
 
+pub fn user_key_path(identity: Option<std::path::PathBuf>) -> Result<std::path::PathBuf, Error> {
+    identity
+        .or_else(|| config::client_dir().map(|dir| dir.join(USER_KEY_FILE)))
+        .ok_or(Error::NoClientDirectory)
+}
+
 pub fn run(command: ClientCommand, common: &Common) -> Result<ExitCode, Error> {
     let (config, path) =
         config::load::<ClientConfig>(common.config.as_deref(), config::client_path())?;
@@ -121,12 +127,7 @@ pub fn run(command: ClientCommand, common: &Common) -> Result<ExitCode, Error> {
         } => (remote, Action::Terminate { session, force }),
     };
     let mut store = trust_store()?;
-    let key_path = match &remote.identity {
-        Some(path) => path.clone(),
-        None => config::client_dir()
-            .ok_or(Error::NoTrustStore)?
-            .join(USER_KEY_FILE),
-    };
+    let key_path = user_key_path(remote.identity.clone())?;
     let key = load_user_key(&key_path)?;
     let runtime = quic::runtime()?;
     let _guard = runtime.enter();
@@ -2359,10 +2360,7 @@ mod tests {
         assert!(matches!(err, Error::NoUserKey(_)));
         let text = err.to_string();
         assert!(
-            text.contains(&format!(
-                "openssl genpkey -algorithm ed25519 -out {}",
-                path.display()
-            )),
+            text.contains(&format!("stpt keygen -i \"{}\"", path.display())),
             "{text}"
         );
     }

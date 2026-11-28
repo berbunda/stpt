@@ -154,6 +154,13 @@ pub struct UserKey {
 }
 
 impl UserKey {
+    pub fn create(path: &Path) -> Result<Self, KeyFileError> {
+        let der = identity::create_private_key(path)?;
+        let pair =
+            Ed25519KeyPair::from_pkcs8(der.secret_pkcs8_der()).expect("generated Ed25519 key");
+        Ok(Self { pair })
+    }
+
     /// Reads a PEM PKCS#8 Ed25519 private key, e.g. one written by
     /// `openssl genpkey -algorithm ed25519`; on Unix accessible by its owner only.
     pub fn load(path: &Path) -> Result<Self, KeyFileError> {

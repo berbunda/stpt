@@ -75,8 +75,8 @@ Tier RG full scenario review completed ✅ 2026-11-25, program 0.5.0-1. [Evidenc
 Tier RH acceptance scenarios, platform evidence and coverage limits are in [RH_REVIEW.md](RH_REVIEW.md).
 
 # 9	Tier RI — Authentication / Identity
-- [ ] RI001  `stpt keygen`, user key storage ← PB008 ➕ 2026-10-13
-- [ ] RI002  authorized keys and labels ← PI001 ➕ 2026-10-13
+- [x] RI001  `stpt keygen`, user key storage ← PB008 ➕ 2026-10-13 ✅ 2026-11-28
+- [x] RI002  authorized keys and labels ← PI001 ➕ 2026-10-13 ✅ 2026-11-28
 - [ ] RI003  per-key restrictions ← PI002 ➕ 2026-10-13
 - [ ] RI004  Server key rotation ← PI003 ➕ 2026-10-13
 - [ ] RI005  hardware keys ← PI004 ➕ 2026-10-13

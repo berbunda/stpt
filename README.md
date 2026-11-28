@@ -153,7 +153,7 @@ Three different texts appear around keys. Do not mix them up.
 <details>
 <summary>What each one looks like and where it is</summary>
 
-**Private key** — a file of three lines. Secret: it never leaves its machine; never copy, send or paste it anywhere (also not into `--fingerprint`). Files: `/etc/stpt/server_key` on the Server, `id_ed25519` on the Client.
+**Private key** — a PEM PKCS#8 file. Secret: it never leaves its machine; never copy, send or paste it anywhere (also not into `--fingerprint`). Files: `/etc/stpt/server_key` on the Server, `id_ed25519` on the Client.
 ```
 -----BEGIN PRIVATE KEY-----
 MC4CAQAwBQYDK2VwBCIE…
@@ -213,19 +213,14 @@ The Client remembers the key of every Server it trusts, in `known_servers` next 
 </details>
 
 # User key
-You log in with a key, as with ssh keys; there are no passwords. Create the key once on the Client with OpenSSL (create the `stpt` directory first if it does not exist yet):
-
-| Client | Command |
-|---|---|
-| Linux | `openssl genpkey -algorithm ed25519 -out ~/.config/stpt/id_ed25519 && chmod 600 ~/.config/stpt/id_ed25519` |
-| Windows | `openssl genpkey -algorithm ed25519 -out %APPDATA%\stpt\id_ed25519` |
+On Linux or Windows, run `stpt keygen --label "alice laptop"` on the Client. It creates an Ed25519 private key at `id_ed25519` in the Client configuration directory and prints one public line for the Server administrator. The label is optional. To select a new path, use `stpt keygen -i PATH`. An existing file is never overwritten. Existing OpenSSL Ed25519 PEM PKCS#8 keys also work.
 
 `-i PATH` uses another key file. On Linux the key file must be readable by you only. Windows key files must have a trusted owner and a DACL that prevents ordinary other users from reading or changing them; SYSTEM and Administrators are trusted.
 
 <details>
 <summary>Allowing a key to log in to an Account</summary>
 
-The administrator of the Server decides which keys may log in to which Account (an operating system account on the Server). Show your public key with `openssl pkey -in ~/.config/stpt/id_ed25519 -pubout` and give its second line (it starts with `MCowBQYDK2VwAyEA`) to the administrator; the Client also prints that line when the Server refuses the key.
+The administrator of the Server decides which keys may log in to which Account (an operating system account on the Server). Give the administrator the public line printed by `stpt keygen`. For an existing key, show your public key with `openssl pkey -in ~/.config/stpt/id_ed25519 -pubout` and give its second line (it starts with `MCowBQYDK2VwAyEA`) to the administrator; the Client also prints that line when the Server refuses the key.
 
 On the Server, the keys of the Account `alice` are in `/etc/stpt/authorized_keys/alice`, one per line, optionally followed by a label:
 ```

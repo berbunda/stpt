@@ -106,6 +106,44 @@ impl Setup {
         exe
     }
 }
+#[test]
+fn keygen_to_authenticated_exec() {
+    let setup = Setup::new("win-keygen-login");
+    let home = dir("win-generated-identity");
+    let generate = || stpt_in(&home, &["keygen", "--label", "рабочий ключ"]);
+    let result = generate();
+    assert!(result.status.success(), "{}", stderr(&result));
+    let public = stdout(&result);
+    assert_eq!(public.lines().count(), 1);
+    assert!(public.ends_with(" рабочий ключ"));
+    assert!(!generate().status.success());
+
+    let login = || {
+        stpt_in(
+            &home,
+            &[
+                "exec",
+                &setup.destination,
+                "--fingerprint",
+                &setup.fp,
+                "--",
+                "cmd.exe",
+                "/d",
+                "/c",
+                "echo generated-key-login",
+            ],
+        )
+    };
+    assert!(stderr(&login()).contains("did not accept the key"));
+    let file = Path::new(&setup.config)
+        .with_file_name("authorized_keys")
+        .join(&setup.account);
+    std::fs::write(file, result.stdout).unwrap();
+    let out = login();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "generated-key-login");
+}
+
 struct Raw {
     endpoint: quinn::Endpoint,
     connection: quinn::Connection,

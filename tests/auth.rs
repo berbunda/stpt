@@ -2,14 +2,30 @@
 
 mod common;
 
+#[test]
+fn keygen_validates_label_before_creating_custom_identity() {
+    use common::{dir, stderr, stdout, stpt_in};
+    let home = dir("auth-keygen-custom");
+    let path = home.join("custom identity");
+    let identity = path.to_str().unwrap();
+    for bad in ["", " padded", "bad\nline", &"я".repeat(33)] {
+        let out = stpt_in(&home, &["keygen", "-i", identity, "--label", bad]);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(!path.exists());
+    }
+    let out = stpt_in(&home, &["keygen", "-i", identity]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).len(), 60);
+    assert!(path.is_file());
+    assert!(!home.join("stpt/id_ed25519").exists());
+}
+
 #[cfg(unix)]
 mod server {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
-    use super::common::{
-        RunningServer, TEST_USER_KEY_LINE, dir, server_config, stderr, stdout, stpt_in, user_key,
-    };
+    use super::common::{RunningServer, dir, server_config, stderr, stdout, stpt_in};
 
     /// The Account the tests run as: it exists on this system.
     fn account() -> String {
@@ -37,10 +53,15 @@ mod server {
         // No user key: the Client says how to create one, before it connects.
         let err = stderr(&login());
         assert!(err.starts_with("stpt: no user key at "), "{err}");
-        assert!(err.contains("openssl genpkey -algorithm ed25519"), "{err}");
+        assert!(err.contains("stpt keygen"), "{err}");
 
         // A key the Server does not know: refused, with the line to add.
-        let key = user_key(&home);
+        let generated = stpt_in(&home, &["keygen", "--label", "test key"]);
+        assert!(generated.status.success(), "{}", stderr(&generated));
+        let line = stdout(&generated);
+        let encoded = line.strip_suffix(" test key").unwrap();
+        let key = home.join("stpt/id_ed25519");
+        assert!(!stpt_in(&home, &["keygen"]).status.success());
         let err = stderr(&login());
         assert!(
             err.starts_with("stpt: the Server did not accept the key SHA256:"),
@@ -50,12 +71,12 @@ mod server {
             err.contains(&format!("for the Account {account}\n")),
             "{err}"
         );
-        assert!(err.ends_with(TEST_USER_KEY_LINE), "{err}");
+        assert!(err.ends_with(encoded), "{err}");
 
         // The administrator authorizes the key: the Connection is Authenticated.
         let keys = Path::new(&config).with_file_name("authorized_keys");
         let file = keys.join(&account);
-        std::fs::write(&file, format!("{TEST_USER_KEY_LINE} test key\n")).unwrap();
+        std::fs::write(&file, &generated.stdout).unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         let out = login();
         assert!(out.status.success(), "{}", stderr(&out));

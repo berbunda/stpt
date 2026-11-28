@@ -90,6 +90,15 @@ pub enum Command {
         #[arg(long)]
         server_pid: u32,
     },
+    /// Create a private Ed25519 user key and print its authorized keys line
+    Keygen {
+        /// New private key path (defaults to the Client's usual identity)
+        #[arg(short = 'i', long, value_name = "PATH")]
+        identity: Option<PathBuf>,
+        /// Optional label for the public key
+        #[arg(long, value_parser = crate::authorized::validate_label)]
+        label: Option<String>,
+    },
     /// Review Client file requests in this trusted local terminal
     Consent,
     /// Request access to Client files from inside the current Session
@@ -356,6 +365,19 @@ pub fn run(cli: Cli) -> Result<ExitCode, Error> {
         #[cfg(windows)]
         Command::HistoryCollector { server_pid } => {
             crate::audit::windows::history_collector(server_pid).map_err(Error::Audit)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Keygen { identity, label } => {
+            use std::io::Write;
+            let path = client::user_key_path(identity)?;
+            let key = crate::auth::UserKey::create(&path).map_err(Error::UserKey)?;
+            let public = key.public_key().to_base64();
+            let mut out = std::io::stdout().lock();
+            match label {
+                Some(label) => writeln!(out, "{public} {label}"),
+                None => writeln!(out, "{public}"),
+            }
+            .map_err(Error::Terminal)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Consent => crate::consent::run().map_err(Error::SessionLocal),

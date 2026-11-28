@@ -21,6 +21,16 @@ use crate::identity::{Fingerprint, PublicKey};
 /// Maximum length of a key label in bytes (§15.10).
 const MAX_LABEL_LEN: usize = 64;
 
+pub fn validate_label(label: &str) -> Result<String, &'static str> {
+    if label.is_empty() || label.len() > MAX_LABEL_LEN {
+        return Err("label must be 1 to 64 bytes");
+    }
+    if label.chars().any(char::is_control) || label.trim() != label {
+        return Err("label contains a control character or surrounding whitespace");
+    }
+    Ok(label.to_owned())
+}
+
 /// Operating system Accounts.
 pub trait Accounts: Send + Sync {
     fn exists(&self, name: &str) -> bool;
@@ -231,11 +241,7 @@ fn parse(text: &str) -> Result<Vec<AuthorizedKey>, (usize, &'static str)> {
             .ok_or_else(|| error("not the base64 of an Ed25519 public key"))?;
         let label = match label {
             "" => None,
-            l if l.len() > MAX_LABEL_LEN => return Err(error("label longer than 64 bytes")),
-            l if l.chars().any(char::is_control) => {
-                return Err(error("label contains a control character"));
-            }
-            l => Some(l.to_owned()),
+            l => Some(validate_label(l).map_err(error)?),
         };
         keys.push(AuthorizedKey { key, label });
     }
@@ -338,7 +344,8 @@ mod tests {
         let dir = temp_dir("decide");
         let user = UserKey::generate();
         let other = UserKey::generate();
-        keys_file(&dir, "alice", &line(&user, "laptop"));
+        let entries = line(&user, "laptop") + &line(&user, "later label");
+        keys_file(&dir, "alice", &entries);
         keys_file(&dir, "ghost", &line(&user, ""));
         let authorizer = Authorizer::new(dir.clone(), Box::new(These(&["alice", "bob"])));
         let exporter = [3u8; 32];

@@ -31,6 +31,7 @@ pub enum Error {
     Trust(trust::Error),
     /// No directory for the trust store: the user's directory is unknown.
     NoTrustStore,
+    NoClientDirectory,
     NoTrustEntry(Address),
     Resolve {
         address: Address,
@@ -118,6 +119,9 @@ impl fmt::Display for Error {
             } else {
                 "trust store: neither XDG_CONFIG_HOME nor HOME is set"
             }),
+            Self::NoClientDirectory => {
+                f.write_str("cannot locate Client configuration directory; specify -i PATH")
+            }
             Self::NoTrustEntry(address) => write!(f, "trust store: no entry for {address}"),
             Self::Resolve { address, source } => write!(f, "{}: {source}", address.host),
             Self::KeyNotKnown { address, presented } => write!(
@@ -158,13 +162,8 @@ impl fmt::Display for Error {
             Self::NoUserKey(path) => write!(
                 f,
                 "no user key at {path}\n\
-                 Create one with: openssl genpkey -algorithm ed25519 -out {path}{chmod}",
-                path = path.display(),
-                chmod = if cfg!(unix) {
-                    format!(" && chmod 600 {}", path.display())
-                } else {
-                    String::new()
-                }
+                 Create one with: stpt keygen -i \"{path}\"",
+                path = path.display()
             ),
             Self::UserKey(e) => write!(f, "user key: {e}"),
             Self::AuthRejected {

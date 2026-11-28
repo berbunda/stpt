@@ -136,8 +136,8 @@ impl ServerKey {
     pub fn load_or_create(path: &Path) -> Result<(Self, bool), KeyFileError> {
         match load(path) {
             Err(KeyFileError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
-                match create(path) {
-                    Ok(key) => Ok((key, true)),
+                match create_private_key(path) {
+                    Ok(der) => Ok((Self::from_pkcs8(der).expect("generated Ed25519 key"), true)),
                     // Another Server process created it meanwhile.
                     Err(KeyFileError::Io { source, .. })
                         if source.kind() == io::ErrorKind::AlreadyExists =>
@@ -240,7 +240,7 @@ fn check_permissions(file: &File, path: &Path) -> Result<(), KeyFileError> {
 
 /// Creates the key file with a new key, readable by its owner only; never replaces
 /// an existing file.
-fn create(path: &Path) -> Result<ServerKey, KeyFileError> {
+pub fn create_private_key(path: &Path) -> Result<PrivatePkcs8KeyDer<'static>, KeyFileError> {
     let io_error = |source| KeyFileError::Io {
         path: path.to_owned(),
         source,
@@ -264,7 +264,7 @@ fn create(path: &Path) -> Result<ServerKey, KeyFileError> {
     let mut file = crate::windows_security::create_private(path).map_err(io_error)?;
     file.write_all(pem.as_bytes()).map_err(io_error)?;
     file.sync_all().map_err(io_error)?;
-    Ok(ServerKey::from_pkcs8(der).expect("generated Ed25519 key is valid"))
+    Ok(der)
 }
 
 /// PEM encoding of a PKCS#8 private key (RFC 7468).
