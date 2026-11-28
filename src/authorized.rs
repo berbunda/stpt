@@ -31,6 +31,60 @@ pub fn validate_label(label: &str) -> Result<String, &'static str> {
     Ok(label.to_owned())
 }
 
+#[derive(Clone, Copy)]
+pub enum Right {
+    Create,
+    Attach,
+    List,
+    Manage,
+    History,
+    Files,
+    ClientFiles,
+    Forward,
+}
+
+/// Legacy entries are unrestricted, including for future rights. An explicit
+/// allowlist grants only the named operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rights {
+    Unrestricted,
+    Allow(u16),
+}
+
+impl Rights {
+    pub fn permits(self, right: Right) -> bool {
+        match self {
+            Self::Unrestricted => true,
+            Self::Allow(bits) => bits & (1 << right as u8) != 0,
+        }
+    }
+
+    fn parse(names: &str) -> Result<Self, &'static str> {
+        let mut bits = 0;
+        if names != "none" {
+            for name in names.split(',') {
+                let right = match name {
+                    "create" => Right::Create,
+                    "attach" => Right::Attach,
+                    "list" => Right::List,
+                    "manage" => Right::Manage,
+                    "history" => Right::History,
+                    "files" => Right::Files,
+                    "client-files" => Right::ClientFiles,
+                    "forward" => Right::Forward,
+                    _ => return Err("unknown or empty key right"),
+                };
+                let bit = 1 << right as u8;
+                if bits & bit != 0 {
+                    return Err("duplicate key right");
+                }
+                bits |= bit;
+            }
+        }
+        Ok(Self::Allow(bits))
+    }
+}
+
 /// Operating system Accounts.
 pub trait Accounts: Send + Sync {
     fn exists(&self, name: &str) -> bool;
@@ -55,6 +109,7 @@ impl Accounts for SystemAccounts {
 /// Result of a successful user authentication: the Authentication Context (§1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Accepted {
+    pub rights: Rights,
     pub account: String,
     /// The raw Ed25519 public key that authenticated.
     pub key: [u8; 32],
@@ -76,6 +131,7 @@ pub struct Authorizer {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AuthorizedKey {
+    rights: Rights,
     key: [u8; 32],
     label: Option<String>,
 }
@@ -98,6 +154,7 @@ impl Authorizer {
             .and_then(|keys| keys.iter().find(|k| k.key == request.key));
         match (signature, account, &keys, entry) {
             (true, true, Ok(_), Some(entry)) => Ok(Accepted {
+                rights: entry.rights,
                 account: request.account.clone(),
                 key: request.key,
                 fingerprint: ed25519_spki(&request.key).fingerprint(),
@@ -225,12 +282,22 @@ fn check_owner_and_mode(_meta: &fs::Metadata, path: &Path) -> Result<(), KeysErr
 /// Parses an authorized keys file; an invalid line invalidates the whole file.
 fn parse(text: &str) -> Result<Vec<AuthorizedKey>, (usize, &'static str)> {
     let mut keys = Vec::new();
+    let mut seen = std::collections::HashMap::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let error = |reason| (n + 1, reason);
+        let (rights, line) = match line.strip_prefix("allow=") {
+            Some(rest) => {
+                let (names, key_line) = rest
+                    .split_once(char::is_whitespace)
+                    .ok_or_else(|| error("missing key after allowlist"))?;
+                (Rights::parse(names).map_err(error)?, key_line.trim_start())
+            }
+            None => (Rights::Unrestricted, line),
+        };
         let (encoded, label) = match line.split_once(char::is_whitespace) {
             Some((key, label)) => (key, label.trim()),
             None => (line, ""),
@@ -243,7 +310,12 @@ fn parse(text: &str) -> Result<Vec<AuthorizedKey>, (usize, &'static str)> {
             "" => None,
             l => Some(validate_label(l).map_err(error)?),
         };
-        keys.push(AuthorizedKey { key, label });
+        if let Some(previous) = seen.insert(key, rights)
+            && (previous != Rights::Unrestricted || rights != Rights::Unrestricted)
+        {
+            return Err(error("duplicate restricted key"));
+        }
+        keys.push(AuthorizedKey { key, label, rights });
     }
     Ok(keys)
 }
@@ -318,6 +390,40 @@ mod tests {
             assert_eq!(parse(&text).unwrap_err().0, n, "{text}");
         }
         assert!(parse(&line(&a, &"y".repeat(64))).is_ok());
+    }
+
+    #[test]
+    fn restricted_key_syntax() {
+        let k = UserKey::generate().public_key().to_base64();
+        let entry = |names: &str| format!("allow={names} {k} laptop");
+        for invalid in [
+            "",
+            "new",
+            "list,list",
+            "List",
+            "none,list",
+            "list,",
+            ",list",
+        ] {
+            assert!(parse(&entry(invalid)).is_err());
+        }
+        let restricted = entry("files,list");
+        for text in [
+            format!("{restricted}\n{k}"),
+            format!("{k}\n{restricted}"),
+            format!("{restricted}\n{restricted}"),
+        ] {
+            assert!(parse(&text).is_err());
+        }
+        assert!(
+            parse(&format!("{k} allow=none")).unwrap()[0]
+                .rights
+                .permits(Right::Forward)
+        );
+        let rights = parse(&restricted).unwrap()[0].rights;
+        assert!(rights.permits(Right::Files) && rights.permits(Right::List));
+        assert!(!rights.permits(Right::Forward));
+        assert_eq!(parse(&entry("none")).unwrap()[0].rights, Rights::Allow(0));
     }
 
     #[test]

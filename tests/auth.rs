@@ -81,6 +81,44 @@ mod server {
         let out = login();
         assert!(out.status.success(), "{}", stderr(&out));
 
+        // Two generated identities, one real Account. Listing remains available
+        // to the observer while only the original identity can run a process.
+        let observer = dir("auth-observer");
+        let generated_observer = stpt_in(&observer, &["keygen", "--label", "observer"]);
+        assert!(generated_observer.status.success());
+        std::fs::write(
+            &file,
+            format!("{line}\nallow=list {}\n", stdout(&generated_observer)),
+        )
+        .unwrap();
+        let args = [
+            "exec",
+            &dest,
+            "--fingerprint",
+            &fingerprint,
+            "--no-shell",
+            "/usr/bin/id",
+            "-un",
+        ];
+        let refused = stpt_in(&observer, &args);
+        assert!(!refused.status.success());
+        assert!(
+            stderr(&refused).contains("CHANNEL_REJECTED"),
+            "{}",
+            stderr(&refused)
+        );
+        let allowed = stpt_in(&home, &args);
+        assert!(allowed.status.success(), "{}", stderr(&allowed));
+        assert_eq!(stdout(&allowed), account);
+        assert!(
+            stpt_in(
+                &observer,
+                &["sessions", &dest, "--fingerprint", &fingerprint]
+            )
+            .status
+            .success()
+        );
+
         // A file others may change is ignored.
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
         assert!(stderr(&login()).starts_with("stpt: the Server did not accept the key"));

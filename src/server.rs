@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::auth::{self, AuthRequest};
-use crate::authorized::{Accepted, Authorizer, KeyInfo, SystemAccounts};
+use crate::authorized::{Accepted, Authorizer, KeyInfo, Right, Rights, SystemAccounts};
 use crate::cli::Common;
 use crate::config::{self, ServerConfig};
 use crate::control::{self, Sender, State};
@@ -413,7 +413,9 @@ async fn serve_connection(
         crate::forwarding::selected(&answer.capabilities).map_or(0, |s| (s.rules + s.flows) as u32);
     connection
         .set_max_concurrent_bi_streams(VarInt::from_u32(1 + MAX_CHANNELS + forwarding_streams));
+    let rights = accepted.rights;
     let context = ChannelContext {
+        rights,
         audit: audit.clone(),
         ordinary: Arc::new(tokio::sync::Semaphore::new(MAX_CHANNELS as usize)),
         forwarding: crate::forwarding::selected(&answer.capabilities).map(|selection| {
@@ -436,8 +438,9 @@ async fn serve_connection(
             state
         }),
         #[cfg(target_os = "linux")]
-        mount: crate::hello::mount(&answer.capabilities),
+        mount: rights.permits(Right::ClientFiles) && crate::hello::mount(&answer.capabilities),
         reverse: crate::hello::reverse_limit(&answer.capabilities)
+            .filter(|_| rights.permits(Right::ClientFiles))
             .map(|_| std::sync::Arc::new(tokio::sync::Semaphore::new(1))),
         file_workers: shared.file_workers.clone(),
         file_resume: shared.file_resume.clone(),
@@ -519,18 +522,25 @@ async fn serve_connection(
             }
             outstanding.len() < MAX_OUTSTANDING && outstanding.insert(id)
         };
-        if !admitted {
-            let (actor, event) = crate::requests::audit_context(&request, &context);
-            actor.event(
-                crate::audit::reference(),
-                event,
-                "refused",
-                Code::LimitExceeded as u64,
-            );
+        let (right, event) = match &request {
+            crate::requests::Request::History { .. } => (Right::History, "history.read"),
+            crate::requests::Request::List { .. } => (Right::List, "session.list"),
+            crate::requests::Request::Terminate { .. } => (Right::Manage, "session.terminate"),
+            crate::requests::Request::Detach { .. } => (Right::Manage, "session.detach"),
+        };
+        let refusal = if !admitted {
+            Some(Code::LimitExceeded)
+        } else if !rights.permits(right) {
+            Some(Code::ChannelRejected)
+        } else {
+            None
+        };
+        if let Some(code) = refusal {
+            audit.event(crate::audit::reference(), event, "refused", code as u64);
             let _ = results
                 .send((
-                    None,
-                    Reply::Ordinary(control::request_result(id, Code::LimitExceeded)),
+                    admitted.then_some(id),
+                    Reply::Ordinary(control::request_result(id, code)),
                 ))
                 .await;
             continue;
@@ -634,6 +644,7 @@ async fn authenticate(
 /// What the Channels of an Authenticated Connection need to know.
 #[derive(Clone)]
 struct ChannelContext {
+    rights: Rights,
     audit: crate::audit::Context,
     ordinary: Arc<tokio::sync::Semaphore>,
     forwarding: Option<Arc<crate::forwarding::runtime::State>>,
@@ -688,6 +699,30 @@ async fn open_channel(
             return;
         }
     };
+    if let Ok(Some(message)) = &opening {
+        let gated = match control::channel_kind(message) {
+            Ok(crate::files::KIND) if context.files.is_some() => Some((Right::Files, "file.open")),
+            Ok(crate::forwarding::RULE | crate::forwarding::FLOW)
+                if context.forwarding.is_some() =>
+            {
+                Some((Right::Forward, "channel.open"))
+            }
+            _ => None,
+        };
+        if let Some((right, event)) = gated
+            && !context.rights.permits(right)
+        {
+            context.audit.event(
+                crate::audit::reference(),
+                event,
+                "refused",
+                Code::ChannelRejected as u64,
+            );
+            let _ = send.reset(Code::ChannelRejected.varint());
+            let _ = recv.stop(Code::ChannelRejected.varint());
+            return;
+        }
+    }
     let _ordinary = match &opening {
         Ok(Some(m))
             if !matches!(
@@ -753,6 +788,7 @@ async fn open_channel(
             },
             Ok(control::TERMINAL) => {
                 let channel = crate::attachment::Channel {
+                    rights: context.rights,
                     audit: context.audit,
                     #[cfg(target_os = "linux")]
                     mount: context.mount,
@@ -1142,6 +1178,77 @@ mod tests {
         for id in [7, 8, u64::MAX] {
             assert_eq!(request(&mut send, &mut recv, id).await, LIST_RESULT);
         }
+    }
+
+    #[tokio::test]
+    async fn key_rights_are_bound_to_each_authenticated_connection() {
+        let owner = Peer::start(Deadlines::default()).await;
+        let (mut owner_send, mut owner_recv) = owner.authenticated().await;
+        let key = Arc::new(UserKey::generate());
+        let entries = |allowed| {
+            format!(
+                "{} owner\nallow={} {} observer\n",
+                owner.user.public_key().to_base64(),
+                allowed,
+                key.public_key().to_base64()
+            )
+        };
+        let install = |allowed| {
+            crate::authorized::test_support::keys_file(
+                owner.keys_dir.as_ref().unwrap(),
+                &owner.account,
+                &entries(allowed),
+            )
+        };
+        install("list");
+        let observer = Peer::connect(
+            owner.addr,
+            owner.server_key.clone(),
+            key.clone(),
+            &owner.account,
+        )
+        .await;
+        let (mut send, mut recv) = observer.authenticated_files(1).await;
+        let target = crate::terminal::SessionId([8; 16]);
+        for open in [
+            channel_open(crate::files::KIND),
+            crate::terminal::Open::default().to_message(),
+            crate::terminal::Open {
+                session: Some(target),
+                ..Default::default()
+            }
+            .to_message(),
+        ] {
+            let (mut tx, mut rx) = observer.connection.open_bi().await.unwrap();
+            tx.write_all(&frame(&open.encode())).await.unwrap();
+            assert!(
+                matches!(rx.read(&mut [0;1]).await, Err(quinn::ReadError::Reset(code)) if code == Code::ChannelRejected.varint())
+            );
+        }
+        for m in [
+            crate::listing::detach_request(1, target, None),
+            crate::listing::terminate_request(2, target, true),
+        ] {
+            send.write_all(&frame(&m.encode())).await.unwrap();
+            let result = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.field(0), m.field(0));
+            assert_eq!(
+                result.field(1),
+                Some(&Value::Uint(Code::ChannelRejected as u64))
+            );
+        }
+        install("none");
+        assert_eq!(request(&mut send, &mut recv, 3).await, Code::NoError);
+        let fresh = observer.again().await;
+        let (mut tx, mut rx) = fresh.authenticated().await;
+        assert_eq!(request(&mut tx, &mut rx, 1).await, Code::ChannelRejected);
+        assert_eq!(
+            request(&mut owner_send, &mut owner_recv, 1).await,
+            Code::NoError
+        );
     }
 
     /// File Channels use the real authenticated Connection dispatcher on both OSes.

@@ -226,6 +226,10 @@ On the Server, the keys of the Account `alice` are in `/etc/stpt/authorized_keys
 ```
 MCowBQYDK2VwAyEAk9YxouLpNL+A/ZjwtDwMeKhGGVbPOnq2vhNQXSwd7Q4= alice-laptop
 ```
+To restrict one key, prefix its public line with an allowlist. For example, `allow=list MCow… observer` lets that key list Sessions and inspect their metadata. Replace `MCow…` with the complete public key printed by `stpt keygen`. Another key for the same Account may have different rights.
+
+The available rights are `create` (start a Session), `attach` (join an existing Session), `list`, `manage` (detach or terminate), `history`, `files`, `client-files` (reverse file access through this Attachment) and `forward`. Join rights with commas and no spaces. Use `allow=none` for authentication alone. Omit the prefix for the existing unrestricted behavior. Unknown rights or duplicate entries for a restricted key invalidate the entire Account file. Edits apply at the next login. Account policy, OS permissions and Client consent still apply. A key that can run arbitrary commands can use the OS privileges of the Account.
+
 Only root may change these files: the directory and the files must belong to root and must not be writable by group or others (`chmod 755` for the directory, `644` for the files), otherwise the Server ignores them. A refused login tells the Client nothing about the reason; the Server log has it.
 </details>
 

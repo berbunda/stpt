@@ -26,6 +26,7 @@ use crate::wire::{
 
 /// A terminal Channel stream with what the Server knows about its Connection.
 pub struct Channel {
+    pub rights: crate::authorized::Rights,
     pub audit: crate::audit::Context,
     #[cfg(target_os = "linux")]
     pub mount: bool,
@@ -92,11 +93,21 @@ pub async fn serve(
         }
     };
     let operation = crate::audit::reference();
-    let action = if open.session.is_none() {
-        "session.create"
+    let (right, action) = if open.session.is_none() {
+        (crate::authorized::Right::Create, "session.create")
     } else {
-        "session.attach"
+        (crate::authorized::Right::Attach, "session.attach")
     };
+    if !channel.rights.permits(right) {
+        channel
+            .audit
+            .event(operation, action, "refused", Code::ChannelRejected as u64);
+        reject(
+            &mut channel,
+            Failure::new(Code::ChannelRejected, "operation denied for this key"),
+        );
+        return Ok(());
+    }
     channel.audit.session = open
         .session
         .filter(|id| store.get(&channel.account, *id).is_some());

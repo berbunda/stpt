@@ -150,6 +150,7 @@ mod rg_review {
         let mut h = ClientHello::ours();
         if cap {
             h.capabilities.push((4, f::Selection::offer().value()));
+            h.capabilities.push((crate::history::CAP, Value::Uint(1)));
         }
         wire::write_message(&mut s, &h.to_message(), DEFAULT_MESSAGE_LIMIT)
             .await
@@ -162,6 +163,36 @@ mod rg_review {
         assert!(auth_result(&mut r).await);
         (s, r)
     }
+    #[tokio::test]
+    async fn key_can_list_but_cannot_forward_or_read_history() {
+        let p = peer().await;
+        crate::authorized::test_support::keys_file(
+            p.keys_dir.as_ref().unwrap(),
+            &p.account,
+            &format!("allow=list {} observer", p.user.public_key().to_base64()),
+        );
+        let (mut tx, mut rx) = login(&p, true).await;
+        for kind in [f::RULE, f::FLOW] {
+            let (mut send, mut recv) = p.connection.open_bi().await.unwrap();
+            wire::write_message(&mut send, &channel_open(kind), DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap();
+            assert!(
+                matches!(recv.read(&mut [0; 1]).await, Err(quinn::ReadError::Reset(code)) if code == Code::ChannelRejected.varint())
+            );
+        }
+        let history = crate::history::request(1, crate::terminal::SessionId([7; 16]), 0);
+        wire::write_message(&mut tx, &history, DEFAULT_MESSAGE_LIMIT)
+            .await
+            .unwrap();
+        let result = wire::read_message(&mut rx, DEFAULT_MESSAGE_LIMIT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, control::request_result(1, Code::ChannelRejected));
+        assert_eq!(request(&mut tx, &mut rx, 2).await, Code::NoError);
+    }
+
     async fn still_active(p: &Peer, id: u64) {
         let (mut s, mut r) = p.connection.open_bi().await.unwrap();
         let target = "127.0.0.1:9".parse::<f::Target>().unwrap();

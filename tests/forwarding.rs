@@ -349,7 +349,12 @@ fn forwarding_is_disabled_without_operator_policy() {
         .unwrap()
         .join("authorized_keys")
         .join(&account);
-    std::fs::write(keys, TEST_USER_KEY_LINE).unwrap();
+    std::fs::write(&keys, TEST_USER_KEY_LINE).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let home = dir("rg-review-disabled-home");
     let key = user_key(&home);
     let fingerprint = stdout(&stpt(&["server", "--config", &conf, "--fingerprint"]));
