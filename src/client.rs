@@ -630,6 +630,26 @@ fn trust_command(action: TrustAction) -> Result<ExitCode, Error> {
                 println!("{address} {}", key.fingerprint());
             }
         }
+        TrustAction::Rotate { address, proof } => {
+            let old = store
+                .get(&address)
+                .cloned()
+                .ok_or_else(|| Error::NoTrustEntry(address.clone()))?;
+            let new = crate::rotation::verify(&address, &old, &proof)?;
+            let addr = resolve(&address)?;
+            quic::runtime()?.block_on(async {
+                let endpoint = quic::client(addr)?;
+                let check = ServerKeyCheck::new(Expected {
+                    stored: Some(new.clone()),
+                    fingerprint: None,
+                });
+                let connection = quic::connect(&endpoint, addr, &address.host, check).await?;
+                connection.close(crate::wire::Code::NoError.varint(), b"");
+                Ok::<_, Error>(())
+            })?;
+            store.replace(&address, &old, new.clone())?;
+            println!("{address} {}", new.fingerprint());
+        }
         TrustAction::Remove { address } => {
             if !store.remove(&address)? {
                 return Err(Error::NoTrustEntry(address));
@@ -1725,6 +1745,7 @@ async fn connect(
     confirm: impl Fn(&Address, &Fingerprint) -> Result<bool, Error>,
 ) -> Result<Connection, Error> {
     let address = &remote.destination.address;
+    *store = TrustStore::load(store.path().to_owned())?;
     let endpoint = quic::client(addr)?;
     loop {
         let check = ServerKeyCheck::new(Expected {

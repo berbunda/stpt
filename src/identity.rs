@@ -181,7 +181,7 @@ fn generate_pkcs8() -> PrivatePkcs8KeyDer<'static> {
     PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec())
 }
 
-fn load(path: &Path) -> Result<ServerKey, KeyFileError> {
+pub(crate) fn load(path: &Path) -> Result<ServerKey, KeyFileError> {
     let der = read_private_key(path)?;
     ServerKey::from_pkcs8(der).map_err(|reason| KeyFileError::Format {
         path: path.to_owned(),

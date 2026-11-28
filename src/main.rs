@@ -48,6 +48,7 @@ mod pty;
 mod quic;
 mod requests;
 mod reverse;
+mod rotation;
 mod server;
 mod session;
 mod session_local;

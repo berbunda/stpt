@@ -117,9 +117,10 @@ PROTOCOL.md §9.
   - Stored key or fingerprint known: the presented key must equal the stored key and match the fingerprint, whichever is given. A key verified by `--fingerprint` for an address without entry is stored.
   - First contact (neither): the handshake is aborted, the Client shows the fingerprint and asks; only `yes` (any case) confirms. After a confirmation the key is stored and the Client connects again expecting exactly that key. No Server deadline (CLIENT_HELLO 10 s, RB004) runs while the user reads the fingerprint, and the second handshake proves that the Server holds the key.
   - Asking needs a terminal on standard input and standard error; otherwise the Client ends with the fingerprint and the advice to use `--fingerprint`.
-  - Changed key or fingerprint mismatch: the Client ends with both fingerprints in full; for a changed key it names `stpt trust remove HOST:PORT`, which is the only way to replace an entry (no prompt offers to accept the new key).
+  - Changed key or fingerprint mismatch: the Client ends with both fingerprints in full; for a changed key it names `stpt trust remove HOST:PORT`, for independent recovery and names the signed rotation command. The prompt never offers to accept a changed key.
 - The host is resolved with the system resolver; only the first address is used for now.
-- Not yet: key rotation (PI003/RI004), hashing of host names in the trust store, system-wide trust store.
+- Planned rotation (PI003/RI004, protocol §9.4): `rotation-proof` signs the canonical address and both raw Ed25519 keys. The Client verifies the signature using its existing pin and performs a separate QUIC/TLS handshake pinned to the successor before writing any trust change. All writers lock a stable sibling file, reload current entries and replace the store by rename. Rotation checks that the predecessor still matches. Reconnect reloads the store.
+- Not yet: hashing of host names in the trust store, system-wide trust store.
 
 # 8	Messages and HELLO
 PROTOCOL.md §7, §8.1, §10, §11, §13.

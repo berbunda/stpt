@@ -90,6 +90,17 @@ pub enum Command {
         #[arg(long)]
         server_pid: u32,
     },
+    /// Sign a planned Server key transition and print its public proof
+    RotationProof {
+        #[arg(value_name = "HOST[:PORT]")]
+        address: Address,
+        /// Existing predecessor private key
+        #[arg(long)]
+        old_key: PathBuf,
+        /// Fresh successor private key
+        #[arg(long)]
+        new_key: PathBuf,
+    },
     /// Create a private Ed25519 user key and print its authorized keys line
     Keygen {
         /// New private key path (defaults to the Client's usual identity)
@@ -332,6 +343,13 @@ pub enum TrustAction {
     /// List the trusted Server keys
     List,
 
+    /// Verify a signed transition and the live successor before replacing the saved key
+    Rotate {
+        #[arg(value_name = "HOST[:PORT]")]
+        address: Address,
+        /// Public Base64 token printed by rotation-proof
+        proof: String,
+    },
     /// Remove the trusted key of a Server
     Remove {
         /// Server address [default port: 843]
@@ -365,6 +383,16 @@ pub fn run(cli: Cli) -> Result<ExitCode, Error> {
         #[cfg(windows)]
         Command::HistoryCollector { server_pid } => {
             crate::audit::windows::history_collector(server_pid).map_err(Error::Audit)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::RotationProof {
+            address,
+            old_key,
+            new_key,
+        } => {
+            use std::io::Write;
+            let proof = crate::rotation::issue(&address, &old_key, &new_key)?;
+            writeln!(std::io::stdout().lock(), "{proof}").map_err(Error::Terminal)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Keygen { identity, label } => {

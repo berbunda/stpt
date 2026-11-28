@@ -207,7 +207,16 @@ The Server proves its identity with a key, as an ssh host key. It creates the ke
 The Client remembers the key of every Server it trusts, in `known_servers` next to its configuration file:
 - First connection: the Client shows the fingerprint and asks; type `yes` only if it equals, in full, the fingerprint you got from the administrator. Or pass that fingerprint with `--fingerprint`: then the Client checks it and does not ask. Without a terminal and without `--fingerprint` the Client refuses to connect.
 - Later connections: the key must be the remembered one.
-- Changed key: the Client refuses to connect and shows both fingerprints. Someone may be intercepting the connection, or the Server got a new key. Only after the administrator confirms the new key, remove the old one with `stpt trust remove HOST[:PORT]` and connect again.
+- Changed key: the Client refuses to connect and shows both fingerprints. Someone may be intercepting the connection, or the Server got a new key. For a planned rotation, use the signed transition below. For independent recovery, verify the new fingerprint with the administrator before removing the old entry and reconnecting with `--fingerprint`.
+
+#### Planned Server key rotation
+
+1. On the Server, prepare a fresh private key at a new path. For example, set `identity_key` in a separate Server configuration and run `stpt server --config NEW_CONFIG --fingerprint` to create it. Keep the current key available for signing.
+2. Run `stpt rotation-proof HOST:PORT --old-key OLD_PATH --new-key NEW_PATH` on the Server. Give Clients the single public token printed on stdout. Issue a separate proof for each hostname or port that Clients have saved.
+3. Switch the Server configuration to the new key and restart the Server. Restarting ends its in-memory Sessions.
+4. On each Client run `stpt trust rotate HOST:PORT PROOF`. The Client verifies the old key's signature and confirms the running Server has the new private key before replacing its saved entry. Then connect as usual. A separately configured fingerprint must also be updated to the verified new fingerprint.
+
+Use a fresh key for each transition. If the predecessor was compromised, verify the replacement fingerprint over an independent trusted channel. Signed proofs have no expiry.
 
 `stpt trust list` shows the remembered Servers and their fingerprints.
 </details>

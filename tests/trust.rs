@@ -53,6 +53,104 @@ fn damaged_trust_store_is_an_error() {
     );
 }
 
+#[test]
+fn planned_rotation_requires_old_signature_and_live_successor() {
+    use common::{RunningServer, server_config};
+    use std::path::Path;
+
+    let home = dir("rotation-client");
+    let old = server_config("rotation-old", "");
+    let new = server_config("rotation-new", "");
+    let fp = |config: &str| {
+        let out = stpt_in(&home, &["server", "--fingerprint", "--config", config]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let old_fp = fp(&old);
+    let new_fp = fp(&new);
+    let generated = stpt_in(&home, &["keygen", "--label", "rotation test"]);
+    assert!(generated.status.success());
+    #[cfg(windows)]
+    let account = std::env::var("USERNAME").unwrap();
+    #[cfg(unix)]
+    let account = stdout(
+        &std::process::Command::new("id")
+            .arg("-un")
+            .output()
+            .unwrap(),
+    );
+    for config in [&old, &new] {
+        let keys = Path::new(config)
+            .with_file_name("authorized_keys")
+            .join(&account);
+        std::fs::write(&keys, &generated.stdout).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(keys, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    let start =
+        |config: &str, bind: &str| RunningServer::start(&["--listen", bind, "--config", config]);
+    let server = start(&old, "127.0.0.1:0");
+    let address = format!("127.0.0.1:{}", server.port);
+    let dest = format!("{account}@{address}");
+    let login = |extra: &[&str]| {
+        let mut args = vec!["sessions", &dest];
+        args.extend_from_slice(extra);
+        stpt_in(&home, &args)
+    };
+    let old_key = Path::new(&old).with_file_name("server_key");
+    let new_key = Path::new(&new).with_file_name("server_key");
+    let issue = |addr: &str| {
+        let out = stpt_in(
+            &home,
+            &[
+                "rotation-proof",
+                addr,
+                "--old-key",
+                old_key.to_str().unwrap(),
+                "--new-key",
+                new_key.to_str().unwrap(),
+            ],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let proof = issue(&address);
+    let rotate = |token: &str| stpt_in(&home, &["trust", "rotate", &address, token]);
+    assert!(!rotate(&proof).status.success()); // empty store
+    assert!(login(&["--fingerprint", &old_fp]).status.success());
+    let pins = home.join("stpt/known_servers");
+    let before = std::fs::read(&pins).unwrap();
+    assert!(!rotate(&proof).status.success()); // live Server still has the old key
+    assert_eq!(std::fs::read(&pins).unwrap(), before);
+    drop(server);
+    let successor = start(&new, &address);
+    assert!(!login(&["--fingerprint", &new_fp]).status.success());
+    let mut tampered = proof.clone().into_bytes();
+    tampered[80] = if tampered[80] == b'A' { b'B' } else { b'A' };
+    for bad in [
+        "invalid",
+        &issue("elsewhere.example:843"),
+        std::str::from_utf8(&tampered).unwrap(),
+    ] {
+        assert!(!rotate(bad).status.success());
+        assert_eq!(std::fs::read(&pins).unwrap(), before);
+    }
+    let out = rotate(&proof);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), format!("{address} {new_fp}"));
+    assert!(login(&[]).status.success());
+    assert!(!login(&["--fingerprint", &old_fp]).status.success());
+    let after = std::fs::read(&pins).unwrap();
+    assert!(!rotate(&proof).status.success()); // replay
+    drop(successor);
+    let _retired = start(&old, &address);
+    assert!(!login(&[]).status.success());
+    assert_eq!(std::fs::read(&pins).unwrap(), after);
+}
+
 #[cfg(unix)]
 mod server {
     use super::*;

@@ -4,11 +4,11 @@
 //! `HOST:PORT KEY`, KEY being the base64 of the key's SubjectPublicKeyInfo. Empty
 //! lines and lines starting with `#` are ignored and kept. Entries change only by
 //! explicit user action: confirmation at first contact, a verified `--fingerprint`
-//! or `stpt trust remove`.
+//! a verified rotation or `stpt trust remove`.
 
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::destination::Address;
@@ -106,9 +106,67 @@ impl TrustStore {
             .filter_map(|l| l.entry.as_ref().map(|(a, k)| (a, k)))
     }
 
+    /// Serialize all writers on a stable sibling file (the store itself is renamed).
+    /// Re-read under the lock so a delayed writer cannot restore a retired pin.
+    fn lock_current(&mut self) -> Result<fs::File, Error> {
+        let io_error = |source| Error::Io {
+            path: self.path.clone(),
+            source,
+        };
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir).map_err(io_error)?;
+        }
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_added_extension("lock"))
+            .map_err(io_error)?;
+        lock.lock().map_err(io_error)?;
+        *self = Self::load(self.path.clone())?;
+        Ok(lock)
+    }
+
+    fn conflict(&self) -> Error {
+        Error::Io {
+            path: self.path.clone(),
+            source: io::Error::other("trust entry changed; retry with the current key"),
+        }
+    }
+
+    /// Replace all equivalent entries, preserving unrelated addresses and comments.
+    pub fn replace(
+        &mut self,
+        address: &Address,
+        old: &PublicKey,
+        new: PublicKey,
+    ) -> Result<(), Error> {
+        let _lock = self.lock_current()?;
+        if self.get(address) != Some(old) {
+            return Err(self.conflict());
+        }
+        for line in &mut self.lines {
+            if let Some((a, key)) = &mut line.entry
+                && a == address
+            {
+                *key = new.clone();
+                line.text = format!("{a} {}", new.to_base64());
+            }
+        }
+        self.save()
+    }
+
     /// Adds an entry for an address that has none.
     pub fn add(&mut self, address: Address, key: PublicKey) -> Result<(), Error> {
-        debug_assert!(self.get(&address).is_none());
+        let _lock = self.lock_current()?;
+        if let Some(current) = self.get(&address) {
+            return if current == &key {
+                Ok(())
+            } else {
+                Err(self.conflict())
+            };
+        }
         self.lines.push(Line {
             text: format!("{address} {}", key.to_base64()),
             entry: Some((address, key)),
@@ -118,6 +176,11 @@ impl TrustStore {
 
     /// Removes the entry of `address`; returns whether there was one.
     pub fn remove(&mut self, address: &Address) -> Result<bool, Error> {
+        let expected = self.get(address).cloned();
+        let _lock = self.lock_current()?;
+        if self.get(address) != expected.as_ref() {
+            return Err(self.conflict());
+        }
         let before = self.lines.len();
         self.lines
             .retain(|l| l.entry.as_ref().is_none_or(|(a, _)| a != address));
@@ -148,7 +211,15 @@ impl TrustStore {
         let mut temp = self.path.clone().into_os_string();
         temp.push(format!(".tmp-{}", std::process::id()));
         let temp = PathBuf::from(temp);
-        fs::write(&temp, text).map_err(io_error)?;
+        let mut file = fs::File::create_new(&temp).map_err(io_error)?;
+        let wrote = file
+            .write_all(text.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(source) = wrote {
+            let _ = fs::remove_file(&temp);
+            return Err(io_error(source));
+        }
         fs::rename(&temp, &self.path).map_err(|e| {
             let _ = fs::remove_file(&temp);
             io_error(e)
@@ -216,6 +287,27 @@ mod tests {
             "{text}"
         );
         fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn stale_writers_preserve_the_successor_and_unrelated_entries() {
+        let path = temp_path("rotate");
+        let address = address("server");
+        let other: Address = "other:900".parse().unwrap();
+        let old = ServerKey::generate().public_key();
+        let new = ServerKey::generate().public_key();
+        let mut empty = TrustStore::load(path.clone()).unwrap();
+        let mut store = TrustStore::load(path.clone()).unwrap();
+        store.add(address.clone(), old.clone()).unwrap();
+        let mut stale = TrustStore::load(path.clone()).unwrap();
+        empty.add(other.clone(), old.clone()).unwrap();
+        store.replace(&address, &old, new.clone()).unwrap();
+        assert!(stale.remove(&address).is_err());
+        assert!(stale.replace(&address, &old, old.clone()).is_err());
+        assert!(empty.add(address.clone(), old.clone()).is_err());
+        let current = TrustStore::load(path).unwrap();
+        assert_eq!(current.get(&address), Some(&new));
+        assert_eq!(current.get(&other), Some(&old));
     }
 
     #[test]

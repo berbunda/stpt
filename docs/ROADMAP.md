@@ -78,7 +78,7 @@ Tier RH acceptance scenarios, platform evidence and coverage limits are in [RH_R
 - [x] RI001  `stpt keygen`, user key storage ← PB008 ➕ 2026-10-13 ✅ 2026-11-28
 - [x] RI002  authorized keys and labels ← PI001 ➕ 2026-10-13 ✅ 2026-11-28
 - [x] RI003  per-key restrictions ← PI002 ➕ 2026-10-13 ✅ 2026-11-28
-- [ ] RI004  Server key rotation ← PI003 ➕ 2026-10-13
+- [x] RI004  Server key rotation ← PI003 ➕ 2026-10-13 ✅ 2026-11-29
 - [ ] RI005  hardware keys ← PI004 ➕ 2026-10-13
 - [ ] RI006  post-quantum keys ← PI005 ➕ 2026-10-13
 - [ ] RI007  certificates and CA ← PI006 ➕ 2026-10-13
