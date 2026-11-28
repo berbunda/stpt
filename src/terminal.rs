@@ -42,6 +42,19 @@ impl SessionId {
     }
 }
 
+impl std::str::FromStr for SessionId {
+    type Err = ();
+    fn from_str(text: &str) -> Result<Self, ()> {
+        if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(());
+        }
+        let mut id = [0; 16];
+        for (i, v) in id.iter_mut().enumerate() {
+            *v = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).map_err(|_| ())?;
+        }
+        Ok(Self(id))
+    }
+}
 impl fmt::Display for SessionId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))

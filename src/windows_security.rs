@@ -114,6 +114,19 @@ pub fn open_read(path: &Path) -> io::Result<std::fs::File> {
         .open(path)
 }
 pub fn check_handle(file: &std::fs::File, private: bool) -> io::Result<()> {
+    check_file_principals(file, private, true)
+}
+pub(crate) fn check_audit_handle(file: &std::fs::File) -> io::Result<()> {
+    check_admin_handle(file, true)
+}
+pub(crate) fn check_admin_handle(file: &std::fs::File, private: bool) -> io::Result<()> {
+    check_file_principals(file, private, false)
+}
+fn check_file_principals(
+    file: &std::fs::File,
+    private: bool,
+    allow_current: bool,
+) -> io::Result<()> {
     if file.metadata()?.file_attributes() & 0x400 != 0 {
         return Err(io::Error::other("reparse point in Server configuration"));
     }
@@ -122,9 +135,10 @@ pub fn check_handle(file: &std::fs::File, private: bool) -> io::Result<()> {
     let admins = known(WinBuiltinAdministratorsSid)?;
     let rights = known(WinCreatorOwnerRightsSid)?;
     let trusted = |sid: PSID| -> bool {
-        [&own, &system, &admins]
-            .iter()
-            .any(|v| unsafe { EqualSid(sid, v.as_ptr() as _) } != 0)
+        (allow_current && unsafe { EqualSid(sid, own.as_ptr() as _) } != 0)
+            || [&system, &admins]
+                .iter()
+                .any(|v| unsafe { EqualSid(sid, v.as_ptr() as _) } != 0)
     };
     unsafe {
         let mut owner = std::ptr::null_mut();
@@ -214,6 +228,9 @@ pub(crate) fn descriptor(inherit: bool) -> io::Result<Local> {
     } else {
         "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)"
     };
+    sddl(s)
+}
+pub(crate) fn sddl(s: &str) -> io::Result<Local> {
     let text: Vec<_> = s.encode_utf16().chain(Some(0)).collect();
     let mut raw = std::ptr::null_mut();
     if unsafe {

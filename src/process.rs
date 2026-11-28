@@ -182,6 +182,9 @@ impl Account {
         let Some(user) = User::from_name(name)? else {
             return Ok(None);
         };
+        if crate::audit::enabled() && user.uid.is_root() {
+            return Ok(None);
+        }
         let c_name = CString::new(name).map_err(|_| io::ErrorKind::InvalidInput)?;
         let groups = nix::unistd::getgrouplist(&c_name, user.gid)?;
         let shell = if user.shell.as_os_str().is_empty() {

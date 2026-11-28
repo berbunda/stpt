@@ -158,7 +158,7 @@ enum Loss {
     FinalResult,
 }
 #[tokio::test]
-async fn caller_and_binding_loss_cancel_before_start_and_lost_result_is_unknown() {
+pub(crate) async fn caller_and_binding_loss_cancel_before_start_and_lost_result_is_unknown() {
     for loss in [
         Loss::BeforeRendezvous,
         Loss::Caller,
@@ -174,6 +174,7 @@ async fn loss_case(loss: Loss) {
     q.client.set_max_concurrent_bi_streams(1u32.into());
     let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     let info = AttachmentInfo {
+        audit: Default::default(),
         #[cfg(target_os = "linux")]
         mount: false,
         attached: std::time::SystemTime::now(),

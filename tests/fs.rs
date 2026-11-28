@@ -786,6 +786,56 @@ mod server {
         let target = s.data.join("target");
         super::quic::runtime().unwrap().block_on(async{tokio::time::timeout(std::time::Duration::from_secs(8),async{let client=Raw::login(&s).await;let fresh=request(2,&target,Value::Array(vec![Value::Uint(0)]),Some(6),1);let(mut send,mut recv,a)=client.open(&fresh).await;assert_eq!(a.kind,p::ACCEPTED);send.finish().unwrap();assert!(matches!(wire::read_message(&mut recv,65535).await,Err(wire::StreamError::Reset(code)) if code==wire::Code::NoError.varint()),"interrupted upload must be Channel-local");assert!(client.connection.close_reason().is_none());let q=Message::new(wire::FILE_REQUEST,vec![(0,Value::Uint(0)),(1,Value::Uint(3)),(2,path(&target))]);let(_,_,m)=client.open(&q).await;assert_eq!(p::status(&m).unwrap(),p::Status::NotFound);client.close().await;}).await.unwrap();});
     }
+
+    #[test]
+    #[ignore = "requires root and a separate nobody Account"]
+    fn rh001_concurrent_publication_audit() {
+        assert!(nix::unistd::geteuid().is_root());
+        let directory =
+            PathBuf::from("/root").join(format!("stpt-rh001-transfer-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let settings = format!(
+            "[audit]\ndirectory='{}'\nmandatory=true",
+            directory.display()
+        );
+        let s = Setup::new("rh001-upload", Some("nobody"), &settings);
+        let user = nix::unistd::User::from_name("nobody").unwrap().unwrap();
+        let data = PathBuf::from("/tmp").join(format!("stpt-rh001-upload-{}", std::process::id()));
+        std::fs::create_dir(&data).unwrap();
+        nix::unistd::chown(&data, Some(user.uid), Some(user.gid)).unwrap();
+        let target = data.join("private-name-rh001");
+        super::quic::runtime().unwrap().block_on(async {
+            let a = Raw::login(&s).await;
+            let b = Raw::login(&s).await;
+            let q = Message::new(
+                wire::FILE_REQUEST,
+                vec![
+                    (0, Value::Uint(0)),
+                    (1, Value::Uint(2)),
+                    (2, path(&target)),
+                    (5, Value::Uint(0)),
+                ],
+            );
+            let ((mut sa, mut ra, ma), (mut sb, mut rb, mb)) = tokio::join!(a.open(&q), b.open(&q));
+            assert_eq!((ma.kind, mb.kind), (p::ACCEPTED, p::ACCEPTED));
+            let end = p::end(0, p::Status::Ok, 0, Some(*blake3::hash(&[]).as_bytes()));
+            for (tx, rx, expected) in [
+                (&mut sa, &mut ra, p::Status::Ok),
+                (&mut sb, &mut rb, p::Status::Exists),
+            ] {
+                wire::write_message(tx, &end, 65535).await.unwrap();
+                let m = wire::read_message(rx, 65535).await.unwrap().unwrap();
+                assert_eq!(p::status(&m).unwrap(), expected);
+            }
+            tokio::join!(a.close(), b.close());
+        });
+        drop(s);
+        let log = std::fs::read_to_string(directory.join("events")).unwrap();
+        assert!(log.contains("file.write completed 0") && log.contains("file.write failed 3"));
+        assert!(!log.contains("private-name-rh001"));
+        std::fs::remove_dir_all(directory).unwrap();
+        std::fs::remove_dir_all(data).unwrap();
+    }
     #[test]
     fn file_fin_cancels_only_channel_under_download_backpressure() {
         super::quic::runtime().unwrap().block_on(async{tokio::time::timeout(std::time::Duration::from_secs(8),async{

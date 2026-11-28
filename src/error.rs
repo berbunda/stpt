@@ -17,6 +17,7 @@ pub const EXIT_STPT_ERROR: u8 = 255;
 
 #[derive(Debug)]
 pub enum Error {
+    Audit(io::Error),
     Forwarding(crate::forwarding::runtime::Error),
     SessionLocal(io::Error),
     Files(crate::file_client::Error),
@@ -102,6 +103,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Forwarding(e) => write!(f, "forward: {e}"),
+            Self::Audit(e) => write!(f, "audit: {e}"),
             Self::SessionLocal(e) => write!(f, "session: {e}"),
             Self::Files(e) => write!(f, "fs: {e}"),
             Self::Config(e) => write!(f, "config: {e}"),

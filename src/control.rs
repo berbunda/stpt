@@ -48,7 +48,9 @@ fn control_message(kind: u64) -> Option<(Sender, State)> {
         SERVER_HELLO => (Server, Handshaking),
         AUTH_REQUEST => (Client, Established),
         AUTH_RESULT => (Server, Established),
-        SESSION_TERMINATE | SESSION_DETACH | SESSION_LIST => (Client, Authenticated),
+        SESSION_TERMINATE | SESSION_DETACH | SESSION_LIST | crate::wire::SESSION_HISTORY => {
+            (Client, Authenticated)
+        }
         REQUEST_RESULT => (Server, Authenticated),
         _ => return None,
     })
@@ -87,7 +89,10 @@ pub fn check(kind: u64, sender: Sender, state: State) -> Result<(), Failure> {
 
 /// Whether a permitted Client message in the Authenticated state is a request (§8.4).
 pub fn is_request(kind: u64) -> bool {
-    matches!(kind, SESSION_TERMINATE | SESSION_DETACH | SESSION_LIST)
+    matches!(
+        kind,
+        SESSION_TERMINATE | SESSION_DETACH | SESSION_LIST | crate::wire::SESSION_HISTORY
+    )
 }
 
 /// Request ID of a request (§8.4).

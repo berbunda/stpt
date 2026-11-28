@@ -101,6 +101,7 @@ pub fn run(command: ClientCommand, common: &Common) -> Result<ExitCode, Error> {
             };
             (remote, Action::Terminal(open, false))
         }
+        ClientCommand::History { remote, session } => (remote, Action::History(session)),
         ClientCommand::Sessions { remote } => (remote, Action::List),
         ClientCommand::Detach {
             remote,
@@ -147,6 +148,7 @@ pub fn run(command: ClientCommand, common: &Common) -> Result<ExitCode, Error> {
         (
             matches!(&action, Action::Files(..)),
             matches!(&action, Action::Forward(_)),
+            matches!(&action, Action::History(_)),
         ),
         consent.clone(),
     ))?;
@@ -185,17 +187,21 @@ async fn login_to_offer(
     store: &mut TrustStore,
     key: &UserKey,
     confirm: impl Fn(&Address, &Fingerprint) -> Result<bool, Error>,
-    services: (bool, bool),
+    services: (bool, bool, bool),
     consent: Option<crate::consent::Pair>,
 ) -> Result<Connection, Error> {
-    let (files, forwarding) = services;
+    let (files, forwarding, history) = services;
     let mut connection = connect(remote, addr, store, confirm).await?;
     connection.consent = consent;
-    let hello = if files || connection.consent.is_some() || forwarding {
+    let hello = if files || connection.consent.is_some() || forwarding || history {
         match connection
             .exchange_hello_offer(
                 SERVER_HELLO_TIMEOUT,
-                if forwarding {
+                if history {
+                    let mut h = ClientHello::ours();
+                    h.capabilities.push((crate::history::CAP, Value::Uint(1)));
+                    h
+                } else if forwarding {
                     let mut h = ClientHello::ours();
                     h.capabilities.push((
                         crate::forwarding::CAP,
@@ -264,6 +270,7 @@ enum Action {
         read_only: bool,
     },
     List,
+    History(String),
     Terminate {
         session: String,
         force: bool,
@@ -356,6 +363,39 @@ async fn perform(
             terminal(connection, open, session.pty, login)
                 .await
                 .map(outcome_code)
+        }
+        Action::History(session) => {
+            if !connection.history {
+                return Err(Error::SessionLocal(std::io::Error::other(
+                    "Server did not negotiate Session history",
+                )));
+            }
+            let session = match session.parse::<crate::terminal::SessionId>() {
+                Ok(id) => id,
+                Err(_) => commands::resolve(connection, &session).await?.id,
+            };
+            let mut cursor = 0;
+            loop {
+                let result = connection
+                    .request(|id| crate::history::request(id, session, cursor))
+                    .await?;
+                match crate::history::decode(&result, cursor) {
+                    Err(f) => return Err(connection.failed(f.into()).await),
+                    Ok(Err(code)) => return Err(Error::Request("history", code)),
+                    Ok(Ok((entries, more))) => {
+                        use std::io::Write;
+                        let mut out = std::io::stdout().lock();
+                        for (id, text) in entries {
+                            writeln!(out, "{id} {}", text.escape_default())
+                                .map_err(Error::Terminal)?;
+                            cursor = id;
+                        }
+                        if !more {
+                            return Ok(ExitCode::SUCCESS);
+                        }
+                    }
+                }
+            }
         }
         Action::List => commands::sessions(connection).await,
         Action::Terminate { session, force } => {
@@ -628,6 +668,7 @@ pub struct Connection {
     /// it would end the stream, which the Server treats as an error (§8.1).
     control: Option<(quinn::SendStream, quinn::RecvStream)>,
     /// Message size limit of the Server, from SERVER_HELLO.
+    history: bool,
     peer_limit: u64,
     /// The last request ID used (§8.4).
     next_request: u64,
@@ -702,6 +743,7 @@ impl Connection {
         if !hello.auth_methods.contains(&AUTH_PUBLICKEY_ED25519) {
             return Err(Failure::violation("the Server does not offer publickey-ed25519").into());
         }
+        self.history = crate::history::selected(&hello.capabilities);
         self.peer_limit = hello.limits.max_message;
         self.forwarding = crate::forwarding::selected(&hello.capabilities);
         self.files = crate::files::selected(&hello.capabilities)
@@ -1144,7 +1186,7 @@ async fn attach_again(login: &mut Login<'_>, open: &Open) -> Result<(Connection,
         login.store,
         login.key,
         refuse_unknown,
-        (false, false),
+        (false, false, false),
         login.consent.clone(),
     )
     .await?;
@@ -1706,6 +1748,7 @@ async fn connect(
                     ),
                     server_identity: key.clone(),
                     forwarding: None,
+                    history: false,
                     files: None,
                     authenticated_account: None,
                     endpoint,

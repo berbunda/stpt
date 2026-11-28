@@ -52,6 +52,9 @@ pub struct ClientConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    pub history: Option<crate::history::Policy>,
+    pub recording: Option<crate::audit::recording::Config>,
+    pub audit: Option<crate::audit::Config>,
     #[serde(default)]
     pub forwarding: crate::forwarding::Config,
     /// Maximum logical size of one file transfer (default 8 GiB).

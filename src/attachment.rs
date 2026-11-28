@@ -26,6 +26,7 @@ use crate::wire::{
 
 /// A terminal Channel stream with what the Server knows about its Connection.
 pub struct Channel {
+    pub audit: crate::audit::Context,
     #[cfg(target_os = "linux")]
     pub mount: bool,
     pub reverse: Option<Arc<tokio::sync::Semaphore>>,
@@ -80,19 +81,48 @@ pub async fn serve(
     let open = match Open::from_message(open) {
         Ok(open) => open,
         Err(failure) => {
+            channel.audit.event(
+                crate::audit::reference(),
+                "terminal.open",
+                "refused",
+                failure.code as u64,
+            );
             reject(&mut channel, failure);
             return Ok(());
         }
     };
+    let operation = crate::audit::reference();
+    let action = if open.session.is_none() {
+        "session.create"
+    } else {
+        "session.attach"
+    };
+    channel.audit.session = open
+        .session
+        .filter(|id| store.get(&channel.account, *id).is_some());
+    if !channel.audit.admit(operation, action).await {
+        reject(
+            &mut channel,
+            Failure::new(Code::ChannelRejected, "admission unavailable"),
+        );
+        return Ok(());
+    }
     let (session, attachment) = match attach(&channel, &open, store).await {
         Ok(attached) => attached,
         Err(failure) => {
+            channel
+                .audit
+                .event(operation, action, "refused", failure.code as u64);
             reject(&mut channel, failure);
             return Ok(());
         }
     };
     channel.attached.lock().unwrap().insert(session.id);
     let id = attachment.id;
+    channel.audit.session = Some(session.id);
+    channel.audit.attachment = Some(id);
+    channel.audit.event(operation, action, "completed", 0);
+    channel.audit.event(operation, "attachment", "attached", 0);
     tracing::info!(
         remote = %channel.connection.remote_address(),
         session = %session.id,
@@ -101,6 +131,15 @@ pub async fn serve(
         "attached"
     );
     let result = relay(&mut channel, &session, attachment, store).await;
+    match &result {
+        Ok(_) => channel.audit.event(operation, "attachment", "ended", 0),
+        Err(Stop::Gone) => channel.audit.event(operation, "attachment", "lost", 0),
+        Err(Stop::Reset(f) | Stop::Close(f)) => {
+            channel
+                .audit
+                .event(operation, "attachment", "failed", f.code as u64)
+        }
+    }
     session.detach(id);
     channel.attached.lock().unwrap().remove(&session.id);
     let remote = channel.connection.remote_address();
@@ -111,7 +150,7 @@ pub async fn serve(
         }
         Err(Stop::Close(failure)) => Err(failure),
         Err(Stop::Reset(failure)) => {
-            tracing::warn!(%remote, session = %session.id, reason = %failure, "Channel reset");
+            tracing::warn!(%remote, session = %session.id, code = failure.code.name(), "Channel reset");
             let _ = channel.send.reset(failure.code.varint());
             let _ = channel.recv.stop(failure.code.varint());
             Ok(())
@@ -130,6 +169,7 @@ async fn attach(
     store: &Arc<Store>,
 ) -> Result<(Arc<Session>, crate::session::Attachment), Failure> {
     let info = AttachmentInfo {
+        audit: channel.audit.clone(),
         #[cfg(target_os = "linux")]
         mount: channel.mount,
         reverse: channel.reverse.clone(),
@@ -183,7 +223,6 @@ fn reject(channel: &mut Channel, failure: Failure) {
     tracing::info!(
         remote = %channel.connection.remote_address(),
         code = failure.code.name(),
-        reason = %failure.reason,
         "terminal Channel rejected"
     );
     let _ = channel.send.reset(failure.code.varint());

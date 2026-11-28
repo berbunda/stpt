@@ -64,6 +64,32 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Write protected audit records from one local Windows Server (elevated collector)
+    #[cfg(windows)]
+    AuditCollector {
+        #[arg(long)]
+        server_pid: u32,
+        #[arg(long)]
+        directory: PathBuf,
+        #[arg(long, default_value_t = 8 * 1024 * 1024)]
+        segment_bytes: u64,
+    },
+    /// Persist terminal recordings for one Windows Server (elevated collector)
+    #[cfg(windows)]
+    RecordingCollector {
+        #[arg(long)]
+        server_pid: u32,
+        #[arg(long)]
+        directory: PathBuf,
+        #[arg(long, default_value_t = crate::audit::recording::LIMIT)]
+        max_bytes: u64,
+    },
+    /// Hold the volatile history encryption key for one Windows Server (elevated)
+    #[cfg(windows)]
+    HistoryCollector {
+        #[arg(long)]
+        server_pid: u32,
+    },
     /// Review Client file requests in this trusted local terminal
     Consent,
     /// Request access to Client files from inside the current Session
@@ -146,6 +172,14 @@ pub enum ClientCommand {
         /// Command and its arguments
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
+    },
+
+    /// Read retained shell-reported commands of a Session
+    History {
+        #[command(flatten)]
+        remote: Remote,
+        /// Session ID, unique prefix or name
+        session: String,
     },
 
     /// List the Sessions of the Account
@@ -319,7 +353,32 @@ fn session_name(name: &str) -> Result<String, &'static str> {
 
 pub fn run(cli: Cli) -> Result<ExitCode, Error> {
     match cli.command {
+        #[cfg(windows)]
+        Command::HistoryCollector { server_pid } => {
+            crate::audit::windows::history_collector(server_pid).map_err(Error::Audit)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Consent => crate::consent::run().map_err(Error::SessionLocal),
+        #[cfg(windows)]
+        Command::AuditCollector {
+            server_pid,
+            directory,
+            segment_bytes,
+        } => {
+            crate::audit::windows::collect(server_pid, directory, segment_bytes)
+                .map_err(Error::Audit)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(windows)]
+        Command::RecordingCollector {
+            server_pid,
+            directory,
+            max_bytes,
+        } => {
+            crate::audit::windows::collect_service(server_pid, directory, max_bytes, true)
+                .map_err(Error::Audit)?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Session { action } => {
             crate::session_local::run(action).map_err(Error::SessionLocal)
         }

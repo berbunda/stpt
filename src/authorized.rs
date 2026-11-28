@@ -32,7 +32,7 @@ pub struct SystemAccounts;
 impl Accounts for SystemAccounts {
     #[cfg(unix)]
     fn exists(&self, name: &str) -> bool {
-        matches!(nix::unistd::User::from_name(name), Ok(Some(_)))
+        matches!(nix::unistd::User::from_name(name), Ok(Some(user)) if !crate::audit::enabled() || !user.uid.is_root())
     }
 
     /// Windows deliberately serves only its exact current process Account.

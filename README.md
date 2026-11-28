@@ -366,3 +366,65 @@ Server target filters apply to local/dynamic mode. Remote mode delegates the des
 The CLI currently runs one rule per command/Connection. Protocol/runtime budgets support several rules on a Connection. Defaults: 8 rules/64 flows per Connection, 32/256 per Account, 256/2048 per Server, and 64 concurrent native DNS/socket helpers. Rule/flow opening and SOCKS handshake have 10-second deadlines; blocked data work has a 60-second progress deadline. Healthy idle TCP flows have no service idle timeout. Queues and admissions are bounded; cancellation does not retry a target connection.
 
 The [Tier RG scenario review](docs/RG_REVIEW.md) records 0.5.0-1 cancellation, quota and timeout fixes, foreground route monitoring and all 41 acceptance scenarios. DNS permissions reject disallowed ports before resolution; exact name allowlists use canonical lowercase ASCII names (one optional final root dot is normalized).
+
+## Server audit
+
+Enable the metadata journal in the Server TOML configuration. On Linux, provision an administrator-owned directory on a local filesystem (for example, `install -d -m 0700 /var/log/stpt` as root). Run the Server as root and authorize non-root Session Accounts.
+
+```toml
+[audit]
+directory = "/var/log/stpt"
+mandatory = true
+segment_bytes = 8388608
+```
+
+On Windows, put only `[audit]` and `mandatory = true` in the ordinary Server's configuration. Start the Server with its usual non-elevated token. Within 60 seconds, run the following command elevated, using the PID of the Server you started and a local directory owned by Administrators or SYSTEM with an administrator-only DACL. The collector owns the directory and retention settings.
+
+```powershell
+stpt audit-collector --server-pid <PID> --directory C:\ProgramData\STPT-audit --segment-bytes 8388608
+```
+
+The writer retains the current segment (`events`) and one previous segment (`events.previous`). Each defaults to 8 MiB, with a minimum configured limit of 4096 bytes. Keep the Server's diagnostic output in a protected service destination to receive journal failure notifications. Omit the audit table to disable the facility. With the table present, `mandatory` defaults to false. Startup checks the sink in either mode. During operation, mandatory mode refuses new audited actions when persistence cannot be confirmed. Revocation, detach and termination still proceed. See the [record format and failure behavior](docs/ARCHITECTURE.md#24-server-audit-rh001).
+
+## Terminal recording
+
+Recording is off by default. Before enabling it, tell each affected Account which output will be recorded, who can read it, and the retention limits. Programs can print secrets even when terminal echo is off. The recording includes output while the Session is detached.
+
+Configure the Server audit journal above to record policy changes. Add the following to the Server configuration to start the recorder on Linux. Provision a separate root-owned directory with mode 0700. The absolute configuration path must also be root-controlled.
+
+```toml
+[recording]
+directory = "/var/log/stpt-transcripts"
+max_bytes = 8388608
+disclosed_output_accounts = ["alice"]
+```
+
+On Windows the recording table takes only `disclosed_output_accounts`. The ordinary Server needs read access to the administrator-owned configuration file and its parent directory. Grant write access only to Administrators and SYSTEM. Start the audit collector first, then start the following command elevated with a separate administrator-only directory.
+
+```powershell
+stpt recording-collector --server-pid <PID> --directory C:\ProgramData\STPT-transcripts --max-bytes 8388608
+```
+
+Start with an empty account list to enable recording later without restarting the Server. Atomically replace the configuration to add or remove an Account. The Server checks the list every 250 ms. Removal takes effect when the Server applies the policy. A missing, invalid or unprotected policy disables capture. Restart to change the storage settings.
+
+Authorized local administrators can review the ASCII file `transcript`. Each line labels the Account (base64url), Session and output stream. Control characters and non-ASCII bytes appear as `%HH`, a literal percent sign appears as `%25`, and a dot appears as `%2E`. Treat the escaped text as the display form. Native PTY input and piped stdin produce no input records. Shell history is independent.
+
+The writer retains a single segment up to 8 MiB by default (minimum 64 KiB). It discards the old segment on size rollover or after 24 hours from file creation, including during idle checks. Use a filesystem that reports file creation time. Arrange equivalent expiration and access controls for backups and for storage while the service is offline. Protect the Server diagnostic destination to receive loss notifications.
+
+## Session command history
+
+Use `stpt history alice@host SESSION` to read retained commands without attaching. Supply a Session ID, unique prefix or name. The Client prints an entry ID followed by escaped text. A multiline command occupies one output line.
+
+**Keep secrets out of submitted commands.** Use the program's private password prompt or its secret-input facility. A literal password, token or API key in an ordinary visible argument can appear verbatim in history. STPT has no automatic secret redaction. The shell integration must omit the entire command if it is private, history-suppressed, contains any input entered with echo off, or lacks affirmative evidence for the whole line.
+
+Collection and reading are disabled by default. Before enabling collection, inform the affected users about collection, readers and retention. Configure the protected Server configuration and audit journal described above, then add:
+
+```toml
+[history]
+disclosed_collect_accounts = ["alice"]
+read_accounts = ["alice"]
+```
+
+On Windows, start `stpt history-collector --server-pid <PID>` elevated after the audit collector (and recording collector when enabled). Each new eligible Session receives a local reporting endpoint. Its shell editor must call the [Linux callback](src/history/stpt_history.py) or [Windows callback](src/history/stpt_history.ps1) inside the original Session leader after submission. Pass actual booleans for submission, shell history eligibility and affirmative echo evidence for every fragment. Leave collection off for editors that cannot supply that evidence. Stock shells without this integration produce an empty history. Terminal output, prompt markers and keystrokes cannot populate it.
+
+Only the authenticated owner can read, while the Account is in `read_accounts`. Removing an Account from that list revokes subsequent page releases once the policy reloads. Entries can survive disconnect and detach. Each Session retains at most 256 entries, 256 KiB of encrypted records and 24 hours of history. Removing the Session or restarting the Server discards access.

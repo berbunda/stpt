@@ -482,6 +482,48 @@ fn path_value(path: &Path) -> Value {
         ),
     ])
 }
+
+#[test]
+#[ignore = "requires a separate elevated audit collector pinned to the test Server PID"]
+fn rh001_concurrent_publication_audit() {
+    let s = Setup::with_config("rh001-native-windows", "[audit]\nmandatory=true");
+    let target = s.home.join("private-name-rh001");
+    quic::runtime().unwrap().block_on(async {
+        let (a, b) = tokio::join!(Raw::login(&s), Raw::login(&s));
+        let q = Message::new(
+            wire::FILE_REQUEST,
+            vec![
+                (0, Value::Uint(0)),
+                (1, Value::Uint(2)),
+                (2, path_value(&target)),
+                (5, Value::Uint(0)),
+            ],
+        );
+        let ((mut sa, mut ra, ma), (mut sb, mut rb, mb)) = tokio::join!(a.file(&q), b.file(&q));
+        assert_eq!(
+            (ma.kind, mb.kind),
+            (file_protocol::ACCEPTED, file_protocol::ACCEPTED)
+        );
+        let end = file_protocol::end(
+            0,
+            file_protocol::Status::Ok,
+            0,
+            Some(*blake3::hash(&[]).as_bytes()),
+        );
+        for (tx, rx, expected) in [
+            (&mut sa, &mut ra, file_protocol::Status::Ok),
+            (&mut sb, &mut rb, file_protocol::Status::Exists),
+        ] {
+            wire::write_message(tx, &end, 65535).await.unwrap();
+            let m = wire::read_message(rx, 65535).await.unwrap().unwrap();
+            assert_eq!(file_protocol::status(&m).unwrap(), expected);
+        }
+        // This durable admission follows both worker results in the audit queue.
+        Raw::login(&s).await.close().await;
+        tokio::join!(a.close(), b.close());
+    });
+    assert!(target.is_file());
+}
 fn upload_request(path: &Path, mode: Value) -> Message {
     Message::new(
         wire::FILE_REQUEST,

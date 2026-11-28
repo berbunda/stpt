@@ -93,6 +93,7 @@ impl Default for Timers {
     }
 }
 struct Channel {
+    audit: Option<crate::audit::Operation>,
     timers: Timers,
     max_size: u64,
     tx: SendStream,
@@ -113,6 +114,7 @@ impl Channel {
     fn new(conn: &Connection, pair: (SendStream, RecvStream), limit: u64) -> Self {
         Self {
             max_size: p::DEFAULT_MAX_SIZE,
+            audit: None,
             timers: Timers::default(),
             tx: pair.0,
             rx: pair.1,
@@ -600,12 +602,21 @@ pub fn dispatch(
         };
         let exchange = async {
             live()?;
+            let context = crate::audit::Context {
+                session: Some(session),
+                attachment: Some(id),
+                ..info.audit.clone()
+            };
+            let op = crate::audit::Operation::begin(&context, "client.file")
+                .await
+                .ok_or_else(interrupted)?;
             let opening = tokio::time::Instant::now() + OPEN;
             let streams = deadline(OPEN, async {
                 info.connection.open_bi().await.map_err(local)
             })
             .await?;
             let mut c = Channel::new(&info.connection, streams, info.peer_limit);
+            c.audit = Some(op);
             c.timers.open = opening.saturating_duration_since(tokio::time::Instant::now());
             c.max_size = info.max_size;
             c.timers.progress = info.progress;
@@ -665,12 +676,19 @@ async fn server(
     .await?;
     match c.next(c.timers.user).await?.kind {
         DENIED => {
+            if let Some(op) = &mut c.audit {
+                op.finish("peer_denied", 1);
+            }
             c.fin()?;
             c.eof().await?;
             c.abort = None;
             return Err(Failure::new(Code::NoError, "Client denied the request"));
         }
-        APPROVED => {}
+        APPROVED => {
+            if let Some(op) = &c.audit {
+                op.stage("peer_approved", 0);
+            }
+        }
         _ => return Err(invalid()),
     }
     // Let the reactor deliver concurrent caller hangup and detach notifications.
@@ -682,6 +700,9 @@ async fn server(
         let status = number(&ready, 0)?;
         if status == 0 {
             return Err(invalid());
+        }
+        if let Some(op) = &mut c.audit {
+            op.finish("peer_refused", p::Status::from_value(status) as u64);
         }
         c.fin()?;
         c.eof().await?;
@@ -718,6 +739,9 @@ async fn server(
         c.end(count, hash).await?;
         let result = c.expect(RESULT, c.timers.progress).await?;
         let status = number(&result, 0)?;
+        if let Some(op) = &mut c.audit {
+            op.finish("peer_result", p::Status::from_value(status) as u64);
+        }
         uncertain.store(false, Ordering::Relaxed);
         if let Err(e) = c.eof().await {
             if e.code == Code::ProtocolViolation {
@@ -751,6 +775,9 @@ async fn server(
                         return Err(local("Session output failed"));
                     }
                     c.result(Status::Ok).await?;
+                    if let Some(op) = &mut c.audit {
+                        op.finish("completed", 0);
+                    }
                     break;
                 }
             }
@@ -863,4 +890,4 @@ pub fn caller(pair: Pair, action: session_local::Action) -> io::Result<ExitCode>
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

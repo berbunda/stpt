@@ -68,9 +68,11 @@ Tier RF scenario review ✅ 2026-11-24, program 0.4.5-1. [Results, fixes and cov
 Tier RG full scenario review completed ✅ 2026-11-25, program 0.5.0-1. [Evidence and coverage limits](RG_REVIEW.md).
 
 # 8	Tier RH — Audit
-- [ ] RH001  Server audit log ← PH001 ➕ 2026-10-13
-- [ ] RH002  terminal I/O recording ← PH002 ➕ 2026-10-13
-- [ ] RH003  `stpt history` ← PH003 ➕ 2026-10-13
+- [x] RH001  Server audit log ← PH001, PH004 ➕ 2026-10-13 ✅ 2026-11-27
+- [x] RH002  terminal I/O recording ← PH002 ➕ 2026-10-13 ✅ 2026-11-28
+- [x] RH003  `stpt history` ← PH003 ➕ 2026-10-13 ✅ 2026-11-28
+
+Tier RH acceptance scenarios, platform evidence and coverage limits are in [RH_REVIEW.md](RH_REVIEW.md).
 
 # 9	Tier RI — Authentication / Identity
 - [ ] RI001  `stpt keygen`, user key storage ← PB008 ➕ 2026-10-13

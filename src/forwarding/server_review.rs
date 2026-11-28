@@ -196,7 +196,8 @@ mod rg_review {
         s.finish().unwrap();
     }
     #[tokio::test]
-    async fn authenticated_forward_rule_survives_terminal_detach_and_session_termination() {
+    pub(super) async fn authenticated_forward_rule_survives_terminal_detach_and_session_termination()
+     {
         timeout(Duration::from_secs(15), async {
             let p = peer().await;
             let (mut control, mut reply) = login(&p, true).await;

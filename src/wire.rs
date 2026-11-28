@@ -18,6 +18,7 @@ pub const CHANNEL_OPEN: u64 = 3;
 pub const AUTH_REQUEST: u64 = 4;
 pub const AUTH_RESULT: u64 = 5;
 pub const TERMINAL_ATTACHED: u64 = 6;
+pub const SESSION_HISTORY: u64 = 0x4030;
 pub const TERMINAL_DATA: u64 = 7;
 pub const TERMINAL_STDERR: u64 = 8;
 pub const TERMINAL_EOF: u64 = 24;

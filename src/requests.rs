@@ -13,6 +13,10 @@ use crate::wire::{Code, Failure, Message, SESSION_DETACH, SESSION_LIST, SESSION_
 /// A request read from the control stream, validated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
+    History {
+        session: SessionId,
+        after: u64,
+    },
     List {
         only: Option<SessionId>,
         after: Option<SessionId>,
@@ -37,6 +41,13 @@ pub fn parse(message: &Message) -> Result<Request, Failure> {
     };
     let session = || optional_id(1)?.ok_or_else(invalid);
     match message.kind {
+        crate::wire::SESSION_HISTORY => Ok(Request::History {
+            session: session()?,
+            after: match message.field(2) {
+                None => 0,
+                Some(v) => v.as_uint().ok_or_else(invalid)?,
+            },
+        }),
         SESSION_LIST => Ok(Request::List {
             only: optional_id(1)?,
             after: optional_id(2)?,
@@ -63,6 +74,7 @@ pub fn parse(message: &Message) -> Result<Request, Failure> {
 
 /// What a request runs against: the Sessions of the Connection's Account.
 pub struct Context {
+    pub audit: crate::audit::Context,
     pub store: Arc<Store>,
     pub account: String,
     /// Message size limit of the Client, for paging the list.
@@ -71,9 +83,77 @@ pub struct Context {
 
 /// Runs a request; returns its REQUEST_RESULT.
 pub async fn handle(id: u64, request: Request, context: &Context) -> Message {
+    let (audit, event) = audit_context(&request, context);
+    let op = crate::audit::reference();
+    if matches!(request, Request::List { .. }) {
+        if !audit.admit(op, event).await {
+            return control::request_result(id, Code::InternalError);
+        }
+    } else {
+        audit.event(op, event, "requested", 0);
+    }
+    let response = execute(id, request, context).await;
+    let code = response
+        .field(1)
+        .and_then(Value::as_uint)
+        .unwrap_or(Code::InternalError as u64);
+    audit.event(
+        op,
+        event,
+        if code == 0 { "completed" } else { "refused" },
+        code,
+    );
+    response
+}
+
+pub fn audit_context(
+    request: &Request,
+    context: &Context,
+) -> (crate::audit::Context, &'static str) {
+    let mut audit = context.audit.clone();
+    let event = match request {
+        Request::History { session, .. } => {
+            audit.session = Some(*session);
+            "history.read"
+        }
+        Request::List { only, .. } => {
+            audit.session = *only;
+            "session.list"
+        }
+        Request::Terminate { session, .. } => {
+            audit.session = Some(*session);
+            "session.terminate"
+        }
+        Request::Detach {
+            session,
+            attachment,
+        } => {
+            audit.session = Some(*session);
+            audit.attachment = *attachment;
+            "session.detach"
+        }
+    };
+    if let Some(id) = audit.session {
+        match context.store.get(&context.account, id) {
+            None => {
+                audit.session = None;
+                audit.attachment = None;
+            }
+            Some(s) if audit.attachment.is_some() => {
+                audit.attachment = audit
+                    .attachment
+                    .filter(|id| s.attachments().iter().any(|a| a.id == *id));
+            }
+            _ => {}
+        }
+    }
+    (audit, event)
+}
+async fn execute(id: u64, request: Request, context: &Context) -> Message {
     let failed = |code| control::request_result(id, code);
     let session = |session| context.store.get(&context.account, session);
     match request {
+        Request::History { .. } => unreachable!("history uses the guarded control writer"),
         Request::List {
             only: Some(only), ..
         } => match session(only) {

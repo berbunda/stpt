@@ -102,11 +102,44 @@ pub async fn serve(
 }
 
 pub struct Service<'a> {
+    pub audit: &'a crate::audit::Context,
     pub account: &'a str,
     pub max_size: u64,
     pub timeout: Duration,
     pub workers: Arc<Semaphore>,
     pub resume: Arc<crate::file_resume::Store>,
+}
+
+fn observe_worker_reply(op: &mut crate::audit::Operation, m: &Message) {
+    use crate::file_protocol as p;
+    if m.kind == p::ACCEPTED {
+        op.stage("accepted", 0);
+    }
+    if m.kind == p::RESULT {
+        let status = p::status(m).unwrap_or(p::Status::Io);
+        op.finish(
+            if status == p::Status::Ok {
+                "completed"
+            } else {
+                "failed"
+            },
+            status as u64,
+        );
+    }
+}
+#[cfg(test)]
+pub(crate) async fn review_publication(ctx: &crate::audit::Context) {
+    use crate::file_protocol as p;
+    // Two independent Channels can both use wire request 0.
+    let (a, b) = tokio::join!(
+        crate::audit::Operation::begin(ctx, "file.write"),
+        crate::audit::Operation::begin(ctx, "file.write")
+    );
+    let (mut a, mut b) = (a.unwrap(), b.unwrap());
+    observe_worker_reply(&mut a, &p::accepted(0, 3, 1));
+    observe_worker_reply(&mut b, &p::accepted(0, 3, 1));
+    observe_worker_reply(&mut b, &p::result(0, p::Status::Exists, None));
+    observe_worker_reply(&mut a, &p::result(0, p::Status::Ok, None));
 }
 
 pub async fn serve_account(
@@ -209,9 +242,33 @@ async fn worker_relay(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let request = p::Request::parse(&initial)?;
     let exchange = std::sync::Mutex::new(p::Exchange::new(&request)?);
+    let begin = |kind, resume| {
+        let name = match (kind, resume) {
+            (1, true) => "file.read.resume",
+            (2, true) => "file.write.resume",
+            (1, _) => "file.read",
+            (2, _) => "file.write",
+            (3, _) => "file.stat",
+            (4, _) => "file.list",
+            (5, _) => "file.mkdir",
+            (6, _) => "file.remove",
+            (7, _) => "file.rename",
+            _ => "file.unsupported",
+        };
+        crate::audit::Operation::begin(service.audit, name)
+    };
+    let Some(op) = begin(request.kind, request.resume.is_some()).await else {
+        abort(&mut send, &mut recv, Code::InternalError);
+        return Ok(());
+    };
+    let operation = std::sync::Mutex::new(op);
     let _worker_slot = match service.workers.try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
+            operation
+                .lock()
+                .unwrap()
+                .finish("refused", Code::LimitExceeded as u64);
             abort(&mut send, &mut recv, Code::LimitExceeded);
             return Ok(());
         }
@@ -222,12 +279,16 @@ async fn worker_relay(
         (crate::process::Account::lookup(&account), _worker_slot)
     });
     let joined = tokio::select! {
-        result=timeout(service.timeout,lookup)=>match result {Ok(r)=>r,Err(_)=>{abort(&mut send,&mut recv,Code::Timeout);return Ok(());}},
-        _=send.stopped()=>{abort(&mut send,&mut recv,Code::NoError);return Ok(());},
+        result=timeout(service.timeout,lookup)=>match result {Ok(r)=>r,Err(_)=>{operation.lock().unwrap().finish("timeout",Code::Timeout as u64);abort(&mut send,&mut recv,Code::Timeout);return Ok(());}},
+        _=send.stopped()=>{operation.lock().unwrap().finish("cancelled",0);abort(&mut send,&mut recv,Code::NoError);return Ok(());},
     };
     let (account, _worker_slot) = match joined {
         Ok(result) => result,
         Err(_) => {
+            operation
+                .lock()
+                .unwrap()
+                .finish("failed", Code::InternalError as u64);
             abort(&mut send, &mut recv, Code::InternalError);
             return Ok(());
         }
@@ -235,6 +296,10 @@ async fn worker_relay(
     let account = match account {
         Ok(Some(a)) => a,
         _ => {
+            operation
+                .lock()
+                .unwrap()
+                .finish("refused", Code::ChannelRejected as u64);
             abort(&mut send, &mut recv, Code::ChannelRejected);
             return Ok(());
         }
@@ -251,6 +316,7 @@ async fn worker_relay(
         match service.resume.acquire(&account, &request) {
             Ok((l, w)) => (Some(l), w),
             Err(status) => {
+                operation.lock().unwrap().finish("refused", status as u64);
                 wire::write_message(&mut send, &p::result(request.id, status, None), peer_limit)
                     .await
                     .map_err(|_| Failure::new(Code::InternalError, "resume refusal"))?;
@@ -268,8 +334,12 @@ async fn worker_relay(
     } else {
         let mut child = match account.file_worker(peer_limit, service.max_size) {
             Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(?e, "file worker start failed");
+            Err(_) => {
+                operation
+                    .lock()
+                    .unwrap()
+                    .finish("failed", Code::ChannelRejected as u64);
+                tracing::warn!("file worker start failed");
                 abort(&mut send, &mut recv, Code::ChannelRejected);
                 return Ok(());
             }
@@ -318,6 +388,13 @@ async fn worker_relay(
                     return Ok::<_, StreamError>(());
                 };
                 exchange.lock().unwrap().incoming(&message)?;
+                if message.kind == wire::FILE_REQUEST {
+                    let q = p::Request::parse(&message)?;
+                    let Some(op) = begin(q.kind, q.resume.is_some()).await else {
+                        return Err(StreamError::Reset(Code::InternalError.varint()));
+                    };
+                    *operation.lock().unwrap() = op;
+                }
                 if message.kind == p::END {
                     lease.lock().unwrap().take();
                 }
@@ -378,6 +455,9 @@ async fn worker_relay(
                     };
                 }
                 exchange.lock().unwrap().outgoing(&m)?;
+                if matches!(m.kind, p::ACCEPTED | p::RESULT) {
+                    observe_worker_reply(&mut operation.lock().unwrap(), &m);
+                }
                 if m.kind == p::RESULT {
                     lease.lock().unwrap().take();
                 }

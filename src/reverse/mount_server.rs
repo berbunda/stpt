@@ -65,12 +65,21 @@ pub fn dispatch(
         let setup = async {
             live()?;
             caller_live()?;
+            let context = crate::audit::Context {
+                session: Some(session),
+                attachment: Some(id),
+                ..info.audit.clone()
+            };
+            let op = crate::audit::Operation::begin(&context, "client.mount")
+                .await
+                .ok_or_else(interrupted)?;
             let opening = tokio::time::Instant::now() + OPEN;
             let streams = deadline(OPEN, async {
                 info.connection.open_bi().await.map_err(local)
             })
             .await?;
             let mut c = Channel::new(&info.connection, streams, info.peer_limit);
+            c.audit = Some(op);
             c.timers.progress = info.progress;
             let r = async {
                 deadline(
@@ -93,6 +102,9 @@ pub fn dispatch(
                 match c.next(USER).await?.kind {
                     APPROVED => {}
                     DENIED => {
+                        if let Some(op) = &mut c.audit {
+                            op.finish("peer_denied", 1);
+                        }
                         c.fin()?;
                         c.eof().await?;
                         c.abort = None;
@@ -132,6 +144,9 @@ pub fn dispatch(
                 )
                 .await?;
                 worker.arm().map_err(local)?;
+                if let Some(op) = &c.audit {
+                    op.stage("mounted", 0);
+                }
                 Ok((worker, output, kind))
             }
             .await;
@@ -191,6 +206,9 @@ pub fn dispatch(
             _=stopped=>Err(interrupted()),r=pump(&mut c,input,output,kind,live)=>r,
         };
         c.outcome(&result);
+        if let Some(op) = &mut c.audit {
+            op.finish("mount_ending", u64::from(result.is_err()));
+        }
     });
     Ok(session_local::Reply::Transfer(pair))
 }
@@ -280,6 +298,7 @@ mod tests {
             q.client.set_max_concurrent_bi_streams(1u32.into());
             let slots = Arc::new(tokio::sync::Semaphore::new(1));
             let info = AttachmentInfo {
+                audit: Default::default(),
                 mount: true,
                 reverse: Some(slots.clone()),
                 max_size: 1,

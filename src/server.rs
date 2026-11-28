@@ -111,7 +111,28 @@ pub fn run(
     };
 
     let listen = listen_address(listen, &config);
-    quic::runtime()?.block_on(async {
+    if (config.recording.is_some() || config.history.is_some()) && config.audit.is_none() {
+        return Err(Error::Audit(std::io::Error::other(
+            "content capture requires the policy event journal [audit]",
+        )));
+    }
+    if let Some(audit) = config.audit {
+        crate::audit::start(audit).map_err(Error::Audit)?;
+    }
+    let recorder = if config.recording.is_some() {
+        Some(
+            crate::audit::recording::start(path.as_deref().unwrap().to_owned())
+                .map_err(Error::Audit)?,
+        )
+    } else {
+        None
+    };
+    let history = if config.history.is_some() {
+        Some(crate::history::Service::start(path.as_ref().unwrap().clone()).map_err(Error::Audit)?)
+    } else {
+        None
+    };
+    let result = quic::runtime()?.block_on(async {
         let shared = Arc::new(Shared {
             forwarding: config.forwarding.clone(),
             forward_budget: Default::default(),
@@ -126,7 +147,7 @@ pub fn run(
                 .unwrap_or(crate::files::DEFAULT_SERVER_CAP),
             deadlines: Deadlines::DEFAULT,
             authorizer: Authorizer::new(keys_dir, Box::new(SystemAccounts)),
-            store: Store::start(policy),
+            store: Store::with_history(policy, history),
         });
         let expiry = {
             let store = shared.file_resume.clone();
@@ -164,7 +185,10 @@ pub fn run(
             );
         }
         Ok(ExitCode::SUCCESS)
-    })
+    });
+    drop(recorder);
+    crate::audit::stop();
+    result
 }
 
 /// Longest wait for the Clients to learn of the shutdown.
@@ -214,28 +238,51 @@ async fn serve(endpoint: Endpoint, shared: Arc<Shared>) {
 /// Authenticated Connection. Every rejection is logged with its exact reason; the
 /// Client gets the code only.
 async fn connection(incoming: Incoming, shared: Arc<Shared>) {
+    let mut audit = crate::audit::Context {
+        connection: Some(crate::audit::reference()),
+        ..Default::default()
+    };
     let remote = incoming.remote_address();
     let connection = match quic::accept(incoming).await {
         Ok(connection) => connection,
         Err(error) => {
-            tracing::info!(%remote, ?error, "handshake failed");
+            let timeout = matches!(
+                error,
+                quic::Error::Connection(quinn::ConnectionError::TimedOut)
+            );
+            audit.event(
+                0,
+                "handshake",
+                if timeout { "timeout" } else { "failed" },
+                if timeout {
+                    Code::Timeout
+                } else {
+                    Code::ProtocolViolation
+                } as u64,
+            );
+            tracing::info!(%remote, "handshake failed");
             return;
         }
     };
     tracing::debug!(%remote, "TLS handshake completed");
-    let Err(end) = serve_connection(&connection, &shared).await;
+    let Err(end) = serve_connection(&connection, &shared, &mut audit).await;
+    let reason = match &end {
+        End::Lost(quinn::ConnectionError::TimedOut) => Code::Timeout as u64,
+        End::Lost(_) => 0,
+        End::Close(f) => f.code as u64,
+    };
+    audit.event(0, "connection", "closed", reason);
     match end {
         // The current address: the Connection may have migrated since the handshake.
-        End::Lost(reason) => {
+        End::Lost(_) => {
             let remote = connection.remote_address();
-            tracing::info!(%remote, ?reason, "Connection closed");
+            tracing::info!(%remote, "Connection closed");
         }
         End::Close(failure) => {
             connection.close(failure.code.varint(), b"");
             tracing::info!(
                 remote = %connection.remote_address(),
                 code = failure.code.name(),
-                reason = %failure.reason,
                 "Connection closed by the Server"
             );
         }
@@ -265,13 +312,12 @@ impl From<StreamError> for End {
     }
 }
 
-/// Runs a Connection until it ends.
-async fn serve_connection(
+async fn negotiate(
     connection: &Connection,
-    shared: &Arc<Shared>,
-) -> Result<Infallible, End> {
+    shared: &Shared,
+) -> Result<(quinn::SendStream, quinn::RecvStream, ServerHello, u64), End> {
     let deadlines = shared.deadlines;
-    let (mut send, mut recv, message) = timeout(deadlines.hello, async {
+    let (mut send, recv, message) = timeout(deadlines.hello, async {
         let (send, mut recv) = connection.accept_bi().await.map_err(StreamError::Lost)?;
         // §8.1: control messages go before Channel data.
         let _ = send.set_priority(control::CONTROL_PRIORITY);
@@ -316,20 +362,45 @@ async fn serve_connection(
     };
     let peer_limit = hello.limits.max_message;
     wire::write_message(&mut send, &answer.to_message(), peer_limit).await?;
-    let established = Instant::now();
-    tracing::info!(
-        remote = %connection.remote_address(),
-        version = format_args!("{:#x}", answer.version),
-        "Connection established"
-    );
+    Ok((send, recv, answer, peer_limit))
+}
 
+/// Runs a Connection until it ends.
+async fn serve_connection(
+    connection: &Connection,
+    shared: &Arc<Shared>,
+    audit: &mut crate::audit::Context,
+) -> Result<Infallible, End> {
+    let deadlines = shared.deadlines;
+    let hello_operation = crate::audit::reference();
+    let (mut send, mut recv, answer, peer_limit) =
+        negotiate(connection, shared).await.inspect_err(|end| {
+            let code = match end {
+                End::Close(f) => f.code,
+                End::Lost(quinn::ConnectionError::TimedOut) => Code::Timeout,
+                End::Lost(_) => Code::ChannelRejected,
+            };
+            audit.event(
+                hello_operation,
+                "handshake",
+                if code == Code::Timeout {
+                    "timeout"
+                } else {
+                    "failed"
+                },
+                code as u64,
+            );
+        })?;
+    let established = Instant::now();
+    audit.event(hello_operation, "connection", "established", 0);
+    tracing::info!(remote = %connection.remote_address(),version = format_args!("{:#x}",answer.version),"Connection established");
     let control = Control {
         connection,
         send: &mut send,
         recv: &mut recv,
         peer_limit,
     };
-    let accepted = authenticate(control, shared, established + deadlines.auth).await?;
+    let accepted = authenticate(control, shared, established + deadlines.auth, audit).await?;
     tracing::info!(
         remote = %connection.remote_address(),
         account = ?accepted.account,
@@ -343,9 +414,10 @@ async fn serve_connection(
     connection
         .set_max_concurrent_bi_streams(VarInt::from_u32(1 + MAX_CHANNELS + forwarding_streams));
     let context = ChannelContext {
+        audit: audit.clone(),
         ordinary: Arc::new(tokio::sync::Semaphore::new(MAX_CHANNELS as usize)),
         forwarding: crate::forwarding::selected(&answer.capabilities).map(|selection| {
-            crate::forwarding::runtime::State::new(
+            let mut state = crate::forwarding::runtime::State::new(
                 connection.clone(),
                 peer_limit,
                 selection,
@@ -359,7 +431,9 @@ async fn serve_connection(
                         .unwrap_or_default(),
                 ),
                 shared.forward_budget.clone(),
-            )
+            );
+            Arc::get_mut(&mut state).unwrap().audit = audit.clone();
+            state
         }),
         #[cfg(target_os = "linux")]
         mount: crate::hello::mount(&answer.capabilities),
@@ -384,27 +458,57 @@ async fn serve_connection(
 
     // §8.4: requests run concurrently; their results go out in the order they are
     // ready, through one writer of the control stream.
-    let (results, mut ready) = mpsc::channel::<wire::Message>(MAX_OUTSTANDING);
+    enum Reply {
+        Ordinary(wire::Message),
+        History(crate::history::Page),
+    }
+    let (results, mut ready) = mpsc::channel::<(Option<u64>, Reply)>(MAX_OUTSTANDING);
+    let outstanding = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let completed = outstanding.clone();
     tokio::spawn(async move {
-        while let Some(result) = ready.recv().await {
-            if wire::write_message(&mut send, &result, peer_limit)
-                .await
-                .is_err()
-            {
+        while let Some((id, result)) = ready.recv().await {
+            let sent = match result {
+                Reply::Ordinary(m) => wire::write_message(&mut send, &m, peer_limit).await,
+                Reply::History(page) => page.write(&mut send).await,
+            };
+            if sent.is_err() {
                 return;
+            }
+            if let Some(id) = id {
+                completed.lock().unwrap().remove(&id);
             }
         }
         // Kept until the Connection ends: dropping it would end the control stream.
         std::future::pending::<()>().await;
     });
     let context = Arc::new(crate::requests::Context {
+        audit: audit.clone(),
         store: shared.store.clone(),
         account: accepted.account.clone(),
         peer_limit,
     });
-    let outstanding = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let history_selected = crate::history::selected(&answer.capabilities);
     loop {
-        let message = control_message(&mut recv, State::Authenticated).await?;
+        let message = read_control(&mut recv).await?;
+        let check =
+            control::check(message.kind, Sender::Client, State::Authenticated).and_then(|()| {
+                if message.kind == wire::SESSION_HISTORY && !history_selected {
+                    Err(Failure::violation("Session history not negotiated"))
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err(f) = check {
+            if message.kind == wire::SESSION_HISTORY {
+                audit.event(
+                    crate::audit::reference(),
+                    "history.read",
+                    "refused",
+                    f.code as u64,
+                );
+            }
+            return Err(f.into());
+        }
         debug_assert!(control::is_request(message.kind));
         let id = control::request_id(&message)?;
         let request = crate::requests::parse(&message)?;
@@ -416,19 +520,32 @@ async fn serve_connection(
             outstanding.len() < MAX_OUTSTANDING && outstanding.insert(id)
         };
         if !admitted {
+            let (actor, event) = crate::requests::audit_context(&request, &context);
+            actor.event(
+                crate::audit::reference(),
+                event,
+                "refused",
+                Code::LimitExceeded as u64,
+            );
             let _ = results
-                .send(control::request_result(id, Code::LimitExceeded))
+                .send((
+                    None,
+                    Reply::Ordinary(control::request_result(id, Code::LimitExceeded)),
+                ))
                 .await;
             continue;
         }
         tracing::debug!(remote = %connection.remote_address(), kind = message.kind, id, "request");
-        let (results, outstanding) = (results.clone(), outstanding.clone());
+        let results = results.clone();
         let context = context.clone();
         tokio::spawn(async move {
-            let result = crate::requests::handle(id, request, &context).await;
-
-            outstanding.lock().unwrap().remove(&id);
-            let _ = results.send(result).await;
+            let result = match request {
+                crate::requests::Request::History { session, after } => Reply::History(
+                    crate::history::Page::prepare(id, session, after, &context).await,
+                ),
+                other => Reply::Ordinary(crate::requests::handle(id, other, &context).await),
+            };
+            let _ = results.send((Some(id), result)).await;
         });
     }
 }
@@ -451,6 +568,7 @@ async fn authenticate(
     control: Control<'_>,
     shared: &Arc<Shared>,
     deadline: Instant,
+    audit: &mut crate::audit::Context,
 ) -> Result<Accepted, End> {
     let deadlines = shared.deadlines;
     let remote = control.connection.remote_address();
@@ -460,6 +578,7 @@ async fn authenticate(
         let message = timeout_at(deadline, control_message(control.recv, State::Established))
             .await
             .map_err(|_| {
+                audit.event(0, "authentication", "timeout", Code::Timeout as u64);
                 Failure::new(
                     Code::Timeout,
                     format!(
@@ -482,15 +601,18 @@ async fn authenticate(
             tokio::task::spawn_blocking(move || worker.authorizer.decide(&deciding, &exporter))
                 .await
                 .map_err(|e| Failure::new(Code::InternalError, format!("authorization: {e}")))?;
+        let op = crate::audit::reference();
         let success = match decision {
-            Ok(accepted) => Some(accepted),
-            Err(reason) => {
+            Ok(accepted) if audit.admit(op, "authentication").await => {
+                audit.actor = Some(Arc::new((accepted.account.clone(), accepted.fingerprint)));
+                audit.event(op, "authentication", "accepted", 0);
+                Some(accepted)
+            }
+            _ => {
                 failures += 1;
+                audit.event(op, "authentication", "refused", Code::AuthFailed as u64);
                 tracing::info!(
                     %remote,
-                    account = ?request.account,
-                    key = %auth::ed25519_spki(&request.key).fingerprint(),
-                    %reason,
                     attempt = failures,
                     "authentication failed"
                 );
@@ -512,6 +634,7 @@ async fn authenticate(
 /// What the Channels of an Authenticated Connection need to know.
 #[derive(Clone)]
 struct ChannelContext {
+    audit: crate::audit::Context,
     ordinary: Arc<tokio::sync::Semaphore>,
     forwarding: Option<Arc<crate::forwarding::runtime::State>>,
     #[cfg(target_os = "linux")]
@@ -575,6 +698,17 @@ async fn open_channel(
             match context.ordinary.clone().try_acquire_owned() {
                 Ok(p) => Some(p),
                 Err(_) => {
+                    let event = match control::channel_kind(m) {
+                        Ok(control::TERMINAL) => "terminal.open",
+                        Ok(crate::files::KIND) => "file.open",
+                        _ => "channel.open",
+                    };
+                    context.audit.event(
+                        crate::audit::reference(),
+                        event,
+                        "refused",
+                        Code::LimitExceeded as u64,
+                    );
                     let _ = send.reset(Code::LimitExceeded.varint());
                     let _ = recv.stop(Code::LimitExceeded.varint());
                     return;
@@ -601,6 +735,7 @@ async fn open_channel(
                         context.peer_limit,
                         budget,
                         crate::files::Service {
+                            audit: &context.audit,
                             account: &context.account,
                             max_size: context.max_file_size,
                             timeout: context.file_timeout,
@@ -618,6 +753,7 @@ async fn open_channel(
             },
             Ok(control::TERMINAL) => {
                 let channel = crate::attachment::Channel {
+                    audit: context.audit,
                     #[cfg(target_os = "linux")]
                     mount: context.mount,
                     reverse: context.reverse,
@@ -655,7 +791,6 @@ async fn open_channel(
     tracing::info!(
         %remote,
         code = failure.code.name(),
-        reason = %failure.reason,
         "Connection closed by the Server"
     );
 }
@@ -666,11 +801,14 @@ async fn control_message(
     recv: &mut quinn::RecvStream,
     state: State,
 ) -> Result<wire::Message, StreamError> {
-    let message = wire::read_message(recv, DEFAULT_MESSAGE_LIMIT)
-        .await?
-        .ok_or_else(|| Failure::violation("control stream ended"))?;
+    let message = read_control(recv).await?;
     control::check(message.kind, Sender::Client, state)?;
     Ok(message)
+}
+async fn read_control(recv: &mut quinn::RecvStream) -> Result<wire::Message, StreamError> {
+    wire::read_message(recv, DEFAULT_MESSAGE_LIMIT)
+        .await?
+        .ok_or_else(|| Failure::violation("control stream ended").into())
 }
 
 /// Failure for a stream error other than a lost Connection.
@@ -708,6 +846,9 @@ fn listen_address(cli: Option<SocketAddr>, config: &ServerConfig) -> SocketAddr 
 #[cfg(test)]
 mod tests {
     include!("forwarding/server_review.rs");
+    include!("audit/server_review.rs");
+    include!("audit/recording_review.rs");
+    include!("history/review.rs");
     use super::*;
     use crate::auth::UserKey;
     use crate::authorized::Accounts;
@@ -728,11 +869,11 @@ mod tests {
     };
 
     /// The only Account of a test Server.
-    struct Only(String);
+    struct Only(Vec<String>);
 
     impl Accounts for Only {
         fn exists(&self, name: &str) -> bool {
-            name == self.0
+            self.0.iter().any(|account| account == name)
         }
     }
 
@@ -740,6 +881,7 @@ mod tests {
     /// store and authorizes `user` for one Account, `alice` unless chosen otherwise.
     #[cfg_attr(not(unix), allow(dead_code))]
     struct Peer {
+        keys_dir: Option<std::path::PathBuf>,
         endpoint: Endpoint,
         connection: Connection,
         user: Arc<UserKey>,
@@ -793,6 +935,14 @@ mod tests {
             account: &str,
             shared: impl FnOnce(Authorizer) -> Shared,
         ) -> Self {
+            Self::serve_accounts(account, &[], shared).await
+        }
+
+        async fn serve_accounts(
+            account: &str,
+            others: &[&str],
+            shared: impl FnOnce(Authorizer) -> Shared,
+        ) -> Self {
             use std::sync::atomic::{AtomicUsize, Ordering};
             static SERVERS: AtomicUsize = AtomicUsize::new(0);
             let key = ServerKey::generate();
@@ -809,14 +959,20 @@ mod tests {
                 account,
                 &format!("{} test\n", user.public_key().to_base64()),
             );
-            let authorizer = Authorizer::new(dir, Box::new(Only(account.to_owned())));
+            let accounts = std::iter::once(account)
+                .chain(others.iter().copied())
+                .map(str::to_owned)
+                .collect();
+            let authorizer = Authorizer::new(dir.clone(), Box::new(Only(accounts)));
             let shared = Arc::new(shared(authorizer));
             tokio::spawn(async move {
                 while let Some(incoming) = server.accept().await {
                     tokio::spawn(connection(incoming, shared.clone()));
                 }
             });
-            Self::connect(addr, key.public_key(), user, account).await
+            let mut peer = Self::connect(addr, key.public_key(), user, account).await;
+            peer.keys_dir = Some(dir);
+            peer
         }
 
         async fn connect(
@@ -835,6 +991,7 @@ mod tests {
                 .unwrap();
             Self {
                 endpoint,
+                keys_dir: None,
                 connection,
                 user,
                 account: account.to_owned(),

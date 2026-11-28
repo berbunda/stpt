@@ -88,14 +88,23 @@ const AFTER_KILL: Duration = Duration::from_secs(1);
 
 /// All Sessions of the Server, ordered by ID (§15.10).
 pub struct Store {
+    pub history: Option<Arc<crate::history::Service>>,
     sessions: Mutex<BTreeMap<SessionId, Arc<Session>>>,
     pub policy: Policy,
 }
 
 impl Store {
-    /// A new store; applies Retention Policy in a task of the current runtime.
+    #[cfg(test)]
     pub fn start(policy: Policy) -> Arc<Self> {
+        Self::with_history(policy, None)
+    }
+    /// A new store; applies Retention Policy in a task of the current runtime.
+    pub fn with_history(
+        policy: Policy,
+        history: Option<Arc<crate::history::Service>>,
+    ) -> Arc<Self> {
         let store = Arc::new(Self {
+            history,
             sessions: Mutex::new(BTreeMap::new()),
             policy,
         });
@@ -150,6 +159,10 @@ impl Store {
                 format!("Session name {name:?} in use"),
             ));
         }
+        let history_endpoint = self
+            .history
+            .as_ref()
+            .and_then(|h| crate::history::Endpoint::open(h, owner, id, &mut env));
         let local = crate::session_local::Endpoint::new(id, &mut env)
             .map_err(|e| rejected(format!("Session endpoint: {e}")))?;
         let spawn_failed = |e| rejected(format!("starting the program: {e}"));
@@ -217,6 +230,15 @@ impl Store {
         });
         sessions.insert(id, session.clone());
         drop(sessions);
+        crate::audit::Context {
+            session: Some(id),
+            actor: Some(Arc::new((
+                owner.to_owned(),
+                crate::auth::ed25519_spki(&session.creator.key).fingerprint(),
+            ))),
+            ..Default::default()
+        }
+        .event(0, "session", "created", 0);
         tracing::info!(
             account = ?owner,
             session = %id,
@@ -224,7 +246,11 @@ impl Store {
             pty = session.pty(),
             "Session created"
         );
-        tokio::spawn(session.clone().run(self.clone(), child, output, local));
+        tokio::spawn(
+            session
+                .clone()
+                .run(self.clone(), child, output, local, history_endpoint),
+        );
         Ok(session)
     }
 
@@ -248,8 +274,16 @@ impl Store {
         self.sessions.lock().expect("store lock")
     }
 
+    pub fn with_owner<T>(&self, owner: &str, id: SessionId, f: impl FnOnce(bool) -> T) -> T {
+        let sessions = self.lock();
+        f(sessions.get(&id).is_some_and(|s| s.owner == owner))
+    }
     fn remove(&self, id: SessionId) {
-        self.lock().remove(&id);
+        let mut sessions = self.lock();
+        sessions.remove(&id);
+        if let Some(h) = &self.history {
+            h.remove(id);
+        }
     }
 
     /// Applies Retention Policy and detach timeouts (§15.8).
@@ -265,6 +299,11 @@ impl Store {
                     session.deadline(&inner).is_some_and(|d| d <= now)
                 };
                 if due {
+                    crate::audit::Context {
+                        session: Some(session.id),
+                        ..Default::default()
+                    }
+                    .event(0, "session", "expired", 0);
                     tracing::info!(session = %session.id, "Retention Policy ends the Session");
                     let (session, store) = (session.clone(), self.clone());
                     tokio::spawn(async move { session.terminate(&store, false).await });
@@ -316,6 +355,7 @@ pub enum Event {
 /// Who is attached, for the Session list (§15.10).
 #[derive(Debug, Clone)]
 pub struct AttachmentInfo {
+    pub audit: crate::audit::Context,
     #[cfg(target_os = "linux")]
     pub mount: bool,
     pub reverse: Option<Arc<tokio::sync::Semaphore>>,
@@ -432,7 +472,29 @@ impl Session {
         self.leader
             .is_some_and(|leader| process::in_session_job(leader, pid))
     }
+    pub(crate) fn history_pid(&self) -> Option<u32> {
+        self.leader.map(|p| p.as_raw() as u32)
+    }
     pub fn local_request(
+        &self,
+        action: crate::session_local::Action,
+    ) -> Result<crate::session_local::Reply, String> {
+        let result = self.route_local_request(action);
+        if result.is_err() {
+            crate::audit::Context {
+                session: Some(self.id),
+                ..Default::default()
+            }
+            .event(
+                crate::audit::reference(),
+                "client.route",
+                "refused",
+                Code::ChannelRejected as u64,
+            );
+        }
+        result
+    }
+    fn route_local_request(
         &self,
         action: crate::session_local::Action,
     ) -> Result<crate::session_local::Reply, String> {
@@ -903,6 +965,11 @@ impl Session {
     fn finish(&self, store: &Store, how: &str) {
         store.remove(self.id);
         self.terminated.send_replace(true);
+        crate::audit::Context {
+            session: Some(self.id),
+            ..Default::default()
+        }
+        .event(0, "session", "removed", 0);
         tracing::info!(session = %self.id, how, "Session ended");
     }
 
@@ -914,8 +981,15 @@ impl Session {
         mut child: Child,
         mut output: Output,
         local: crate::session_local::Endpoint,
+        history_endpoint: Option<crate::history::Endpoint>,
     ) {
         let exit = {
+            let reporter = async {
+                if let Some(ep) = history_endpoint {
+                    ep.serve(&self).await;
+                }
+                std::future::pending::<()>().await
+            };
             let pump = self.pump(&mut output, &mut child);
             tokio::pin!(pump);
             let service = async {
@@ -923,8 +997,10 @@ impl Session {
                 if let Err(error) = local.serve(&self).await {
                     tracing::warn!(%error,"Session command endpoint stopped");
                 }
+                std::future::pending::<()>().await
             };
-            tokio::select! {exit=&mut pump=>exit, ()=service=>pump.await}
+            // Pin the producer identity before the pump can reap its process.
+            tokio::select! {biased; ()=reporter=>unreachable!(), exit=&mut pump=>exit, ()=service=>unreachable!()}
         };
         let (targets, terminated) = {
             let mut inner = self.lock();
@@ -944,6 +1020,11 @@ impl Session {
             };
             (targets(&inner), terminated)
         };
+        crate::audit::Context {
+            session: Some(self.id),
+            ..Default::default()
+        }
+        .event(0, "process", "exited", 0);
         tracing::info!(session = %self.id, ?exit, "program exited");
         self.deliver(targets, Event::Exit(exit)).await;
         if terminated {
@@ -1007,6 +1088,7 @@ impl Session {
                     inner.buffer.screen_starts(start + index as u64);
                 }
             }
+            crate::audit::recording::output(&self.owner, self.id, self.pty(), &piece);
             inner.buffer.push(piece.0, piece.1.clone());
             targets(&inner)
         };

@@ -1,4 +1,5 @@
 mod attachment;
+mod audit;
 mod auth;
 mod authorized;
 mod buffer;
@@ -28,6 +29,7 @@ mod forwarding;
 #[cfg(target_os = "linux")]
 mod fuse_mount;
 mod hello;
+mod history;
 mod identity;
 mod listing;
 mod logging;

@@ -228,6 +228,7 @@ impl Drop for Guard {
     }
 }
 pub struct State {
+    pub audit: crate::audit::Context,
     pub connection: quinn::Connection,
     pub limit: u64,
     selection: Selection,
@@ -251,6 +252,7 @@ impl State {
         let account_budget = global.account(account.as_deref().unwrap_or("client"));
         Arc::new(Self {
             connection,
+            audit: Default::default(),
             limit,
             budget: Budget::new(selection.rules, selection.flows),
             selection,
@@ -308,8 +310,8 @@ impl State {
             }
             _ => None,
         };
-        if let Some(f) = f {
-            tracing::debug!(reason=?f.reason,"forwarding violation");
+        if f.is_some() {
+            tracing::debug!("forwarding violation");
             self.connection.close(Code::ProtocolViolation.varint(), b"");
         }
     }
@@ -338,6 +340,17 @@ impl State {
             _ => Err(bad("invalid forwarding Channel").into()),
         };
         if let Err(e) = result {
+            if self.account.is_some() && kind.is_ok_and(|k| k == FLOW) {
+                self.audit.event(
+                    crate::audit::reference(),
+                    "forward.flow",
+                    "stream_failed",
+                    match &e {
+                        Error::Status(s) => *s as u64,
+                        _ => Status::Failed as u64,
+                    },
+                );
+            }
             self.fail_stream(&mut send, &mut recv, &e)
         }
     }
@@ -360,6 +373,14 @@ impl State {
     ) -> Result<()> {
         let deadline = Instant::now() + self.timers.open;
         let rule = Rule::parse(m)?;
+        let name = match rule.mode {
+            1 => "forward.local.rule",
+            2 => "forward.remote.rule",
+            _ => "forward.dynamic.rule",
+        };
+        let mut audit = crate::audit::Operation::begin(&self.audit, name)
+            .await
+            .ok_or(Status::Failed)?;
         if !self.selection.modes.contains(&rule.mode) {
             return Err(bad("unselected forwarding mode").into());
         }
@@ -411,6 +432,7 @@ impl State {
         let (guard, listener) = match setup {
             Ok(v) => v,
             Err(Error::Status(s)) => {
+                audit.finish("refused", s as u64);
                 let reply = s.reply(READY, None);
                 tokio::select! {biased;
                     _=send.stopped()=>return Ok(()),
@@ -434,11 +456,14 @@ impl State {
         }
 
         guard.live.phase.send_replace(Phase::Active);
-        if let Some(listener) = listener {
+        audit.stage("active", 0);
+        let result = if let Some(listener) = listener {
             tokio::select! {r=self.rule_end(send,recv)=>r,r=self.listen(listener,guard.id,guard.live.clone(),None,vec![])=>r}
         } else {
             self.rule_end(send, recv).await
-        }
+        };
+        audit.finish("closed", u64::from(result.is_err()));
+        result
     }
     async fn receive_flow(
         self: &Arc<Self>,
@@ -504,6 +529,20 @@ impl State {
             self.policy.as_ref(),
             Some(lease.clone()),
         );
+        let name = match live.rule.mode {
+            1 => "forward.local.flow",
+            2 => "forward.remote.flow",
+            _ => "forward.dynamic.flow",
+        };
+        let mut audit = if self.account.is_some() {
+            Some(
+                crate::audit::Operation::begin(&self.audit, name)
+                    .await
+                    .ok_or(Status::Failed)?,
+            )
+        } else {
+            None
+        };
         let connected = tokio::select! {biased;
             _=revoked(live.phase.subscribe())=>return Err(Status::Denied.into()),
             _=send.stopped()=>return Err(Status::Failed.into()),
@@ -517,6 +556,13 @@ impl State {
             Ok(s) => (Status::Ok, Some(s)),
             Err(s) => (s, None),
         };
+        if let Some(op) = &mut audit {
+            if status == Status::Ok {
+                op.stage("connected", 0);
+            } else {
+                op.finish("refused", status as u64);
+            }
+        }
         let bound = socket.as_ref().map(TcpStream::local_addr).transpose()?;
         let reply = status.reply(CONNECTED, bound);
         tokio::select! {biased;
@@ -533,7 +579,11 @@ impl State {
                 r=timeout(self.timers.open,next_frame(recv,self.timers.progress))=>match r.map_err(|_|Error::Timeout)??{None=>Ok(()),Some(_)=>Err(bad("DATA after failed CONNECTED").into())}
             };
         };
-        self.relay(socket, send, recv, &live).await
+        let result = self.relay(socket, send, recv, &live).await;
+        if let Some(op) = &mut audit {
+            op.finish("closed", u64::from(result.is_err()));
+        }
+        result
     }
     pub async fn open_rule(
         self: &Arc<Self>,
@@ -661,8 +711,14 @@ impl State {
                 Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},
                 r=listener.accept()=>{
                     let (socket,source)=r?;
-                    if !live.active()||!ingress.is_empty()&&!ingress.iter().any(|n|n.contains(source.ip()))||self.policy.as_ref().is_some_and(|p|!p.ingress(source.ip())){continue}
-                    let Ok(permits)=self.reserve(false)else{continue};let state=self.clone();let live=live.clone();
+                    if !live.active()||!ingress.is_empty()&&!ingress.iter().any(|n|n.contains(source.ip()))||self.policy.as_ref().is_some_and(|p|!p.ingress(source.ip())){
+                        if self.account.is_some(){self.audit.event(crate::audit::reference(),"forward.remote.flow","refused",Status::Denied as u64);}
+                        continue
+                    }
+                    let Ok(permits)=self.reserve(false)else{
+                        if self.account.is_some(){self.audit.event(crate::audit::reference(),"forward.remote.flow","refused",Status::Limit as u64);}
+                        continue
+                    };let state=self.clone();let live=live.clone();
                     tasks.spawn(async move{let _permits=permits;let r=state.outgoing(socket,id,live).await;if let Err(e)=r{state.report(&e)}});
                 }
             }
@@ -675,6 +731,15 @@ impl State {
         live: Arc<Live>,
     ) -> Result<()> {
         let mut phase = live.phase.subscribe();
+        let mut audit = if self.account.is_some() {
+            Some(
+                crate::audit::Operation::begin(&self.audit, "forward.remote.flow")
+                    .await
+                    .ok_or(Status::Failed)?,
+            )
+        } else {
+            None
+        };
         let run = async {
             let target = if live.rule.mode == 3 {
                 Some(
@@ -715,6 +780,9 @@ impl State {
                             .map_err(|_| Error::Timeout)??
                     }
                     if s != Status::Ok {
+                        if let Some(op) = &mut audit {
+                            op.finish("peer_refused", s as u64);
+                        }
                         let streams = pair.as_mut().unwrap();
                         let _ = streams.send.finish();
                         match timeout(
@@ -729,7 +797,14 @@ impl State {
                         }
                     } else {
                         let Streams { send, recv, .. } = pair.as_mut().unwrap();
-                        self.relay(socket, send, recv, &live).await
+                        if let Some(op) = &audit {
+                            op.stage("peer_connected", 0);
+                        }
+                        let result = self.relay(socket, send, recv, &live).await;
+                        if let Some(op) = &mut audit {
+                            op.finish("closed", u64::from(result.is_err()));
+                        }
+                        result
                     }
                 }
                 Ok(Err(e)) | Err(e) => {

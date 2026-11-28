@@ -63,7 +63,20 @@ pub fn init(role: Role, level: Level) {
         .with_ansi(false);
     match role {
         Role::Client => builder.without_time().with_target(false).init(),
-        Role::Server => builder.init(),
+        Role::Server => {
+            use tracing_subscriber::prelude::*;
+            // Transport libraries can include raw peer fields in trace diagnostics.
+            let targets = tracing_subscriber::filter::Targets::new()
+                .with_target("stpt", LevelFilter::from(level));
+            tracing_subscriber::registry()
+                .with(
+                    tracing_subscriber::fmt::layer()
+                        .with_writer(std::io::stderr)
+                        .with_ansi(false)
+                        .with_filter(targets),
+                )
+                .init();
+        }
     }
 }
 

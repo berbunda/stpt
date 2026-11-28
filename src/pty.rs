@@ -72,10 +72,27 @@ impl Master {
 
     /// Writes all of `data` as input, waiting while the PTY input buffer is full.
     pub async fn write_all(&self, mut data: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        let split = crate::audit::recording::review_write_size(data) < data.len();
         while !data.is_empty() {
+            #[cfg(not(test))]
+            let bytes = data;
+            #[cfg(test)]
+            let bytes = &data[..crate::audit::recording::review_write_size(data)];
             let mut guard = self.0.writable().await?;
-            match guard.try_io(|fd| Ok(nix::unistd::write(fd.get_ref(), data)?)) {
-                Ok(Ok(n)) => data = &data[n..],
+            match guard.try_io(|fd| Ok(nix::unistd::write(fd.get_ref(), bytes)?)) {
+                Ok(Ok(n)) => {
+                    data = &data[n..];
+                    #[cfg(test)]
+                    if split && n == 1 && data == b"y" {
+                        drop(guard);
+                        crate::audit::recording::SHORT_WRITE
+                            .get()
+                            .unwrap()
+                            .notified()
+                            .await;
+                    }
+                }
                 Ok(Err(e)) => return Err(e),
                 Err(_would_block) => continue,
             }

@@ -157,6 +157,9 @@ impl ServerHello {
             version,
             capabilities: {
                 let mut caps = crate::files::select(&hello.capabilities, file_cap);
+                if crate::history::selected(&hello.capabilities) {
+                    caps.push((crate::history::CAP, Value::Uint(1)));
+                }
                 if reverse_limit(&hello.capabilities).is_some() {
                     caps.push((2, crate::files::parameters(1)));
                 }
@@ -225,6 +228,15 @@ impl ServerHello {
             && !(mount(&self.capabilities) && mount(&offered.capabilities))
         {
             return Err(Failure::violation("invalid mount selection"));
+        }
+        if self
+            .capabilities
+            .iter()
+            .any(|(id, _)| *id == crate::history::CAP)
+            && !(crate::history::selected(&self.capabilities)
+                && crate::history::selected(&offered.capabilities))
+        {
+            return Err(Failure::violation("invalid Session history selection"));
         }
         crate::files::check_selection(&self.capabilities, &offered.capabilities)?;
         crate::forwarding::check(&self.capabilities, &offered.capabilities)?;
