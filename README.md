@@ -242,6 +242,16 @@ The available rights are `create` (start a Session), `attach` (join an existing 
 Only root may change these files: the directory and the files must belong to root and must not be writable by group or others (`chmod 755` for the directory, `644` for the files), otherwise the Server ignores them. A refused login tells the Client nothing about the reason; the Server log has it.
 </details>
 
+### FIDO2 user keys
+
+On the Client, install the libfido2 command-line tools and select a CTAP2 device supporting Ed25519 with `fido2-token -L`. On Windows set `STPT_FIDO2_TOOLS` to the absolute directory containing `fido2-cred.exe` and `fido2-assert.exe`. Linux defaults to `/usr/bin` and accepts the same directory override.
+
+1. Run `stpt keygen -i CREDENTIAL --fido-device DEVICE --label laptop`. Follow the local token prompt. The new protected descriptor contains the credential ID and public key.
+2. Give the administrator the complete printed `fido2:...` line. Install it in the intended Account file, optionally prefixed with `allow=` rights. Keep the method prefix.
+3. Run `stpt sessions ACCOUNT@HOST -i CREDENTIAL --fido-device DEVICE` and confirm presence on the token. The same options work with `connect` and `exec`. Each new authentication, including reconnect, requires a new assertion.
+
+The profile supports external Ed25519 credentials with user presence. PIN handling during enrollment belongs to the local libfido2 tool. The server trusts the administrator's enrollment decision and does not certify token make or model.
+
 # Configuration
 TOML files, optional; `--config PATH` uses another file.
 

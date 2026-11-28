@@ -166,7 +166,7 @@ impl ServerHello {
                 caps
             },
             limits: Limits::default(),
-            auth_methods: vec![AUTH_PUBLICKEY_ED25519],
+            auth_methods: vec![AUTH_PUBLICKEY_ED25519, crate::auth::FIDO2],
         })
     }
 
@@ -389,7 +389,10 @@ mod tests {
         let answer = ServerHello::answer(&hello).unwrap();
         assert_eq!(answer.version, WIRE_VERSION);
         assert!(answer.capabilities.is_empty());
-        assert_eq!(answer.auth_methods, [AUTH_PUBLICKEY_ED25519]);
+        assert_eq!(
+            answer.auth_methods,
+            [AUTH_PUBLICKEY_ED25519, crate::auth::FIDO2]
+        );
         let decoded = ServerHello::from_message(&decode(&answer.to_message())).unwrap();
         assert_eq!(decoded, answer);
         decoded.check(&hello).unwrap();

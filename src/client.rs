@@ -41,6 +41,20 @@ pub const AUTH_RESULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// File name of the user key in the Client configuration directory.
 pub const USER_KEY_FILE: &str = "id_ed25519";
 
+enum LoginKey {
+    Software(UserKey),
+    Fido(crate::fido::Credential),
+}
+
+impl LoginKey {
+    fn public_key(&self) -> crate::identity::PublicKey {
+        match self {
+            Self::Software(key) => key.public_key(),
+            Self::Fido(key) => key.public.clone(),
+        }
+    }
+}
+
 pub fn user_key_path(identity: Option<std::path::PathBuf>) -> Result<std::path::PathBuf, Error> {
     identity
         .or_else(|| config::client_dir().map(|dir| dir.join(USER_KEY_FILE)))
@@ -128,7 +142,10 @@ pub fn run(command: ClientCommand, common: &Common) -> Result<ExitCode, Error> {
     };
     let mut store = trust_store()?;
     let key_path = user_key_path(remote.identity.clone())?;
-    let key = load_user_key(&key_path)?;
+    let key = match remote.fido_device.as_deref() {
+        Some(device) => LoginKey::Fido(crate::fido::Credential::load(&key_path, device)?),
+        None => LoginKey::Software(load_user_key(&key_path)?),
+    };
     let runtime = quic::runtime()?;
     let _guard = runtime.enter();
     let addr = resolve(&remote.destination.address)?;
@@ -186,7 +203,7 @@ async fn login_to_offer(
     remote: &Remote,
     addr: SocketAddr,
     store: &mut TrustStore,
-    key: &UserKey,
+    key: &LoginKey,
     confirm: impl Fn(&Address, &Fingerprint) -> Result<bool, Error>,
     services: (bool, bool, bool),
     consent: Option<crate::consent::Pair>,
@@ -233,6 +250,12 @@ async fn login_to_offer(
         version = format_args!("{:#x}", hello.version),
         "Connection established"
     );
+    if matches!(key, LoginKey::Fido(_)) && !hello.auth_methods.contains(&auth::FIDO2) {
+        connection.close().await;
+        return Err(Error::Fido(io::Error::other(
+            "Server did not offer fido2-ed25519",
+        )));
+    }
     let account = &remote.destination.account;
     let accepted = connection
         .authenticate(account, key, AUTH_RESULT_TIMEOUT)
@@ -242,7 +265,15 @@ async fn login_to_offer(
         return Err(Error::AuthRejected {
             account: account.clone(),
             fingerprint: key.public_key().fingerprint(),
-            key_line: key.public_key().to_base64(),
+            key_line: format!(
+                "{}{}",
+                if matches!(key, LoginKey::Fido(_)) {
+                    "fido2:"
+                } else {
+                    ""
+                },
+                key.public_key().to_base64()
+            ),
         });
     }
     if let Some(pair) = connection.consent.as_mut() {
@@ -717,10 +748,15 @@ impl Connection {
     async fn authenticate(
         &mut self,
         account: &str,
-        key: &UserKey,
+        key: &LoginKey,
         deadline: Duration,
     ) -> Result<bool, Error> {
-        match self.exchange_auth(account, key, deadline).await {
+        let exporter = auth::exporter(&self.connection).map_err(Error::Protocol)?;
+        let request = match key {
+            LoginKey::Software(k) => k.request(&exporter, account),
+            LoginKey::Fido(k) => k.assertion(&exporter, account).await.map_err(Error::Fido)?,
+        };
+        match self.exchange_auth(account, request, deadline).await {
             Ok(accepted) => Ok(accepted),
             Err(error) => Err(self.failed(error).await),
         }
@@ -775,15 +811,13 @@ impl Connection {
     async fn exchange_auth(
         &mut self,
         account: &str,
-        key: &UserKey,
+        request: auth::AuthRequest,
         deadline: Duration,
     ) -> Result<bool, StreamError> {
-        let exporter = auth::exporter(&self.connection)?;
         let (send, recv) = self
             .control
             .as_mut()
             .expect("HELLO opened the control stream");
-        let request = key.request(&exporter, account);
         wire::write_message(send, &request.to_message(), self.peer_limit).await?;
         let message = reply(recv, deadline, "AUTH_RESULT", State::Established).await?;
         let accepted = auth::result_from_message(&message)?;
@@ -940,7 +974,7 @@ struct Login<'a> {
     consent: Option<crate::consent::Pair>,
     remote: &'a Remote,
     store: &'a mut TrustStore,
-    key: &'a UserKey,
+    key: &'a LoginKey,
     /// How long automatic reattach keeps trying; zero: it is off.
     reattach: Duration,
 }
@@ -1878,6 +1912,7 @@ mod tests {
                     .unwrap(),
                 fingerprint,
                 identity: None,
+                fido_device: None,
             }
         }
     }
@@ -2032,6 +2067,7 @@ mod tests {
             destination: format!("alice@{addr}").parse().unwrap(),
             fingerprint: Some(key.public_key().fingerprint()),
             identity: None,
+            fido_device: None,
         };
         let mut connection = connect(&remote, addr, &mut store, never_asked)
             .await
@@ -2089,12 +2125,13 @@ mod tests {
                     destination: format!("alice@{addr}").parse().unwrap(),
                     fingerprint: Some(key.public_key().fingerprint()),
                     identity: None,
+                fido_device: None,
                 };
                 let mut connection = connect(&remote, addr, &mut store, never_asked).await.unwrap();
                 assert!(matches!(connection.open_files().await, Err(StreamError::Failure(failure)) if failure.code == Code::ChannelRejected));
                 connection.exchange_hello_offer(Duration::from_secs(1), ClientHello::with_files(1)).await.unwrap();
                 assert!(matches!(connection.open_files().await, Err(StreamError::Failure(failure)) if failure.code == Code::ChannelRejected));
-                assert!(connection.authenticate("alice", &UserKey::generate(), Duration::from_secs(1)).await.unwrap());
+                assert!(connection.authenticate("alice", &LoginKey::Software(UserKey::generate()), Duration::from_secs(1)).await.unwrap());
                 if select_files {
                     let channel = connection.open_files().await.unwrap();
                     assert!(matches!(connection.open_files().await, Err(StreamError::Failure(failure)) if failure.code == Code::LimitExceeded));
@@ -2206,13 +2243,18 @@ mod tests {
             destination: format!("alice@{addr}").parse().unwrap(),
             fingerprint: Some(key.public_key().fingerprint()),
             identity: None,
+            fido_device: None,
         };
         let mut connection = connect(&remote, addr, &mut store, never_asked)
             .await
             .unwrap();
         connection.hello(Duration::from_secs(5)).await.unwrap();
         let result = connection
-            .authenticate("alice", &user, Duration::from_millis(300))
+            .authenticate(
+                "alice",
+                &LoginKey::Software(user),
+                Duration::from_millis(300),
+            )
             .await;
         if result.is_ok() {
             connection.close().await;

@@ -192,21 +192,37 @@ pub(crate) fn load(path: &Path) -> Result<ServerKey, KeyFileError> {
 /// Reads a PEM PKCS#8 private key file (Server or user key); on Unix it must not be
 /// accessible by group or others.
 pub fn read_private_key(path: &Path) -> Result<PrivatePkcs8KeyDer<'static>, KeyFileError> {
+    let file = open_private(path)?;
+    let mut pem = Vec::new();
+    file.take(65537)
+        .read_to_end(&mut pem)
+        .map_err(|source| KeyFileError::Io {
+            path: path.to_owned(),
+            source,
+        })?;
+    if pem.len() > 65536 {
+        return Err(KeyFileError::Format {
+            path: path.to_owned(),
+            reason: "oversized key file".into(),
+        });
+    }
+    PrivatePkcs8KeyDer::from_pem_slice(&pem).map_err(|e| KeyFileError::Format {
+        path: path.to_owned(),
+        reason: format!("expected a PEM PKCS#8 private key: {e}"),
+    })
+}
+
+pub fn open_private(path: &Path) -> Result<File, KeyFileError> {
     let io_error = |source| KeyFileError::Io {
         path: path.to_owned(),
         source,
     };
     #[cfg(unix)]
-    let mut file = File::open(path).map_err(io_error)?;
+    let file = File::open(path).map_err(io_error)?;
     #[cfg(windows)]
-    let mut file = crate::windows_security::open_read(path).map_err(io_error)?;
+    let file = crate::windows_security::open_read(path).map_err(io_error)?;
     check_permissions(&file, path)?;
-    let mut pem = Vec::new();
-    file.read_to_end(&mut pem).map_err(io_error)?;
-    PrivatePkcs8KeyDer::from_pem_slice(&pem).map_err(|e| KeyFileError::Format {
-        path: path.to_owned(),
-        reason: format!("expected a PEM PKCS#8 private key: {e}"),
-    })
+    Ok(file)
 }
 
 #[cfg(unix)]
@@ -241,6 +257,12 @@ fn check_permissions(file: &File, path: &Path) -> Result<(), KeyFileError> {
 /// Creates the key file with a new key, readable by its owner only; never replaces
 /// an existing file.
 pub fn create_private_key(path: &Path) -> Result<PrivatePkcs8KeyDer<'static>, KeyFileError> {
+    let der = generate_pkcs8();
+    write_private(path, to_pem(der.secret_pkcs8_der()).as_bytes())?;
+    Ok(der)
+}
+
+pub fn write_private(path: &Path, contents: &[u8]) -> Result<(), KeyFileError> {
     let io_error = |source| KeyFileError::Io {
         path: path.to_owned(),
         source,
@@ -248,8 +270,7 @@ pub fn create_private_key(path: &Path) -> Result<PrivatePkcs8KeyDer<'static>, Ke
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir).map_err(io_error)?;
     }
-    let der = generate_pkcs8();
-    let pem = to_pem(der.secret_pkcs8_der());
+
     #[cfg(not(windows))]
     let mut options = {
         let mut o = OpenOptions::new();
@@ -262,9 +283,8 @@ pub fn create_private_key(path: &Path) -> Result<PrivatePkcs8KeyDer<'static>, Ke
     let mut file = options.open(path).map_err(io_error)?;
     #[cfg(windows)]
     let mut file = crate::windows_security::create_private(path).map_err(io_error)?;
-    file.write_all(pem.as_bytes()).map_err(io_error)?;
-    file.sync_all().map_err(io_error)?;
-    Ok(der)
+    file.write_all(contents).map_err(io_error)?;
+    file.sync_all().map_err(io_error)
 }
 
 /// PEM encoding of a PKCS#8 private key (RFC 7468).

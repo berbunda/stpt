@@ -599,7 +599,7 @@ async fn authenticate(
             })??;
         let received = Instant::now();
         let request = AuthRequest::from_message(&message)?;
-        if request.method != AUTH_PUBLICKEY_ED25519 {
+        if !matches!(request.method, AUTH_PUBLICKEY_ED25519 | auth::FIDO2) {
             return Err(Failure::violation(format!(
                 "authentication method {} was not offered",
                 request.method
@@ -1425,7 +1425,7 @@ mod tests {
         };
         let user = UserKey::generate();
         let mut other_method = user.request(&[0u8; 32], "alice");
-        other_method.method = 2;
+        other_method.method = 3;
         assert_eq!(
             after(frame(&other_method.to_message().encode())).await,
             violation
@@ -1452,7 +1452,7 @@ mod tests {
         let answer = ServerHello::from_message(&message).unwrap();
         answer.check(&offer).unwrap();
         assert_eq!(answer.version, WIRE_VERSION);
-        assert_eq!(answer.auth_methods, [1]);
+        assert_eq!(answer.auth_methods, [1, auth::FIDO2]);
         assert_eq!(peer.closed_with().await, Some(Code::Timeout));
     }
 

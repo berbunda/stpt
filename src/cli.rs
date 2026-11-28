@@ -106,6 +106,9 @@ pub enum Command {
         /// New private key path (defaults to the Client's usual identity)
         #[arg(short = 'i', long, value_name = "PATH")]
         identity: Option<PathBuf>,
+        /// Create a non-discoverable FIDO2 identity on this device
+        #[arg(long, requires = "identity")]
+        fido_device: Option<String>,
         /// Optional label for the public key
         #[arg(long, value_parser = crate::authorized::validate_label)]
         label: Option<String>,
@@ -336,6 +339,9 @@ pub struct Remote {
     /// User key file [default: id_ed25519 next to the Client configuration]
     #[arg(short, long, value_name = "PATH")]
     pub identity: Option<PathBuf>,
+    /// FIDO2 device used with the credential descriptor selected by -i
+    #[arg(long, requires = "identity")]
+    pub fido_device: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -395,11 +401,23 @@ pub fn run(cli: Cli) -> Result<ExitCode, Error> {
             writeln!(std::io::stdout().lock(), "{proof}").map_err(Error::Terminal)?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Keygen { identity, label } => {
+        Command::Keygen {
+            identity,
+            label,
+            fido_device,
+        } => {
             use std::io::Write;
             let path = client::user_key_path(identity)?;
-            let key = crate::auth::UserKey::create(&path).map_err(Error::UserKey)?;
-            let public = key.public_key().to_base64();
+            let public = if let Some(device) = fido_device {
+                let key = crate::quic::runtime()?
+                    .block_on(crate::fido::Credential::enroll(&path, &device))?;
+                format!("fido2:{}", key.to_base64())
+            } else {
+                crate::auth::UserKey::create(&path)
+                    .map_err(Error::UserKey)?
+                    .public_key()
+                    .to_base64()
+            };
             let mut out = std::io::stdout().lock();
             match label {
                 Some(label) => writeln!(out, "{public} {label}"),

@@ -13,6 +13,9 @@ use crate::wire::{AUTH_REQUEST, AUTH_RESULT, Code, Failure, Message};
 /// Maximum length of an Account name in bytes (§13.4).
 pub const MAX_ACCOUNT_LEN: usize = 256;
 
+pub const FIDO2: u64 = 2;
+pub const FIDO_RP: &str = "stpt.invalid";
+
 /// Context string of the signed data (§12.3).
 const CONTEXT: &str = "STPT user authentication";
 
@@ -45,11 +48,12 @@ pub struct AuthRequest {
     pub account: String,
     pub key: [u8; 32],
     pub signature: [u8; 64],
+    pub authenticator: Option<[u8; 37]>,
 }
 
 impl AuthRequest {
     pub fn to_message(&self) -> Message {
-        Message::new(
+        let mut message = Message::new(
             AUTH_REQUEST,
             vec![
                 (0, Value::Uint(self.method)),
@@ -57,7 +61,13 @@ impl AuthRequest {
                 (2, Value::Bytes(self.key.to_vec())),
                 (3, Value::Bytes(self.signature.to_vec())),
             ],
-        )
+        );
+        if let Some(data) = self.authenticator {
+            message
+                .body
+                .push((Value::Uint(4), Value::Bytes(data.to_vec())));
+        }
+        message
     }
 
     /// Checks the CDDL of §12.2 and the Account name limit of §13.4.
@@ -90,7 +100,17 @@ impl AuthRequest {
         let signature = bytes(3, "signature")?
             .try_into()
             .map_err(|_| Failure::violation("AUTH_REQUEST: signature is not 64 bytes"))?;
+        let authenticator = if method == FIDO2 {
+            Some(
+                bytes(4, "authenticator data")?
+                    .try_into()
+                    .map_err(|_| Failure::violation("expected 37 bytes of authenticator data"))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
+            authenticator,
             method,
             account: account.clone(),
             key,
@@ -101,7 +121,20 @@ impl AuthRequest {
     /// Whether the signature is valid for the signed data rebuilt from this request
     /// and the own exporter value (§12.3; RFC 8032 §5.1.7).
     pub fn signature_valid(&self, exporter: &[u8; 32]) -> bool {
-        let data = signed_data(exporter, self.method, &self.account, &self.key);
+        use aws_lc_rs::digest::{SHA256, digest};
+        let mut data = signed_data(exporter, self.method, &self.account, &self.key);
+        match (self.method, self.authenticator) {
+            (AUTH_PUBLICKEY_ED25519, None) => {}
+            (FIDO2, Some(auth))
+                if auth[..32] == *digest(&SHA256, FIDO_RP.as_bytes()).as_ref()
+                    && matches!(auth[32], 1 | 5) =>
+            {
+                let hash = digest(&SHA256, &data);
+                data = auth.to_vec();
+                data.extend_from_slice(hash.as_ref());
+            }
+            _ => return false,
+        }
         UnparsedPublicKey::new(&signature::ED25519, &self.key)
             .verify(&data, &self.signature)
             .is_ok()
@@ -206,6 +239,7 @@ impl UserKey {
             .try_into()
             .expect("Ed25519 signature is 64 bytes");
         AuthRequest {
+            authenticator: None,
             method: AUTH_PUBLICKEY_ED25519,
             account: account.to_owned(),
             key,
@@ -235,6 +269,40 @@ mod tests {
         assert!(!changed(|r| r.method = 2));
         assert!(!changed(|r| r.key = UserKey::generate().raw_public()));
         assert!(!changed(|r| r.signature[0] ^= 1));
+    }
+
+    #[test]
+    fn hardware_assertions_require_presence_rp_and_channel_binding() {
+        use aws_lc_rs::digest::{SHA256, digest};
+        let user = UserKey::generate();
+        let exporter = [7; 32];
+        let assertion = |rp: &str, flags: u8| {
+            let mut req = user.request(&exporter, "alice");
+            req.method = FIDO2;
+            let mut auth = [0; 37];
+            auth[..32].copy_from_slice(digest(&SHA256, rp.as_bytes()).as_ref());
+            auth[32] = flags;
+            let mut signed = auth.to_vec();
+            signed.extend(
+                digest(&SHA256, &signed_data(&exporter, FIDO2, "alice", &req.key)).as_ref(),
+            );
+            req.signature = user.pair.sign(&signed).as_ref().try_into().unwrap();
+            req.authenticator = Some(auth);
+            req
+        };
+        for flags in [1, 5] {
+            let req = assertion(FIDO_RP, flags);
+            assert!(req.signature_valid(&exporter));
+            assert_eq!(AuthRequest::from_message(&req.to_message()).unwrap(), req);
+            assert!(!req.signature_valid(&[8; 32]));
+            let mut other = req.clone();
+            other.account = "bob".into();
+            assert!(!other.signature_valid(&exporter));
+        }
+        for flags in [0, 4, 9, 17, 65, 129] {
+            assert!(!assertion(FIDO_RP, flags).signature_valid(&exporter));
+        }
+        assert!(!assertion("other.invalid", 1).signature_valid(&exporter));
     }
 
     #[test]

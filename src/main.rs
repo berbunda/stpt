@@ -13,6 +13,7 @@ mod console;
 mod control;
 mod destination;
 mod error;
+mod fido;
 mod file_checkpoint;
 mod file_client;
 mod file_protocol;

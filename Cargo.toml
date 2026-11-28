@@ -1,9 +1,13 @@
 [package]
 name = "stpt"
 license = "GPL-3.0-only"
-version = "0.7.2-0"
+version = "0.7.3-0"
 edition = "2024"
 rust-version = "1.100.0"
+
+[[test]]
+name = "fido_cli"
+harness = false
 
 [dependencies]
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }

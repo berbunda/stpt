@@ -131,6 +131,7 @@ pub struct Authorizer {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AuthorizedKey {
+    method: u64,
     rights: Rights,
     key: [u8; 32],
     label: Option<String>,
@@ -148,10 +149,10 @@ impl Authorizer {
         let signature = request.signature_valid(exporter);
         let account = self.accounts.exists(&request.account);
         let keys = self.keys(&request.account);
-        let entry = keys
-            .as_ref()
-            .ok()
-            .and_then(|keys| keys.iter().find(|k| k.key == request.key));
+        let entry = keys.as_ref().ok().and_then(|keys| {
+            keys.iter()
+                .find(|k| k.key == request.key && k.method == request.method)
+        });
         match (signature, account, &keys, entry) {
             (true, true, Ok(_), Some(entry)) => Ok(Accepted {
                 rights: entry.rights,
@@ -302,6 +303,10 @@ fn parse(text: &str) -> Result<Vec<AuthorizedKey>, (usize, &'static str)> {
             Some((key, label)) => (key, label.trim()),
             None => (line, ""),
         };
+        let (method, encoded) = match encoded.strip_prefix("fido2:") {
+            Some(encoded) => (crate::auth::FIDO2, encoded),
+            None => (crate::hello::AUTH_PUBLICKEY_ED25519, encoded),
+        };
         let key = PublicKey::from_base64(encoded)
             .as_ref()
             .and_then(ed25519_raw)
@@ -310,12 +315,17 @@ fn parse(text: &str) -> Result<Vec<AuthorizedKey>, (usize, &'static str)> {
             "" => None,
             l => Some(validate_label(l).map_err(error)?),
         };
-        if let Some(previous) = seen.insert(key, rights)
-            && (previous != Rights::Unrestricted || rights != Rights::Unrestricted)
+        if let Some(previous) = seen.insert(key, (method, rights))
+            && (previous != (method, Rights::Unrestricted) || rights != Rights::Unrestricted)
         {
             return Err(error("duplicate restricted key"));
         }
-        keys.push(AuthorizedKey { key, label, rights });
+        keys.push(AuthorizedKey {
+            method,
+            key,
+            label,
+            rights,
+        });
     }
     Ok(keys)
 }
