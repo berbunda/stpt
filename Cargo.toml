@@ -1,15 +1,18 @@
 [package]
 name = "stpt"
 license = "GPL-3.0-only"
-version = "0.7.3-0"
+version = "0.7.7-1"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 
 [[test]]
 name = "fido_cli"
 harness = false
 
 [dependencies]
+# PI006: use the rustls path/CRL validator and parse explicit leaf usages and URI SANs.
+webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std", "aws-lc-rs"] }
+x509-parser = { version = "0.18.1", default-features = false }
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # PE003 requires BLAKE3; use its maintained reference implementation.

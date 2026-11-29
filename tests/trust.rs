@@ -54,6 +54,79 @@ fn damaged_trust_store_is_an_error() {
 }
 
 #[test]
+fn ml_dsa_server_identity_and_downgrade_policy() {
+    use common::{RunningServer, server_config};
+
+    let home = dir("pq-trust-client");
+    common::user_key(&home);
+    let pq = server_config("pq-trust-server", "identity_algorithm = 'ml-dsa-65'");
+    let ed = server_config("pq-trust-classic", "");
+    let fingerprint = |config: &str| {
+        let out = stpt_in(&home, &["server", "--config", config, "--fingerprint"]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    #[cfg(windows)]
+    let account = std::env::var("USERNAME").unwrap();
+    #[cfg(unix)]
+    let account = stdout(
+        &std::process::Command::new("id")
+            .arg("-un")
+            .output()
+            .unwrap(),
+    );
+    let authorized = std::path::Path::new(&pq)
+        .with_file_name("authorized_keys")
+        .join(&account);
+    std::fs::write(&authorized, common::TEST_USER_KEY_LINE).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(authorized, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let pq_fp = fingerprint(&pq);
+    assert_eq!(pq_fp, fingerprint(&pq));
+    let ed_fp = fingerprint(&ed);
+    let start =
+        |config: &str, addr: &str| RunningServer::start(&["--config", config, "--listen", addr]);
+    let classic = start(&ed, "127.0.0.1:0");
+    let address = format!("127.0.0.1:{}", classic.port);
+    let dest = format!("{account}@{address}");
+    let login = |opts: &[&str]| {
+        let mut args = vec!["sessions", &dest];
+        args.extend_from_slice(opts);
+        stpt_in(&home, &args)
+    };
+    let pins = home.join("stpt/known_servers");
+    let denied = login(&["--require-ml-dsa-65", "--fingerprint", &ed_fp]);
+    assert!(!denied.status.success());
+    assert!(!pins.exists());
+    drop(classic);
+
+    let server = start(&pq, &address);
+    for opts in [
+        &[
+            "--require-x25519mlkem768",
+            "--require-ml-dsa-65",
+            "--fingerprint",
+            pq_fp.as_str(),
+        ][..],
+        &[],
+    ] {
+        let out = login(opts);
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+    let before = std::fs::read(&pins).unwrap();
+    assert!(stdout(&stpt_in(&home, &["trust", "list"])).contains(&pq_fp));
+    drop(server);
+    let _replacement = start(&ed, &address);
+    let denied = login(&["--fingerprint", &ed_fp]);
+    assert!(!denied.status.success());
+    assert!(!stderr(&denied).contains("did not accept the key"));
+    assert_eq!(std::fs::read(pins).unwrap(), before);
+}
+
+#[test]
 fn planned_rotation_requires_old_signature_and_live_successor() {
     use common::{RunningServer, server_config};
     use std::path::Path;
@@ -118,7 +191,18 @@ fn planned_rotation_requires_old_signature_and_live_successor() {
         stdout(&out)
     };
     let proof = issue(&address);
-    let rotate = |token: &str| stpt_in(&home, &["trust", "rotate", &address, token]);
+    let rotate = |token: &str| {
+        stpt_in(
+            &home,
+            &[
+                "trust",
+                "rotate",
+                &address,
+                token,
+                "--require-x25519mlkem768",
+            ],
+        )
+    };
     assert!(!rotate(&proof).status.success()); // empty store
     assert!(login(&["--fingerprint", &old_fp]).status.success());
     let pins = home.join("stpt/known_servers");

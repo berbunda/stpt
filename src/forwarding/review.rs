@@ -453,9 +453,10 @@ async fn zero_receive_credit_cancellation_interrupts_success_and_failure_ready()
                 stored: Some(key.public_key()),
                 fingerprint: None,
             });
-            let crypto =
-                quinn::crypto::rustls::QuicClientConfig::try_from(crate::tls::client_config(check))
-                    .unwrap();
+            let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(
+                crate::tls::client_config(check, false),
+            )
+            .unwrap();
             let mut config = quinn::ClientConfig::new(Arc::new(crypto));
             let mut transport = quinn::TransportConfig::default();
             transport.stream_receive_window(0u32.into());
@@ -548,7 +549,7 @@ async fn target_connected_before_lost_success_is_closed_without_retry() {
             fingerprint: None,
         });
         let (c, s) = tokio::join!(
-            crate::quic::connect(&client_endpoint, addr, "localhost", check),
+            crate::quic::connect(&client_endpoint, addr, "localhost", check, false),
             async { crate::quic::accept(endpoint.accept().await.unwrap()).await }
         );
         let (c, s) = (c.unwrap(), s.unwrap());

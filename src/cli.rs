@@ -90,6 +90,11 @@ pub enum Command {
         #[arg(long)]
         server_pid: u32,
     },
+    /// Inspect certificate chains and configured authorization offline
+    Cert {
+        #[command(subcommand)]
+        action: CertAction,
+    },
     /// Sign a planned Server key transition and print its public proof
     RotationProof {
         #[arg(value_name = "HOST[:PORT]")]
@@ -135,6 +140,104 @@ pub enum Command {
     Client(ClientCommand),
 }
 
+#[derive(Debug, Subcommand)]
+pub enum CertAction {
+    /// Write a private PKCS#8 v1 copy of an existing Ed25519 key for OpenSSL
+    ExportKey {
+        key: PathBuf,
+        /// New private file (must not already exist)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Validate a public PEM chain against the staged client or server configuration
+    Check {
+        #[arg(value_name = "CHAIN.pem")]
+        chain: PathBuf,
+        /// Check Server identity using the Client configuration for HOST[:PORT]
+        #[arg(long, conflicts_with = "account", required_unless_present = "account")]
+        server: Option<Address>,
+        /// Check the mapped Account and certificate rights using Server configuration
+        #[arg(long, required_unless_present = "server")]
+        account: Option<String>,
+        /// Also require this specific configured STPT right
+        #[arg(long, requires = "account")]
+        right: Option<crate::authorized::Right>,
+    },
+}
+
+impl CertAction {
+    fn run(self, common: &Common) -> Result<ExitCode, Error> {
+        use rustls::pki_types::{ServerName, UnixTime};
+        use std::io::{self, Write};
+        let (chain, server, account, right) = match self {
+            Self::ExportKey { key, out } => {
+                crate::identity::export_pkcs8v1(&key, &out)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Self::Check {
+                chain,
+                server,
+                account,
+                right,
+            } => (chain, server, account, right),
+        };
+        let chain = crate::pki::chain(&chain).map_err(Error::Certificate)?;
+        let mut out = io::stdout().lock();
+        let verified = if let Some(address) = server {
+            let (config, _) = crate::config::load_client(common.config.as_deref())?;
+            let bundle = config.ca_for(&address)?.ok_or_else(|| {
+                Error::Certificate(io::Error::other("no CA configured for this address"))
+            })?;
+            let authority = crate::pki::Authority::load(&bundle).map_err(Error::Certificate)?;
+            let name = ServerName::try_from(address.host.as_str())
+                .map_err(|_| Error::Certificate(io::Error::other("invalid TLS reference name")))?;
+            let verified = authority
+                .verify(&chain[0], &chain[1..], Some(&name), UnixTime::now())
+                .map_err(Error::Certificate)?;
+            writeln!(out, "Server: {address}").map_err(Error::Terminal)?;
+            verified
+        } else {
+            let account = account.expect("clap requires an Account or Server");
+            let path = common
+                .config
+                .clone()
+                .unwrap_or_else(crate::config::server_path);
+            let rules = crate::authorized::CaRules::load(
+                crate::config::load_ca_policy(&path)?,
+                &Default::default(),
+            )
+            .map_err(Error::Certificate)?;
+            let (verified, rights) = rules.check(&account, &chain).map_err(Error::Certificate)?;
+            writeln!(
+                out,
+                "Account: {}\nURI: {}\nRights: {rights}",
+                account.escape_default(),
+                verified
+                    .uri
+                    .as_deref()
+                    .expect("verified user URI")
+                    .escape_default()
+            )
+            .map_err(Error::Terminal)?;
+            if right.is_some_and(|r| !rights.permits(r)) {
+                return Err(Error::Certificate(io::Error::other(
+                    "requested right is not granted",
+                )));
+            }
+            verified
+        };
+        let until = x509_parser::time::ASN1Time::from_timestamp(verified.until)
+            .map_err(|_| Error::Certificate(io::Error::other("invalid validation deadline")))?;
+        writeln!(
+            out,
+            "Fingerprint: {}\nEarliest certificate/CRL deadline: {until}",
+            verified.key.fingerprint()
+        )
+        .map_err(Error::Terminal)?;
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
 /// Help text of the commands that create a Session (DECISIONS.md: the user is expected
 /// to know that Sessions outlive the window).
 const DETACH_NOTE: &str = "Closing the window or losing the connection only detaches: the \
@@ -156,7 +259,7 @@ pub enum ClientCommand {
     /// Transfer files and manage Server files (no terminal Session)
     Fs {
         #[command(subcommand)]
-        action: FsAction,
+        action: Box<FsAction>,
     },
     /// Open an interactive terminal in a new or an existing Session
     #[command(after_help = DETACH_NOTE)]
@@ -328,6 +431,11 @@ pub enum FsAction {
 /// Server of a Client command and how its key is verified at first contact.
 #[derive(Debug, Args)]
 pub struct Remote {
+    /// PEM user certificate chain for x509-ed25519 authentication
+    #[arg(long, conflicts_with = "fido_device")]
+    pub user_certificate: Option<PathBuf>,
+    #[arg(skip)]
+    pub server_ca: Option<PathBuf>,
     /// Account on the Server and Server address [default port: 843]
     #[arg(value_name = "ACCOUNT@HOST[:PORT]")]
     pub destination: Destination,
@@ -335,6 +443,14 @@ pub struct Remote {
     /// Expected fingerprint of the Server key, obtained out of band
     #[arg(long, value_name = "SHA256:...")]
     pub fingerprint: Option<Fingerprint>,
+
+    /// Require X25519MLKEM768 key exchange on every connection, including reconnects
+    #[arg(long = "require-x25519mlkem768")]
+    pub require_hybrid: bool,
+
+    /// Require an ML-DSA-65 Server Identity, including at first contact and reconnect
+    #[arg(long = "require-ml-dsa-65")]
+    pub require_ml_dsa_65: bool,
 
     /// User key file [default: id_ed25519 next to the Client configuration]
     #[arg(short, long, value_name = "PATH")]
@@ -355,6 +471,9 @@ pub enum TrustAction {
         address: Address,
         /// Public Base64 token printed by rotation-proof
         proof: String,
+        /// Require X25519MLKEM768 when verifying the live successor
+        #[arg(long = "require-x25519mlkem768")]
+        require_hybrid: bool,
     },
     /// Remove the trusted key of a Server
     Remove {
@@ -391,6 +510,7 @@ pub fn run(cli: Cli) -> Result<ExitCode, Error> {
             crate::audit::windows::history_collector(server_pid).map_err(Error::Audit)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Cert { action } => action.run(&cli.common),
         Command::RotationProof {
             address,
             old_key,

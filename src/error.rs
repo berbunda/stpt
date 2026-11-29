@@ -19,6 +19,7 @@ pub const EXIT_STPT_ERROR: u8 = 255;
 pub enum Error {
     Audit(io::Error),
     Fido(io::Error),
+    Certificate(io::Error),
     Rotation(&'static str),
     Forwarding(crate::forwarding::runtime::Error),
     SessionLocal(io::Error),
@@ -107,6 +108,7 @@ impl fmt::Display for Error {
         match self {
             Self::Forwarding(e) => write!(f, "forward: {e}"),
             Self::Rotation(reason) => write!(f, "Server key rotation: {reason}"),
+            Self::Certificate(e) => write!(f, "certificate: {e}"),
             Self::Fido(e) => write!(f, "FIDO2: {e}"),
             Self::Audit(e) => write!(f, "audit: {e}"),
             Self::SessionLocal(e) => write!(f, "session: {e}"),

@@ -169,6 +169,7 @@ impl Credential {
             account: account.into(),
             key,
             signature: blob(signature)?.try_into().map_err(|_| invalid())?,
+            chain: Vec::new(),
             authenticator: Some(data.try_into().map_err(|_| invalid())?),
         };
         if !request.signature_valid(exporter) {

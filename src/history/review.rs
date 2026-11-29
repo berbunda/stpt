@@ -215,7 +215,9 @@ async fn history_scenarios(h: Arc<crate::history::Service>, cli: Option<std::ffi
     if let Some(cli) = cli {
         let dir = p.keys_dir.as_ref().unwrap();
         let key_path = dir.join("fixture-key.pem");
-        let (key, _) = ServerKey::load_or_create(&key_path).unwrap();
+        let (key, _) =
+            ServerKey::load_or_create(&key_path, crate::identity::ServerAlgorithm::Ed25519)
+                .unwrap();
         crate::authorized::test_support::keys_file(
             dir,
             &owner,

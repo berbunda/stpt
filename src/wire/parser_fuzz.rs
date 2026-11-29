@@ -44,6 +44,7 @@ fn corpus() -> Vec<Message> {
         client.to_message(),
         hello::ServerHello::answer(&client).unwrap().to_message(),
         auth::AuthRequest {
+            chain: Vec::new(),
             authenticator: None,
             method: hello::AUTH_PUBLICKEY_ED25519,
             account: "test".into(),

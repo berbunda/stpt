@@ -12,6 +12,8 @@ mod control;
 mod file_protocol;
 #[path = "../src/identity.rs"]
 mod identity;
+#[path = "../src/pki.rs"]
+mod pki;
 #[path = "../src/quic.rs"]
 mod quic;
 #[path = "../src/terminal.rs"]
@@ -158,7 +160,7 @@ impl Raw {
             stored: None,
             fingerprint: Some(s.fp.parse().unwrap()),
         });
-        let connection = quic::connect(&endpoint, address, "localhost", check)
+        let connection = quic::connect(&endpoint, address, "localhost", check, false)
             .await
             .unwrap();
         let (mut send, mut recv) = connection.open_bi().await.unwrap();

@@ -14,6 +14,7 @@ use crate::wire::{AUTH_REQUEST, AUTH_RESULT, Code, Failure, Message};
 pub const MAX_ACCOUNT_LEN: usize = 256;
 
 pub const FIDO2: u64 = 2;
+pub const CERTIFICATE: u64 = 3;
 pub const FIDO_RP: &str = "stpt.invalid";
 
 /// Context string of the signed data (§12.3).
@@ -48,6 +49,7 @@ pub struct AuthRequest {
     pub account: String,
     pub key: [u8; 32],
     pub signature: [u8; 64],
+    pub chain: Vec<rustls::pki_types::CertificateDer<'static>>,
     pub authenticator: Option<[u8; 37]>,
 }
 
@@ -66,6 +68,17 @@ impl AuthRequest {
             message
                 .body
                 .push((Value::Uint(4), Value::Bytes(data.to_vec())));
+        }
+        if !self.chain.is_empty() {
+            message.body.push((
+                Value::Uint(5),
+                Value::Array(
+                    self.chain
+                        .iter()
+                        .map(|c| Value::Bytes(c.to_vec()))
+                        .collect(),
+                ),
+            ));
         }
         message
     }
@@ -109,7 +122,32 @@ impl AuthRequest {
         } else {
             None
         };
+        let chain = match (method, message.field(5)) {
+            (CERTIFICATE, Some(Value::Array(items)))
+                if (1..=crate::pki::MAX_CERTS).contains(&items.len())
+                    && message.field(4).is_none() =>
+            {
+                let mut size = 0;
+                let mut certs = Vec::new();
+                for item in items {
+                    let Value::Bytes(der) = item else {
+                        return Err(Failure::violation("invalid certificate field"));
+                    };
+                    size += der.len();
+                    if size > crate::pki::MAX_CHAIN_BYTES {
+                        return Err(Failure::new(Code::LimitExceeded, "certificate chain"));
+                    }
+                    certs.push(rustls::pki_types::CertificateDer::from(der.clone()));
+                }
+                certs
+            }
+            (CERTIFICATE, _) | (_, Some(_)) => {
+                return Err(Failure::violation("invalid certificate field"));
+            }
+            (_, None) => Vec::new(),
+        };
         Ok(Self {
+            chain,
             authenticator,
             method,
             account: account.clone(),
@@ -122,9 +160,16 @@ impl AuthRequest {
     /// and the own exporter value (§12.3; RFC 8032 §5.1.7).
     pub fn signature_valid(&self, exporter: &[u8; 32]) -> bool {
         use aws_lc_rs::digest::{SHA256, digest};
-        let mut data = signed_data(exporter, self.method, &self.account, &self.key);
+        let mut data = signed_data_with_leaf(
+            exporter,
+            self.method,
+            &self.account,
+            &self.key,
+            self.chain.first().map(|c| c.as_ref()),
+        );
         match (self.method, self.authenticator) {
-            (AUTH_PUBLICKEY_ED25519, None) => {}
+            (AUTH_PUBLICKEY_ED25519, None) if self.chain.is_empty() => {}
+            (CERTIFICATE, None) if !self.chain.is_empty() => {}
             (FIDO2, Some(auth))
                 if auth[..32] == *digest(&SHA256, FIDO_RP.as_bytes()).as_ref()
                     && matches!(auth[32], 1 | 5) =>
@@ -163,13 +208,31 @@ pub fn result_from_message(message: &Message) -> Result<bool, Failure> {
 
 /// Deterministic CBOR of `auth-signed-data` (§12.3).
 pub fn signed_data(exporter: &[u8; 32], method: u64, account: &str, key: &[u8; 32]) -> Vec<u8> {
-    cbor::encode(&Value::Array(vec![
+    signed_data_with_leaf(exporter, method, account, key, None)
+}
+
+fn signed_data_with_leaf(
+    exporter: &[u8; 32],
+    method: u64,
+    account: &str,
+    key: &[u8; 32],
+    leaf: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut fields = vec![
         Value::Text(CONTEXT.to_owned()),
         Value::Bytes(exporter.to_vec()),
         Value::Uint(method),
         Value::Text(account.to_owned()),
         Value::Bytes(key.to_vec()),
-    ]))
+    ];
+    if let Some(leaf) = leaf {
+        fields.push(Value::Bytes(
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, leaf)
+                .as_ref()
+                .to_vec(),
+        ));
+    }
+    cbor::encode(&Value::Array(fields))
 }
 
 /// The TLS exporter value of the Connection for user authentication (§12.3).
@@ -188,7 +251,7 @@ pub struct UserKey {
 
 impl UserKey {
     pub fn create(path: &Path) -> Result<Self, KeyFileError> {
-        let der = identity::create_private_key(path)?;
+        let der = identity::create_private_key(path, identity::ServerAlgorithm::Ed25519)?;
         let pair =
             Ed25519KeyPair::from_pkcs8(der.secret_pkcs8_der()).expect("generated Ed25519 key");
         Ok(Self { pair })
@@ -230,8 +293,28 @@ impl UserKey {
 
     /// AUTH_REQUEST for `account`, bound to the Connection by `exporter`.
     pub fn request(&self, exporter: &[u8; 32], account: &str) -> AuthRequest {
+        self.signed_request(exporter, account, Vec::new())
+    }
+
+    pub fn signed_request(
+        &self,
+        exporter: &[u8; 32],
+        account: &str,
+        chain: Vec<rustls::pki_types::CertificateDer<'static>>,
+    ) -> AuthRequest {
         let key = self.raw_public();
-        let data = signed_data(exporter, AUTH_PUBLICKEY_ED25519, account, &key);
+        let method = if chain.is_empty() {
+            AUTH_PUBLICKEY_ED25519
+        } else {
+            CERTIFICATE
+        };
+        let data = signed_data_with_leaf(
+            exporter,
+            method,
+            account,
+            &key,
+            chain.first().map(|c| c.as_ref()),
+        );
         let signature = self
             .pair
             .sign(&data)
@@ -239,8 +322,9 @@ impl UserKey {
             .try_into()
             .expect("Ed25519 signature is 64 bytes");
         AuthRequest {
+            chain,
             authenticator: None,
-            method: AUTH_PUBLICKEY_ED25519,
+            method,
             account: account.to_owned(),
             key,
             signature,
@@ -251,6 +335,23 @@ impl UserKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn certificate_proof_binds_leaf_exporter_and_account() {
+        let signer = UserKey::generate();
+        let mut request = signer.signed_request(&[7; 32], "alice", vec![vec![1, 2, 3].into()]);
+        let decoded = AuthRequest::from_message(&request.to_message()).unwrap();
+        assert_eq!(decoded, request);
+        assert!(decoded.signature_valid(&[7; 32]));
+        assert!(!decoded.signature_valid(&[8; 32]));
+        request.account.push('x');
+        assert!(!request.signature_valid(&[7; 32]));
+        request.account.pop();
+        request.chain[0] = vec![3, 2, 1].into();
+        assert!(!request.signature_valid(&[7; 32]));
+        request.chain.clear();
+        assert!(AuthRequest::from_message(&request.to_message()).is_err());
+    }
 
     #[test]
     fn signature_binds_every_field() {

@@ -22,8 +22,10 @@ fn signed(address: &Address, old: &[u8; 32], new: &[u8; 32]) -> Vec<u8> {
 pub fn issue(address: &Address, predecessor: &Path, successor: &Path) -> Result<String, Error> {
     let old = identity::load(predecessor)?;
     let new = identity::load(successor)?;
-    let old_raw = ed25519_raw(&old.public_key()).expect("validated Ed25519 Server key");
-    let new_raw = ed25519_raw(&new.public_key()).expect("validated Ed25519 Server key");
+    let old_raw = ed25519_raw(&old.public_key())
+        .ok_or(Error::Rotation("rotation proofs require Ed25519 keys"))?;
+    let new_raw = ed25519_raw(&new.public_key())
+        .ok_or(Error::Rotation("rotation proofs require Ed25519 keys"))?;
     if old_raw == new_raw {
         return Err(Error::Rotation("successor must be a fresh key"));
     }

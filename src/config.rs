@@ -36,6 +36,8 @@ pub fn server_path() -> PathBuf {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
+    #[serde(default)]
+    pub server_ca: std::collections::BTreeMap<String, PathBuf>,
     /// Maximum logical file size (default 8 GiB).
     #[serde(default, deserialize_with = "file_size_limit")]
     pub max_file_size: Option<u64>,
@@ -52,6 +54,9 @@ pub struct ClientConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    pub certificate_chain: Option<PathBuf>,
+    #[serde(default)]
+    pub user_ca: Vec<crate::authorized::CaPolicy>,
     pub history: Option<crate::history::Policy>,
     pub recording: Option<crate::audit::recording::Config>,
     pub audit: Option<crate::audit::Config>,
@@ -71,6 +76,8 @@ pub struct ServerConfig {
     pub log_level: Option<logging::Level>,
     /// Key file of the Server Identity, created if missing.
     pub identity_key: Option<PathBuf>,
+    #[serde(default)]
+    pub identity_algorithm: crate::identity::ServerAlgorithm,
     /// Directory with one file of authorized user keys per Account.
     pub authorized_keys: Option<PathBuf>,
     /// Output still sent after the primary process of a Session exited: 0–60 seconds,
@@ -135,48 +142,92 @@ impl std::error::Error for Error {}
 /// A file given explicitly (`--config`) must exist. A missing file at the default
 /// path, or no default path at all, means built-in defaults; any other read error
 /// at the default path is an error.
+#[cfg(test)]
 pub fn load<T: DeserializeOwned + Default>(
     explicit: Option<&Path>,
     default: Option<PathBuf>,
 ) -> Result<(T, Option<PathBuf>), Error> {
-    load_inner(explicit, default, false)
+    load_inner(explicit, default, false, |_| false)
+}
+pub fn load_client(explicit: Option<&Path>) -> Result<(ClientConfig, Option<PathBuf>), Error> {
+    load_inner(explicit, client_path(), false, |c: &ClientConfig| {
+        !c.server_ca.is_empty()
+    })
 }
 pub fn load_server(explicit: Option<&Path>) -> Result<(ServerConfig, Option<PathBuf>), Error> {
-    load_inner(explicit, Some(server_path()), true)
+    load_inner(explicit, Some(server_path()), true, |c: &ServerConfig| {
+        c.certificate_chain.is_some() || !c.user_ca.is_empty()
+    })
 }
+pub fn load_ca_policy(path: &Path) -> Result<Vec<crate::authorized::CaPolicy>, Error> {
+    let (config, _) = load_inner::<ServerConfig>(Some(path), None, true, |_| true)?;
+    Ok(config.user_ca)
+}
+
 fn load_inner<T: DeserializeOwned + Default>(
     explicit: Option<&Path>,
     default: Option<PathBuf>,
-    secure: bool,
+    server: bool,
+    uses_ca: impl FnOnce(&T) -> bool,
 ) -> Result<(T, Option<PathBuf>), Error> {
     let (path, required) = match (explicit, default) {
         (Some(path), _) => (path.to_owned(), true),
         (None, Some(path)) => (path, false),
         (None, None) => return Ok((T::default(), None)),
     };
-    let read = || -> io::Result<String> {
-        #[cfg(windows)]
-        if secure {
-            use std::io::Read;
-            let mut file = crate::windows_security::open_read(&path)?;
-            crate::windows_security::check_handle(&file, false)?;
-            let mut text = String::new();
-            file.read_to_string(&mut text)?;
-            return Ok(text);
-        }
-        let _ = secure;
-        fs::read_to_string(&path)
+    use std::io::Read;
+    let io_error = |source| Error::Read {
+        path: path.clone(),
+        source,
     };
-    let text = match read() {
-        Ok(text) => text,
+    #[cfg(windows)]
+    let opened = if server {
+        crate::windows_security::open_read(&path)
+    } else {
+        fs::File::open(&path)
+    };
+    #[cfg(unix)]
+    let opened = fs::File::open(&path);
+    let mut file = match opened {
+        Ok(file) => file,
         Err(e) if !required && e.kind() == io::ErrorKind::NotFound => {
             return Ok((T::default(), None));
         }
-        Err(source) => return Err(Error::Read { path, source }),
+        Err(e) => return Err(io_error(e)),
     };
-    match toml::from_str(&text) {
-        Ok(config) => Ok((config, Some(path))),
-        Err(source) => Err(Error::Parse { path, source }),
+    #[cfg(windows)]
+    if server {
+        crate::pki::check_policy(&file).map_err(io_error)?;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(io_error)?;
+    let config = toml::from_str(&text).map_err(|source| Error::Parse {
+        path: path.clone(),
+        source,
+    })?;
+    if uses_ca(&config) && !(cfg!(windows) && server) {
+        crate::pki::check_policy(&file).map_err(io_error)?;
+    }
+    Ok((config, Some(path)))
+}
+
+impl ClientConfig {
+    pub fn ca_for(
+        &self,
+        address: &crate::destination::Address,
+    ) -> Result<Option<PathBuf>, crate::error::Error> {
+        let mut selected = None;
+        for (text, path) in &self.server_ca {
+            let entry: crate::destination::Address = text.parse().map_err(|_| {
+                crate::error::Error::Certificate(io::Error::other("invalid server_ca address"))
+            })?;
+            if &entry == address && selected.replace(path.clone()).is_some() {
+                return Err(crate::error::Error::Certificate(io::Error::other(
+                    "duplicate server_ca address",
+                )));
+            }
+        }
+        Ok(selected)
     }
 }
 

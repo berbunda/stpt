@@ -134,8 +134,15 @@ pub async fn connect(
     addr: SocketAddr,
     server_name: &str,
     check: Arc<ServerKeyCheck>,
+    require_hybrid: bool,
 ) -> Result<Connection, Error> {
-    connect_tls(endpoint, addr, server_name, tls::client_config(check)).await
+    connect_tls(
+        endpoint,
+        addr,
+        server_name,
+        tls::client_config(check, require_hybrid),
+    )
+    .await
 }
 
 async fn connect_tls(
@@ -209,7 +216,7 @@ mod tests {
 
     /// Connects from a new Client Endpoint to a Server expected to hold `key`.
     async fn connect_to(addr: SocketAddr, name: &str, key: PublicKey) -> Result<Connection, Error> {
-        connect(&client(addr)?, addr, name, trusting(key)).await
+        connect(&client(addr)?, addr, name, trusting(key), false).await
     }
 
     /// Runs `test` with a Server Endpoint on `addr` and its public key.
@@ -338,7 +345,7 @@ mod tests {
     fn client_without_alpn_is_rejected() {
         with_server("127.0.0.1:0", |server, key| async move {
             let addr = SocketAddr::from(([127, 0, 0, 1], port(&server)));
-            let mut tls = tls::client_config(trusting(key));
+            let mut tls = tls::client_config(trusting(key), false);
             tls.alpn_protocols.clear();
             let endpoint = client(addr).unwrap();
             let (client, accepted) = tokio::join!(

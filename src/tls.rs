@@ -1,7 +1,7 @@
 //! TLS 1.3 profile of a Connection (PROTOCOL.md §6.2–§6.5, §9.1).
 //!
-//! The Server authenticates with an Ed25519 Raw Public Key (RFC 7250); there are no
-//! X.509 certificates, no client certificates, no 0-RTT and no session resumption.
+//! Server credentials are raw Ed25519/ML-DSA-65 keys or organizational Ed25519 certificates.
+//! User authentication follows TLS. Early data and session resumption are disabled.
 
 use std::sync::{Arc, Mutex};
 
@@ -9,9 +9,7 @@ use rustls::client::Resumption;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, aws_lc_rs as provider};
 use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
-use rustls::server::{
-    AlwaysResolvesServerRawPublicKeys, ClientHello, NoServerSessionStorage, ResolvesServerCert,
-};
+use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{ClientConfig, DigitallySignedStruct, NamedGroup, ServerConfig, SignatureScheme};
 
@@ -36,13 +34,18 @@ pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
 
 /// TLS configuration of the Server.
 pub fn server_config(key: &ServerKey) -> ServerConfig {
-    let mut config = ServerConfig::builder_with_provider(crypto_provider())
+    server_config_with(crypto_provider(), key)
+}
+
+pub(crate) fn server_config_with(provider: Arc<CryptoProvider>, key: &ServerKey) -> ServerConfig {
+    let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("provider supports TLS 1.3")
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(ServerIdentity(
-            AlwaysResolvesServerRawPublicKeys::new(key.certified()),
-        )));
+        .with_cert_resolver(Arc::new(ServerIdentity {
+            certified: key.certified(),
+            raw: !key.x509,
+        }));
     config.alpn_protocols = vec![ALPN.to_vec()];
     config.max_early_data_size = 0;
     config.send_tls13_tickets = 0;
@@ -55,7 +58,10 @@ pub fn server_config(key: &ServerKey) -> ServerConfig {
 /// rustls selects the first supported group in the Client's order and has no option
 /// to override it, so the handshake is aborted instead.
 #[derive(Debug)]
-struct ServerIdentity(AlwaysResolvesServerRawPublicKeys);
+struct ServerIdentity {
+    certified: Arc<CertifiedKey>,
+    raw: bool,
+}
 
 impl ResolvesServerCert for ServerIdentity {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
@@ -63,11 +69,11 @@ impl ResolvesServerCert for ServerIdentity {
             tracing::debug!("TLS: Client supports X25519MLKEM768 but prefers X25519");
             return None;
         }
-        self.0.resolve(client_hello)
+        Some(self.certified.clone())
     }
 
     fn only_raw_public_keys(&self) -> bool {
-        true
+        self.raw
     }
 }
 
@@ -85,8 +91,12 @@ fn hybrid_selected(client_groups: &[NamedGroup]) -> bool {
 }
 
 /// TLS configuration of the Client; `check` decides whether the Server key is trusted.
-pub fn client_config(check: Arc<ServerKeyCheck>) -> ClientConfig {
-    client_config_with(crypto_provider(), check)
+pub fn client_config(check: Arc<ServerKeyCheck>, require_hybrid: bool) -> ClientConfig {
+    let mut provider = crypto_provider();
+    if require_hybrid {
+        Arc::make_mut(&mut provider).kx_groups = vec![provider::kx_group::X25519MLKEM768];
+    }
+    client_config_with(provider, check)
 }
 
 fn client_config_with(provider: Arc<CryptoProvider>, check: Arc<ServerKeyCheck>) -> ClientConfig {
@@ -124,19 +134,46 @@ pub enum Verdict {
     Mismatch { expected: Fingerprint },
 }
 
-/// Verifies the Server key (§9.1, §9.3): only Raw Public Keys, signature scheme
-/// Ed25519. The handshake goes on only if the key is trusted; otherwise it is aborted
+/// Verifies the raw Server key (§9.3) or the configured organizational chain (§9.6). The handshake goes on only if the key is trusted; otherwise it is aborted
 /// and [`ServerKeyCheck::outcome`] tells why, so the Client can report it.
 #[derive(Debug)]
 pub struct ServerKeyCheck {
+    authority: Option<Arc<crate::pki::Authority>>,
     expected: Expected,
+    require_ml_dsa_65: bool,
     outcome: Mutex<Option<(PublicKey, Verdict)>>,
 }
 
 impl ServerKeyCheck {
     pub fn new(expected: Expected) -> Arc<Self> {
+        Self::with_policy(expected, false)
+    }
+
+    pub fn with_policy(expected: Expected, required: bool) -> Arc<Self> {
+        let require_ml_dsa_65 = required
+            || expected
+                .stored
+                .as_ref()
+                .is_some_and(PublicKey::is_ml_dsa_65);
         Arc::new(Self {
             expected,
+            require_ml_dsa_65,
+            authority: None,
+            outcome: Mutex::new(None),
+        })
+    }
+
+    pub fn for_ca(
+        authority: Arc<crate::pki::Authority>,
+        fingerprint: Option<Fingerprint>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            authority: Some(authority),
+            expected: Expected {
+                stored: None,
+                fingerprint,
+            },
+            require_ml_dsa_65: false,
             outcome: Mutex::new(None),
         })
     }
@@ -171,19 +208,48 @@ impl ServerCertVerifier for ServerKeyCheck {
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
+        server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: UnixTime,
+        now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         let rejected = || {
             Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::UnknownIssuer,
             ))
         };
+        if let Some(ca) = &self.authority {
+            let verified = ca
+                .verify(end_entity, intermediates, Some(server_name), now)
+                .map_err(|_| {
+                    rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::ApplicationVerificationFailure,
+                    )
+                })?;
+            let key = verified.key;
+            let verdict = if let Some(expected) = self.expected.fingerprint
+                && expected != key.fingerprint()
+            {
+                Verdict::Mismatch { expected }
+            } else {
+                Verdict::Trusted
+            };
+            let trusted = verdict == Verdict::Trusted;
+            *self.outcome.lock().expect("not poisoned") = Some((key, verdict));
+            return if trusted {
+                Ok(ServerCertVerified::assertion())
+            } else {
+                rejected()
+            };
+        }
         if !intermediates.is_empty() {
             return rejected();
         }
         let presented = PublicKey::from_spki(end_entity.as_ref());
+        if !presented.is_ml_dsa_65()
+            && (self.require_ml_dsa_65 || crate::auth::ed25519_raw(&presented).is_none())
+        {
+            return rejected();
+        }
         let verdict = self.verdict(&presented);
         let trusted = verdict == Verdict::Trusted;
         *self.outcome.lock().expect("not poisoned") = Some((presented, verdict));
@@ -211,10 +277,18 @@ impl ServerCertVerifier for ServerKeyCheck {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        if dss.scheme != SignatureScheme::ED25519 {
+        if !self.supported_verify_schemes().contains(&dss.scheme) {
             return Err(rustls::Error::PeerMisbehaved(
                 rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme,
             ));
+        }
+        if self.authority.is_some() {
+            return rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &crypto_provider().signature_verification_algorithms,
+            );
         }
         rustls::crypto::verify_tls13_signature_with_raw_key(
             message,
@@ -225,11 +299,17 @@ impl ServerCertVerifier for ServerKeyCheck {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
+        if self.authority.is_some() {
+            vec![SignatureScheme::ED25519]
+        } else if self.require_ml_dsa_65 {
+            vec![SignatureScheme::ML_DSA_65]
+        } else {
+            vec![SignatureScheme::ML_DSA_65, SignatureScheme::ED25519]
+        }
     }
 
     fn requires_raw_public_keys(&self) -> bool {
-        true
+        self.authority.is_none()
     }
 }
 
@@ -248,7 +328,7 @@ mod tests {
     /// Handshake with a Client expecting `expected`; returns the outcome of its check.
     fn check(expected: Expected, key: &ServerKey) -> (bool, Option<(PublicKey, Verdict)>) {
         let check = ServerKeyCheck::new(expected);
-        let ok = handshake(client_config(check.clone()), server_config(key)).is_ok();
+        let ok = handshake(client_config(check.clone(), false), server_config(key)).is_ok();
         (ok, check.outcome())
     }
 
@@ -323,7 +403,7 @@ mod tests {
     fn profile() {
         let key = ServerKey::generate();
         let (c, s) = handshake(
-            client_config(trusting(key.public_key())),
+            client_config(trusting(key.public_key()), false),
             server_config(&key),
         )
         .unwrap();
@@ -380,7 +460,7 @@ mod tests {
         let other = ServerKey::generate();
         assert_ne!(key.public_key(), other.public_key());
         let err = handshake(
-            client_config(trusting(other.public_key())),
+            client_config(trusting(other.public_key()), false),
             server_config(&key),
         )
         .unwrap_err();
@@ -393,7 +473,7 @@ mod tests {
     #[test]
     fn other_alpn_is_rejected() {
         let key = ServerKey::generate();
-        let mut client = client_config(trusting(key.public_key()));
+        let mut client = client_config(trusting(key.public_key()), false);
         client.alpn_protocols = vec![b"h3".to_vec()];
         let err = handshake(client, server_config(&key)).unwrap_err();
         assert_eq!(err, rustls::Error::NoApplicationProtocol);

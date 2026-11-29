@@ -36,6 +36,7 @@ mod listing;
 mod logging;
 mod modes;
 mod permissions;
+mod pki;
 #[cfg(unix)]
 mod process;
 #[cfg(windows)]

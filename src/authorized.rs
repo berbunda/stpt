@@ -8,12 +8,14 @@
 //! must be owned by root (or by the user the Server runs as) and must not be writable
 //! by group or others.
 
+use rustls::pki_types::{CertificateDer, UnixTime};
 use std::fmt;
 use std::fs;
 #[cfg(unix)]
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use crate::auth::{AuthRequest, ed25519_raw, ed25519_spki};
 use crate::identity::{Fingerprint, PublicKey};
@@ -31,7 +33,7 @@ pub fn validate_label(label: &str) -> Result<String, &'static str> {
     Ok(label.to_owned())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub enum Right {
     Create,
     Attach,
@@ -41,6 +43,28 @@ pub enum Right {
     Files,
     ClientFiles,
     Forward,
+}
+
+const RIGHTS: &[(&str, Right)] = &[
+    ("create", Right::Create),
+    ("attach", Right::Attach),
+    ("list", Right::List),
+    ("manage", Right::Manage),
+    ("history", Right::History),
+    ("files", Right::Files),
+    ("client-files", Right::ClientFiles),
+    ("forward", Right::Forward),
+];
+
+impl std::str::FromStr for Right {
+    type Err = &'static str;
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        RIGHTS
+            .iter()
+            .find(|(label, _)| *label == name)
+            .map(|(_, right)| *right)
+            .ok_or("unknown or empty key right")
+    }
 }
 
 /// Legacy entries are unrestricted, including for future rights. An explicit
@@ -63,17 +87,7 @@ impl Rights {
         let mut bits = 0;
         if names != "none" {
             for name in names.split(',') {
-                let right = match name {
-                    "create" => Right::Create,
-                    "attach" => Right::Attach,
-                    "list" => Right::List,
-                    "manage" => Right::Manage,
-                    "history" => Right::History,
-                    "files" => Right::Files,
-                    "client-files" => Right::ClientFiles,
-                    "forward" => Right::Forward,
-                    _ => return Err("unknown or empty key right"),
-                };
+                let right: Right = name.parse()?;
                 let bit = 1 << right as u8;
                 if bits & bit != 0 {
                     return Err("duplicate key right");
@@ -82,6 +96,21 @@ impl Rights {
             }
         }
         Ok(Self::Allow(bits))
+    }
+}
+
+impl fmt::Display for Rights {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<_> = RIGHTS
+            .iter()
+            .filter(|(_, right)| self.permits(*right))
+            .map(|(name, _)| *name)
+            .collect();
+        if names.is_empty() {
+            f.write_str("none")
+        } else {
+            f.write_str(&names.join(","))
+        }
     }
 }
 
@@ -124,7 +153,116 @@ pub struct KeyInfo {
     pub label: Option<String>,
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaPolicy {
+    bundle: PathBuf,
+    grants: Vec<CaGrant>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaGrant {
+    account: String,
+    uri: String,
+    rights: String,
+}
+
+struct Issuer {
+    bundle: PathBuf,
+    authority: Arc<crate::pki::Authority>,
+    grants: std::collections::HashMap<(String, String), Rights>,
+}
+
+#[derive(Default)]
+pub struct CaRules(Vec<Issuer>);
+
+impl CaRules {
+    pub fn load(policies: Vec<CaPolicy>, previous: &Self) -> io::Result<Self> {
+        let mut issuers = Vec::new();
+        for policy in policies {
+            let cached = previous
+                .0
+                .iter()
+                .find(|i| i.bundle == policy.bundle)
+                .map(|i| &i.authority);
+            let authority = crate::pki::Authority::load_cached(&policy.bundle, cached)?;
+            authority.check_crl_dates(rustls::pki_types::UnixTime::now())?;
+            let mut grants = std::collections::HashMap::new();
+            for grant in policy.grants {
+                let rights = Rights::parse(&grant.rights).map_err(io::Error::other)?;
+                if !valid_file_name(&grant.account)
+                    || grant.uri.is_empty()
+                    || !grant.uri.is_ascii()
+                    || grants.insert((grant.account, grant.uri), rights).is_some()
+                {
+                    return Err(io::Error::other("invalid or ambiguous certificate grant"));
+                }
+            }
+            if issuers.iter().any(|other: &Issuer| {
+                authority.same_anchor(&other.authority)
+                    && grants.keys().any(|grant| other.grants.contains_key(grant))
+            }) {
+                return Err(io::Error::other(
+                    "duplicate certificate grant for the same CA",
+                ));
+            }
+            issuers.push(Issuer {
+                bundle: policy.bundle,
+                authority,
+                grants,
+            });
+        }
+        Ok(Self(issuers))
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self.0.iter().zip(&other.0).all(|(a, b)| {
+                a.bundle == b.bundle
+                    && Arc::ptr_eq(&a.authority, &b.authority)
+                    && a.grants == b.grants
+            })
+    }
+
+    pub fn check(
+        &self,
+        account: &str,
+        chain: &[CertificateDer<'_>],
+    ) -> io::Result<(crate::pki::Verified, Rights)> {
+        let (leaf, intermediates) = chain
+            .split_first()
+            .ok_or_else(|| io::Error::other("empty certificate chain"))?;
+        let now = UnixTime::now();
+        let mut matched = None;
+        let mut last_failure = None;
+        let mut trusted = false;
+        for issuer in &self.0 {
+            match issuer.authority.verify(leaf, intermediates, None, now) {
+                Ok(verified) => {
+                    trusted = true;
+                    let uri = verified.uri.as_ref().expect("verified user URI");
+                    if let Some(rights) = issuer.grants.get(&(account.to_owned(), uri.clone()))
+                        && matched.replace((verified, *rights)).is_some()
+                    {
+                        return Err(io::Error::other("ambiguous certificate grant"));
+                    }
+                }
+                Err(e) => last_failure = Some(e),
+            }
+        }
+        matched.ok_or_else(|| {
+            if trusted {
+                io::Error::other("no grant for this Account and certificate URI")
+            } else {
+                last_failure.unwrap_or_else(|| io::Error::other("no user CA configured"))
+            }
+        })
+    }
+}
+
 pub struct Authorizer {
+    rules: RwLock<Arc<CaRules>>,
     dir: PathBuf,
     accounts: Box<dyn Accounts>,
 }
@@ -139,7 +277,25 @@ struct AuthorizedKey {
 
 impl Authorizer {
     pub fn new(dir: PathBuf, accounts: Box<dyn Accounts>) -> Self {
-        Self { dir, accounts }
+        Self {
+            dir,
+            accounts,
+            rules: Default::default(),
+        }
+    }
+
+    pub fn offers_ca(&self) -> bool {
+        !self.rules.read().expect("policy lock").0.is_empty()
+    }
+
+    pub fn replace_ca(&self, policies: Vec<CaPolicy>) -> io::Result<bool> {
+        let previous = self.rules.read().expect("policy lock").clone();
+        let candidate = CaRules::load(policies, &previous)?;
+        if candidate.same(&previous) {
+            return Ok(false);
+        }
+        *self.rules.write().expect("policy lock") = Arc::new(candidate);
+        Ok(true)
     }
 
     /// Decides on an AUTH_REQUEST. Every check runs, whichever of them fails, and the
@@ -148,6 +304,24 @@ impl Authorizer {
     pub fn decide(&self, request: &AuthRequest, exporter: &[u8; 32]) -> Result<Accepted, String> {
         let signature = request.signature_valid(exporter);
         let account = self.accounts.exists(&request.account);
+        if request.method == crate::auth::CERTIFICATE {
+            let rules = self.rules.read().expect("policy lock").clone();
+            let rights = rules.check(&request.account, &request.chain).ok().and_then(
+                |(verified, rights)| {
+                    (ed25519_raw(&verified.key) == Some(request.key)).then_some(rights)
+                },
+            );
+            return match (signature, account, rights) {
+                (true, true, Some(rights)) => Ok(Accepted {
+                    rights,
+                    account: request.account.clone(),
+                    key: request.key,
+                    fingerprint: ed25519_spki(&request.key).fingerprint(),
+                    label: None,
+                }),
+                _ => Err("certificate authentication refused".into()),
+            };
+        }
         let keys = self.keys(&request.account);
         let entry = keys.as_ref().ok().and_then(|keys| {
             keys.iter()

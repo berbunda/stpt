@@ -23,6 +23,10 @@ mod auth;
 mod identity;
 #[cfg(unix)]
 #[allow(dead_code)]
+#[path = "../src/pki.rs"]
+mod pki;
+#[cfg(unix)]
+#[allow(dead_code)]
 #[path = "../src/quic.rs"]
 mod quic;
 #[cfg(unix)]
@@ -652,7 +656,7 @@ mod server {
                 stored: None,
                 fingerprint: Some(s.fp.parse().unwrap()),
             });
-            let connection = super::quic::connect(&endpoint, addr, "localhost", check)
+            let connection = super::quic::connect(&endpoint, addr, "localhost", check, false)
                 .await
                 .unwrap();
             let (mut send, mut recv) = connection.open_bi().await.unwrap();

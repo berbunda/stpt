@@ -79,9 +79,10 @@ Tier RH acceptance scenarios, platform evidence and coverage limits are in [RH_R
 - [x] RI002  authorized keys and labels ← PI001 ➕ 2026-10-13 ✅ 2026-11-28
 - [x] RI003  per-key restrictions ← PI002 ➕ 2026-10-13 ✅ 2026-11-28
 - [x] RI004  Server key rotation ← PI003 ➕ 2026-10-13 ✅ 2026-11-29
-- [ ] RI005  hardware keys ← PI004 ➕ 2026-10-13
-- [ ] RI006  post-quantum keys ← PI005 ➕ 2026-10-13
-- [ ] RI007  certificates and CA ← PI006 ➕ 2026-10-13
+- [x] RI005  hardware keys ← PI004 ➕ 2026-10-13 ✅ 2026-11-29
+- [x] RI006  post-quantum keys ← PI005 ➕ 2026-10-13 ✅ 2026-11-29
+- [x] RI007  certificates and CA ← PI006 ➕ 2026-10-13 ✅ 2026-11-29
+  - 0.7.7-0 adds live user CA/CRL and grant reload plus offline `stpt cert check`.
 
 # 10	Tier RJ — Hardening
 - [ ] RJ001  Server privilege separation ← PJ001 ➕ 2026-10-13
@@ -103,3 +104,5 @@ Tier RH acceptance scenarios, platform evidence and coverage limits are in [RH_R
 # 12	Backlog — on request
 Items taken up only when users ask for them.
 - [ ] RG005  UDP forwarding ← PG005 ➕ 2026-10-13
+- [ ] RI008  implement optional SLH-DSA Server Identity signatures ← PI007 ➕ 2026-11-29
+- [ ] RB008  implement optional HQC-KEM hybrid TLS key exchange ← PB010 ➕ 2026-11-29

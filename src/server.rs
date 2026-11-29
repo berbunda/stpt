@@ -17,7 +17,7 @@ use crate::config::{self, ServerConfig};
 use crate::control::{self, Sender, State};
 use crate::destination::DEFAULT_PORT;
 use crate::error::Error;
-use crate::hello::{AUTH_PUBLICKEY_ED25519, ClientHello, ServerHello};
+use crate::hello::{ClientHello, ServerHello};
 use crate::identity::ServerKey;
 use crate::logging::{self, Role};
 use crate::quic;
@@ -133,6 +133,10 @@ pub fn run(
         None
     };
     let result = quic::runtime()?.block_on(async {
+        let authorizer = Authorizer::new(keys_dir, Box::new(SystemAccounts));
+        authorizer
+            .replace_ca(config.user_ca)
+            .map_err(Error::Certificate)?;
         let shared = Arc::new(Shared {
             forwarding: config.forwarding.clone(),
             forward_budget: Default::default(),
@@ -146,7 +150,7 @@ pub fn run(
                 .max_file_channels
                 .unwrap_or(crate::files::DEFAULT_SERVER_CAP),
             deadlines: Deadlines::DEFAULT,
-            authorizer: Authorizer::new(keys_dir, Box::new(SystemAccounts)),
+            authorizer,
             store: Store::with_history(policy, history),
         });
         let expiry = {
@@ -164,12 +168,14 @@ pub fn run(
             source,
         })?;
         let stop = stop_signal().map_err(Error::Signals)?;
+        let reload = tokio::spawn(reload_certificates(shared.clone(), path));
         tracing::info!(listen = %local, "listening");
         tokio::select! {
             () = serve(endpoint.clone(), shared.clone()) => {}
             signal = stop => shut_down(&endpoint, signal).await,
         }
         {
+            reload.abort();
             expiry.abort();
             shared.file_resume.clear();
         }
@@ -189,6 +195,50 @@ pub fn run(
     drop(recorder);
     crate::audit::stop();
     result
+}
+
+/// A single reader builds a complete generation off the async I/O threads.
+async fn reload_certificates(shared: Arc<Shared>, loaded_path: Option<std::path::PathBuf>) {
+    let mut seen = loaded_path.is_some();
+    let path = loaded_path.unwrap_or_else(config::server_path);
+    let mut last_error = None;
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let shared = shared.clone();
+        let path = path.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let policies = match config::load_ca_policy(&path) {
+                Err(config::Error::Read { source, .. })
+                    if !seen && source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    return Ok(None);
+                }
+                result => result.map_err(std::io::Error::other)?,
+            };
+            shared.authorizer.replace_ca(policies).map(Some)
+        })
+        .await;
+        match result {
+            Ok(Ok(None)) => continue,
+            Ok(Ok(Some(changed))) => {
+                seen = true;
+                if changed || last_error.is_some() {
+                    tracing::info!("certificate policy loaded");
+                }
+                last_error = None;
+            }
+            Ok(Err(e)) => {
+                let reason = e.to_string();
+                if last_error.as_ref() != Some(&reason) {
+                    tracing::warn!(%reason, "certificate policy reload failed; retaining last generation");
+                    last_error = Some(reason);
+                }
+            }
+            Err(e) => {
+                tracing::error!(%e, "certificate policy worker failed");
+            }
+        }
+    }
 }
 
 /// Longest wait for the Clients to learn of the shutdown.
@@ -333,6 +383,9 @@ async fn negotiate(
     })??;
     let hello = ClientHello::from_message(&message)?;
     let mut answer = ServerHello::answer_with_files(&hello, shared.max_file_channels)?;
+    if shared.authorizer.offers_ca() {
+        answer.auth_methods.push(auth::CERTIFICATE);
+    }
     if !shared.forwarding.accounts.is_empty()
         && let Some(offer) = crate::forwarding::selected(&hello.capabilities)
     {
@@ -400,7 +453,14 @@ async fn serve_connection(
         recv: &mut recv,
         peer_limit,
     };
-    let accepted = authenticate(control, shared, established + deadlines.auth, audit).await?;
+    let accepted = authenticate(
+        control,
+        shared,
+        &answer.auth_methods,
+        established + deadlines.auth,
+        audit,
+    )
+    .await?;
     tracing::info!(
         remote = %connection.remote_address(),
         account = ?accepted.account,
@@ -577,6 +637,7 @@ struct Control<'a> {
 async fn authenticate(
     control: Control<'_>,
     shared: &Arc<Shared>,
+    offered: &[u64],
     deadline: Instant,
     audit: &mut crate::audit::Context,
 ) -> Result<Accepted, End> {
@@ -599,7 +660,7 @@ async fn authenticate(
             })??;
         let received = Instant::now();
         let request = AuthRequest::from_message(&message)?;
-        if !matches!(request.method, AUTH_PUBLICKEY_ED25519 | auth::FIDO2) {
+        if !offered.contains(&request.method) {
             return Err(Failure::violation(format!(
                 "authentication method {} was not offered",
                 request.method
@@ -864,7 +925,21 @@ fn server_key(config: &ServerConfig) -> Result<ServerKey, Error> {
         .identity_key
         .clone()
         .unwrap_or_else(|| config::server_directory().join("server_key"));
-    let (key, created) = ServerKey::load_or_create(&path)?;
+    let (key, created) = if let Some(chain) = &config.certificate_chain {
+        if config.identity_algorithm != crate::identity::ServerAlgorithm::Ed25519 {
+            return Err(Error::Certificate(std::io::Error::other(
+                "X.509 Server identity requires Ed25519",
+            )));
+        }
+        (
+            crate::identity::load(&path)?
+                .with_chain(chain)
+                .map_err(Error::Certificate)?,
+            false,
+        )
+    } else {
+        ServerKey::load_or_create(&path, config.identity_algorithm)?
+    };
     let fingerprint = key.public_key().fingerprint();
     if created {
         tracing::info!(path = %path.display(), %fingerprint, "Server key created");
@@ -1022,7 +1097,7 @@ mod tests {
                 stored: Some(server_key.clone()),
                 fingerprint: None,
             });
-            let connection = quic::connect(&endpoint, addr, "localhost", check)
+            let connection = quic::connect(&endpoint, addr, "localhost", check, false)
                 .await
                 .unwrap();
             Self {

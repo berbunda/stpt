@@ -197,6 +197,75 @@ Run `stpt server --config PATH --fingerprint`, verify the fingerprint on the Cli
 Windows supports `connect`, `exec`, Sessions, detach/reattach, resize and termination. `--no-shell` transports arguments through a private single-binary helper so empty arguments, quotes and metacharacters reach a native executable unchanged. Batch files require an explicit shell command. ConPTY dimensions are limited by Win32 signed coordinates (32767 per dimension); oversized openings are refused. TERM/KILL/HUP map to owned Job termination; unsupported POSIX signals are ignored. Closing the Server, even forcibly, closes its kill-on-close Jobs and ends Session descendants. Windows service installation is still RK007. `stpt fs` is available for this same Account/token on local volume drives; file limits, explicit resume and private upload publication apply as described above. G3 is resolved. The [Tier RE scenario review](docs/RE_REVIEW.md) is complete in 0.4.1-2, including native Windows/Linux tests and real downloads above 4 GiB.
 
 # Server key
+Use `--require-x25519mlkem768` on a remote command to require hybrid TLS key exchange. For example, `stpt connect alice@host --require-x25519mlkem768` also applies the requirement to every automatic reattach. A peer offering only X25519 cannot complete the handshake. Without the option the Client prefers the hybrid group and permits X25519. The same option on `stpt trust rotate` applies to the live successor check. Combine the option on remote commands with `--require-ml-dsa-65` to also require an ML-DSA-65 Server signature.
+
+### Organizational certificates
+
+STPT supports two independent uses of an organizational CA. The Client can authenticate a Server by its X.509 certificate. The Server can accept short-lived user certificates for selected Accounts. Either can be deployed with the existing raw-key mechanism on the other side.
+
+**Server identity.** Provision an Ed25519 PEM PKCS#8 private key and its public PEM certificate chain. Put the leaf first, followed by intermediates in issuer order. Omit the trust anchor. The leaf needs digitalSignature key usage, serverAuth extended key usage and a DNS or IP subjectAltName matching the address the user actually enters.
+
+```toml
+# server.toml
+identity_key = "/etc/stpt/server.key"
+certificate_chain = "/etc/stpt/server-chain.pem"
+```
+
+On each Client, bind the address and port to a local PEM bundle containing exactly one trusted CA certificate and a current, complete CRL from every issuer on the chain. Provide a signed empty CRL when the issuer has revoked no certificates. Install these files in administrator- or user-controlled directories. The Server and Client check the bundle's file permissions. On Unix the CA bundle and TOML files enabling CA policy must belong to root or the process user and must not be group- or world-writable. The issuer certificate must have CA:TRUE; when key usage is present, include keyCertSign and cRLSign.
+
+```toml
+# Client config.toml
+[server_ca]
+"terminal.example.org:843" = "/etc/stpt/trust/server-ca-and-crls.pem"
+```
+
+Verify the CA independently before switching an address with a raw-key pin. Remove the old pin explicitly with `stpt trust remove HOST:PORT` and configure CA trust before connecting. CA mode uses the configured anchor, verifies the destination on every handshake and leaves `known_servers` untouched. It supports `--require-x25519mlkem768`. The CA profile uses Ed25519 Server signatures and rejects `--require-ml-dsa-65`.
+
+**User certificates.** Configure the user CA and explicit grants in the Server TOML. Each grant names one existing OS Account, the exact URI in the user certificate and a comma-separated list of rights from the per-key policy. For example, this grant permits listing Sessions:
+
+```toml
+[[user_ca]]
+bundle = "/etc/stpt/trust/user-ca-and-crls.pem"
+[[user_ca.grants]]
+account = "alice"
+uri = "urn:example:staff:alice"
+rights = "list"
+```
+
+Issue an Ed25519 user leaf with digitalSignature, clientAuth and exactly one URI subjectAltName. The entire issued validity interval must be positive and at most 24 hours, including any backdating. URI matching is byte-for-byte and case-sensitive. Keep the user private key on the Client. Supply only the public leaf and intermediates in the chain file:
+
+```sh
+stpt sessions alice@terminal.example.org -i alice.key --user-certificate alice-chain.pem
+```
+
+The Client signs a fresh TLS exporter, Account, method, key and leaf digest. Reattach reads the user chain again and validates both credentials on the new Connection. A renewed Server leaf with the same public key keeps the same Server Identity fingerprint. A different public key creates a different identity for file resume.
+
+**Revocation and renewal.** A chain can contain one leaf and up to three intermediates (48 KiB total DER). Publish complete direct issuer CRLs with both update times. Refresh them before `nextUpdate`. The Client rereads its Server CA bundle on every connection. The Server rereads `[[user_ca]]` and its bundles every two seconds. It installs the complete set of anchors, CRLs and grants together. A read, parse or policy error is logged and the last successfully loaded rules continue to apply. To remove all grants, publish a valid configuration with no `user_ca` entries. For a coordinated multi-file update, stage bundles under new names and atomically replace the configuration referencing them. Replacing the Server's own TLS chain requires a restart. Expiry and revocation are checked on new authentication; already authenticated Connections require separate termination for immediate withdrawal. CA private keys are used only by the issuer.
+
+From 0.7.7-1, STPT generates Ed25519 keys in PEM PKCS#8 v1. OpenSSL 3.0 can sign a certificate request directly with a new Server or Client key:
+
+```sh
+openssl req -new -key id_ed25519 -subj "/CN=alice" -out alice.csr
+openssl req -in alice.csr -verify -noout
+```
+
+For a key created by an earlier STPT release, run `stpt cert export-key id_ed25519 --out alice-csr.key` on the machine holding the key, then use `-key alice-csr.key`. The command creates a private copy of the same Ed25519 key in v1 format and requires a new output path. The fingerprint and existing certificates remain valid. Send only the CSR to the issuer.
+
+Before deployment, check public chains against the staged configuration:
+
+```sh
+stpt cert check server-chain.pem --server terminal.example.org:843 --config client.toml
+stpt cert check alice-chain.pem --account alice --right list --config server.toml
+```
+
+A successful check prints the leaf key fingerprint and earliest certificate or CRL deadline on the validated path. Account checks also show the matched URI and granted rights. Omit `--right` to inspect the grant, including `none`. Invalid chains, missing grants and denied required rights return a nonzero exit status. These checks run offline. A live login additionally verifies possession of the private key and availability of the OS account.
+
+### Post-quantum Server authentication
+
+For an ML-DSA-65 Server Identity, set `identity_algorithm = "ml-dsa-65"` and select a fresh `identity_key` path in the Server TOML. Run `stpt server --config PATH --fingerprint` to generate the protected key and obtain its fingerprint. An existing key must match the configured algorithm. Ed25519 is the default.
+
+On first contact use `stpt sessions ACCOUNT@HOST --require-ml-dsa-65 --fingerprint SHA256:...` with the independently verified fingerprint. Future connections to that pinned address automatically require ML-DSA-65. When migrating an existing pin, obtain the new fingerprint independently, run `stpt trust remove HOST[:PORT]`, then connect with both options. The signed rotation proof supports Ed25519-to-Ed25519 changes only.
+
 The Server proves its identity with a key, as an ssh host key. It creates the key at its first start, in `/etc/stpt/server_key` on Linux or `%PROGRAMDATA%\stpt\server_key` on Windows (setting `identity_key`), readable by its owner only; the Server refuses a key file that others can read.
 
 `stpt server --fingerprint` prints the fingerprint of the key (and creates the key if there is none), for example `SHA256:Ab2wRB0yBlg7vMlVGGyOb2TjVLdVNyYGUNUmY/dw6hQ`. Give it to the users of the Server by a channel you trust.

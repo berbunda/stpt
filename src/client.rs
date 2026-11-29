@@ -43,13 +43,14 @@ pub const USER_KEY_FILE: &str = "id_ed25519";
 
 enum LoginKey {
     Software(UserKey),
+    Certificate(UserKey, std::path::PathBuf),
     Fido(crate::fido::Credential),
 }
 
 impl LoginKey {
     fn public_key(&self) -> crate::identity::PublicKey {
         match self {
-            Self::Software(key) => key.public_key(),
+            Self::Software(key) | Self::Certificate(key, _) => key.public_key(),
             Self::Fido(key) => key.public.clone(),
         }
     }
@@ -62,21 +63,20 @@ pub fn user_key_path(identity: Option<std::path::PathBuf>) -> Result<std::path::
 }
 
 pub fn run(command: ClientCommand, common: &Common) -> Result<ExitCode, Error> {
-    let (config, path) =
-        config::load::<ClientConfig>(common.config.as_deref(), config::client_path())?;
+    let (config, path) = config::load_client(common.config.as_deref())?;
     logging::init(
         Role::Client,
         logging::level(Role::Client, common.verbose, common.quiet, None),
     );
     config::log_source(path.as_deref());
 
-    let (remote, action) = match command {
+    let (mut remote, action) = match command {
         ClientCommand::Forward { remote, options } => {
             options.validate().map_err(Error::Forwarding)?;
             (remote, Action::Forward(*options))
         }
         ClientCommand::Fs { action } => {
-            let (remote, mut operation) = crate::file_client::split(action);
+            let (remote, mut operation) = crate::file_client::split(*action);
             operation.max_size = config
                 .max_file_size
                 .unwrap_or(crate::file_protocol::DEFAULT_MAX_SIZE);
@@ -88,7 +88,7 @@ pub fn run(command: ClientCommand, common: &Common) -> Result<ExitCode, Error> {
                 ),
             )
         }
-        ClientCommand::Trust { action } => return trust_command(action),
+        ClientCommand::Trust { action } => return trust_command(action, &config),
         ClientCommand::Connect {
             remote,
             attach: Some(session),
@@ -140,11 +140,15 @@ pub fn run(command: ClientCommand, common: &Common) -> Result<ExitCode, Error> {
             force,
         } => (remote, Action::Terminate { session, force }),
     };
+    remote.server_ca = config.ca_for(&remote.destination.address)?;
     let mut store = trust_store()?;
     let key_path = user_key_path(remote.identity.clone())?;
     let key = match remote.fido_device.as_deref() {
         Some(device) => LoginKey::Fido(crate::fido::Credential::load(&key_path, device)?),
-        None => LoginKey::Software(load_user_key(&key_path)?),
+        None => match &remote.user_certificate {
+            Some(path) => LoginKey::Certificate(load_user_key(&key_path)?, path.clone()),
+            None => LoginKey::Software(load_user_key(&key_path)?),
+        },
     };
     let runtime = quic::runtime()?;
     let _guard = runtime.enter();
@@ -256,12 +260,24 @@ async fn login_to_offer(
             "Server did not offer fido2-ed25519",
         )));
     }
+    if matches!(key, LoginKey::Certificate(..)) && !hello.auth_methods.contains(&auth::CERTIFICATE)
+    {
+        connection.close().await;
+        return Err(Error::Certificate(io::Error::other(
+            "Server did not offer x509-ed25519",
+        )));
+    }
     let account = &remote.destination.account;
     let accepted = connection
         .authenticate(account, key, AUTH_RESULT_TIMEOUT)
         .await?;
     if !accepted {
         connection.close().await;
+        if matches!(key, LoginKey::Certificate(..)) {
+            return Err(Error::Certificate(io::Error::other(
+                "certificate authentication refused",
+            )));
+        }
         return Err(Error::AuthRejected {
             account: account.clone(),
             fingerprint: key.public_key().fingerprint(),
@@ -653,7 +669,7 @@ fn trust_store() -> Result<TrustStore, Error> {
     Ok(TrustStore::load(dir.join(trust::FILE_NAME))?)
 }
 
-fn trust_command(action: TrustAction) -> Result<ExitCode, Error> {
+fn trust_command(action: TrustAction, config: &ClientConfig) -> Result<ExitCode, Error> {
     let mut store = trust_store()?;
     match action {
         TrustAction::List => {
@@ -661,7 +677,16 @@ fn trust_command(action: TrustAction) -> Result<ExitCode, Error> {
                 println!("{address} {}", key.fingerprint());
             }
         }
-        TrustAction::Rotate { address, proof } => {
+        TrustAction::Rotate {
+            address,
+            proof,
+            require_hybrid,
+        } => {
+            if config.ca_for(&address)?.is_some() {
+                return Err(Error::Certificate(io::Error::other(
+                    "rotation proofs require raw-key trust",
+                )));
+            }
             let old = store
                 .get(&address)
                 .cloned()
@@ -674,7 +699,8 @@ fn trust_command(action: TrustAction) -> Result<ExitCode, Error> {
                     stored: Some(new.clone()),
                     fingerprint: None,
                 });
-                let connection = quic::connect(&endpoint, addr, &address.host, check).await?;
+                let connection =
+                    quic::connect(&endpoint, addr, &address.host, check, require_hybrid).await?;
                 connection.close(crate::wire::Code::NoError.varint(), b"");
                 Ok::<_, Error>(())
             })?;
@@ -754,6 +780,15 @@ impl Connection {
         let exporter = auth::exporter(&self.connection).map_err(Error::Protocol)?;
         let request = match key {
             LoginKey::Software(k) => k.request(&exporter, account),
+            LoginKey::Certificate(k, path) => {
+                let chain = crate::pki::chain(path).map_err(Error::Certificate)?;
+                if crate::pki::leaf_key(&chain[0]).map_err(Error::Certificate)? != k.public_key() {
+                    return Err(Error::Certificate(io::Error::other(
+                        "user certificate and key differ",
+                    )));
+                }
+                k.signed_request(&exporter, account, chain)
+            }
             LoginKey::Fido(k) => k.assertion(&exporter, account).await.map_err(Error::Fido)?,
         };
         match self.exchange_auth(account, request, deadline).await {
@@ -1781,19 +1816,44 @@ async fn connect(
     let address = &remote.destination.address;
     *store = TrustStore::load(store.path().to_owned())?;
     let endpoint = quic::client(addr)?;
+    let mut expected_key = store.get(address).cloned();
+    let authority = if let Some(path) = &remote.server_ca {
+        if expected_key.is_some() || remote.require_ml_dsa_65 {
+            return Err(Error::Certificate(io::Error::other(
+                "CA mode conflicts with an existing raw-key pin or required ML-DSA-65",
+            )));
+        }
+        Some(crate::pki::Authority::load(path).map_err(Error::Certificate)?)
+    } else {
+        None
+    };
     loop {
-        let check = ServerKeyCheck::new(Expected {
-            stored: store.get(address).cloned(),
-            fingerprint: remote.fingerprint,
-        });
-        let result = quic::connect(&endpoint, addr, &address.host, check.clone()).await;
+        let check = if let Some(ca) = &authority {
+            ServerKeyCheck::for_ca(ca.clone(), remote.fingerprint)
+        } else {
+            ServerKeyCheck::with_policy(
+                Expected {
+                    stored: expected_key.clone(),
+                    fingerprint: remote.fingerprint,
+                },
+                remote.require_ml_dsa_65,
+            )
+        };
+        let result = quic::connect(
+            &endpoint,
+            addr,
+            &address.host,
+            check.clone(),
+            remote.require_hybrid,
+        )
+        .await;
         let outcome = check.outcome();
         let error = match result {
             Ok(connection) => {
                 let (key, _) = outcome.expect("a Connection is established with a trusted key");
-                if store.get(address).is_none() {
+                if authority.is_none() && store.get(address).is_none() {
                     store.add(address.clone(), key.clone())?;
-                    tracing::info!(%address, "Server key verified by fingerprint and stored");
+                    tracing::info!(%address, "Server key verified and stored");
                 }
                 tracing::debug!(%address, "TLS handshake completed, Server key trusted");
                 return Ok(Connection {
@@ -1822,7 +1882,7 @@ async fn connect(
                 if !confirm(&address, &key.fingerprint())? {
                     return Err(Error::KeyNotTrusted(address));
                 }
-                store.add(address, key)?;
+                expected_key = Some(key);
             }
             Some((key, Verdict::Changed { stored })) => {
                 return Err(Error::KeyChanged {
@@ -1913,6 +1973,10 @@ mod tests {
                 fingerprint,
                 identity: None,
                 fido_device: None,
+                require_ml_dsa_65: false,
+                require_hybrid: false,
+                user_certificate: None,
+                server_ca: None,
             }
         }
     }
@@ -1948,6 +2012,65 @@ mod tests {
         let store = TrustStore::load(path.to_owned()).unwrap();
         let address = server.remote(None).destination.address;
         store.get(&address).cloned()
+    }
+
+    #[tokio::test]
+    async fn hybrid_requirement_survives_automatic_reattach() {
+        use quinn::crypto::rustls::QuicServerConfig;
+        use std::sync::Arc;
+
+        let key = ServerKey::generate();
+        let server = Server::start(&key);
+        let mut remote = server.remote(Some(key.public_key().fingerprint()));
+        remote.require_hybrid = true;
+        let path = store_path("required-hybrid");
+        let mut store = TrustStore::load(path.clone()).unwrap();
+        connect(&remote, server.addr(), &mut store, never_asked)
+            .await
+            .unwrap()
+            .close()
+            .await;
+
+        // Same address and authenticated key, but the next handshake offers only X25519.
+        let mut provider = crate::tls::crypto_provider();
+        Arc::make_mut(&mut provider).kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        let tls = crate::tls::server_config_with(provider, &key);
+        let crypto = QuicServerConfig::try_from(tls).unwrap();
+        server
+            .endpoint
+            .set_server_config(Some(quinn::ServerConfig::with_crypto(Arc::new(crypto))));
+
+        let user = LoginKey::Software(UserKey::generate());
+        let mut login = Login {
+            remote: &remote,
+            store: &mut store,
+            key: &user,
+            reattach: Duration::from_secs(2),
+            reverse_policy: (0, Duration::ZERO),
+            consent: None,
+        };
+        let result = timeout(
+            Duration::from_secs(5),
+            attach_again(&mut login, &Open::default()),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(Error::Transport(quic::Error::Connection(
+                quinn::ConnectionError::TransportError(_)
+                    | quinn::ConnectionError::ConnectionClosed(_)
+            )))
+        ));
+        assert_eq!(stored(&path, &server), Some(key.public_key()));
+
+        // The same classical-only peer remains reachable with the default policy.
+        remote.require_hybrid = false;
+        connect(&remote, server.addr(), &mut store, never_asked)
+            .await
+            .unwrap()
+            .close()
+            .await;
     }
 
     #[tokio::test]
@@ -2068,6 +2191,10 @@ mod tests {
             fingerprint: Some(key.public_key().fingerprint()),
             identity: None,
             fido_device: None,
+            require_ml_dsa_65: false,
+            require_hybrid: false,
+            user_certificate: None,
+            server_ca: None,
         };
         let mut connection = connect(&remote, addr, &mut store, never_asked)
             .await
@@ -2126,6 +2253,10 @@ mod tests {
                     fingerprint: Some(key.public_key().fingerprint()),
                     identity: None,
                 fido_device: None,
+                require_ml_dsa_65: false,
+                require_hybrid: false,
+                user_certificate: None,
+                server_ca: None,
                 };
                 let mut connection = connect(&remote, addr, &mut store, never_asked).await.unwrap();
                 assert!(matches!(connection.open_files().await, Err(StreamError::Failure(failure)) if failure.code == Code::ChannelRejected));
@@ -2244,6 +2375,10 @@ mod tests {
             fingerprint: Some(key.public_key().fingerprint()),
             identity: None,
             fido_device: None,
+            require_ml_dsa_65: false,
+            require_hybrid: false,
+            user_certificate: None,
+            server_ca: None,
         };
         let mut connection = connect(&remote, addr, &mut store, never_asked)
             .await
