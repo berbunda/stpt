@@ -85,7 +85,7 @@ Tier RH acceptance scenarios, platform evidence and coverage limits are in [RH_R
   - 0.7.7-0 adds live user CA/CRL and grant reload plus offline `stpt cert check`.
 
 # 10	Tier RJ — Hardening
-- [ ] RJ001  Server privilege separation ← PJ001 ➕ 2026-10-13
+- [ ] RJ001  Server privilege separation ← PJ001 ➕ 2026-10-13 ([design draft](RJ001_DESIGN.md))
 - [ ] RJ002  fuzzing of CBOR and protocol parsing ➕ 2026-10-13
 - [ ] RJ003  Client escape-sequence protection ← PJ003 ➕ 2026-10-13
 - [ ] RJ004  sandboxing (seccomp, landlock) ➕ 2026-10-13
