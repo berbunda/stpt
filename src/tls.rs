@@ -333,6 +333,29 @@ mod tests {
     }
 
     #[test]
+    fn required_ml_dsa_rejects_even_a_matching_ed25519_fingerprint() {
+        let key = ServerKey::generate().public_key();
+        let expected = Expected {
+            stored: None,
+            fingerprint: Some(key.fingerprint()),
+        };
+        let check = ServerKeyCheck::with_policy(expected, true);
+        assert_eq!(
+            check.supported_verify_schemes(),
+            [SignatureScheme::ML_DSA_65]
+        );
+        let result = check.verify_server_cert(
+            &CertificateDer::from(key.as_spki()),
+            &[],
+            &ServerName::try_from("server.example").unwrap(),
+            &[],
+            UnixTime::now(),
+        );
+        assert!(matches!(result, Err(rustls::Error::InvalidCertificate(_))));
+        assert!(check.outcome().is_none());
+    }
+
+    #[test]
     fn verdicts() {
         let key = ServerKey::generate();
         let presented = key.public_key();

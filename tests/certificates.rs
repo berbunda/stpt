@@ -120,6 +120,88 @@ fn issue(dir: &Path, name: &str, key: &Path, usage: &str, san: &str, days: &str)
 
 #[test]
 #[ignore = "requires the OpenSSL CLI for fresh Ed25519 certificates and CRLs"]
+fn certificate_grants_follow_the_issuing_anchor() {
+    let config = server_config("cert-grant-scope", "");
+    let work = Path::new(&config).parent().unwrap();
+    let first = authority(work, "first");
+    let second = authority(work, "second");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for policy in [
+            PathBuf::from(&config),
+            first.join("bundle.pem"),
+            second.join("bundle.pem"),
+        ] {
+            fs::set_permissions(policy, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+    let key = work.join("user.key");
+    openssl(
+        work,
+        &["genpkey", "-algorithm", "ed25519", "-out", "user.key"],
+    );
+    let cert = |issuer: &Path| {
+        issue(
+            issuer,
+            "user",
+            &key,
+            "clientAuth",
+            "URI:urn:stpt:alice",
+            "1",
+        )
+    };
+    let first_cert = cert(&first);
+    let second_cert = cert(&second);
+    let grant = |bundle: &Path, rights: &str| {
+        format!(
+            "[[user_ca]]\nbundle = {bundle:?}\n[[user_ca.grants]]\naccount = 'alice'\nuri = 'urn:stpt:alice'\nrights = '{rights}'\n"
+        )
+    };
+    let first_grant = grant(&first.join("bundle.pem"), "list");
+    let configure = |second_bundle: &Path| {
+        fs::write(
+            &config,
+            first_grant.clone() + &grant(second_bundle, "create"),
+        )
+        .unwrap();
+    };
+    let check = |cert: &Path, account: &str, right: &str| {
+        common::stpt(&[
+            "cert",
+            "check",
+            cert.to_str().unwrap(),
+            "--config",
+            &config,
+            "--account",
+            account,
+            "--right",
+            right,
+        ])
+    };
+
+    configure(&second.join("bundle.pem"));
+    for (cert, allowed, denied) in [
+        (&first_cert, "list", "create"),
+        (&second_cert, "create", "list"),
+    ] {
+        let result = check(cert, "alice", allowed);
+        assert!(result.status.success(), "{}", stderr(&result));
+        assert!(stderr(&check(cert, "alice", denied)).contains("requested right is not granted"));
+        assert!(stderr(&check(cert, "bob", allowed)).contains("no grant for this Account"));
+    }
+
+    // Bundle paths can differ while identifying the same trust anchor.
+    let alias = work.join("same-anchor.pem");
+    fs::copy(first.join("bundle.pem"), &alias).unwrap();
+    configure(&alias);
+    let duplicate = check(&first_cert, "alice", "list");
+    assert!(!duplicate.status.success());
+    assert!(stderr(&duplicate).contains("duplicate certificate grant for the same CA"));
+}
+
+#[test]
+#[ignore = "requires the OpenSSL CLI for fresh Ed25519 certificates and CRLs"]
 fn organizational_ca_login_and_revocation() {
     let home = dir("cert-client");
     #[cfg(windows)]
@@ -128,11 +210,13 @@ fn organizational_ca_login_and_revocation() {
     let work = Path::new(&config).parent().unwrap();
     let cli = |args: &[&str]| stpt_in(&home, args);
     let user_key = home.join("stpt/id_ed25519");
+    let server_identity = cli(&["server", "--config", &config, "--fingerprint"]);
     assert!(
-        cli(&["server", "--config", &config, "--fingerprint"])
-            .status
-            .success()
+        server_identity.status.success(),
+        "{}",
+        stderr(&server_identity)
     );
+    let server_fingerprint = common::stdout(&server_identity);
     assert!(cli(&["keygen"]).status.success());
     // Reproduce the previous STPT writer, retaining the same Ed25519 identity.
     let legacy = work.join("legacy.key");
@@ -279,6 +363,25 @@ fn organizational_ca_login_and_revocation() {
     policy(&addr, &server_ca.join("bundle.pem"));
     let ok = login(&user);
     assert!(ok.status.success(), "{}", stderr(&ok));
+    let login_with_fingerprint = |fp: &str| {
+        cli(&[
+            "sessions",
+            &dest,
+            "--user-certificate",
+            user.to_str().unwrap(),
+            "--fingerprint",
+            fp,
+        ])
+    };
+    let matching = login_with_fingerprint(&server_fingerprint);
+    assert!(matching.status.success(), "{}", stderr(&matching));
+    let mismatch = login_with_fingerprint("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+    assert!(!mismatch.status.success());
+    assert!(
+        stderr(&mismatch).contains("does not match --fingerprint"),
+        "{}",
+        stderr(&mismatch)
+    );
     assert!(!pins.exists());
     drop(server);
     fs::write(

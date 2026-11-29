@@ -92,7 +92,7 @@ Tier RH acceptance scenarios, platform evidence and coverage limits are in [RH_R
 - [ ] RJ005  keystroke timing obfuscation ← PJ005 ➕ 2026-10-13
 - [x] RJ006  dependency audit ➕ 2026-10-13 ✅ 2026-11-29 ([0.7.7-2 results](RJ006_REVIEW.md))
   - Run `cargo deny --locked check` with the repository's [deny.toml](../deny.toml) against the current lockfile for Windows and Linux. Record findings and the rationale for any exceptions. See the [earlier dependency review](DENY_REVIEW_1.md).
-- [ ] RJ007  mutation testing with `cargo mutants` ➕ 2026-11-29
+- [x] RJ007  mutation testing with `cargo mutants` ➕ 2026-11-29 ✅ 2026-11-29 ([RI006–RI007 results](RJ007_REVIEW.md))
   - Start with Server identity verification and Account authorization (RI006–RI007). Record the revision, scope and surviving mutations. Add regression tests for observable behavior that the suite missed and rerun the affected mutations.
 
 # 11	Tier RK — Packaging / Deployment
