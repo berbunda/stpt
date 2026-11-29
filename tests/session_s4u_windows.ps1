@@ -4,7 +4,63 @@
 $ErrorActionPreference = 'Stop'
 $tasks = @()
 $users = @()
+$batchSids = @()
 $seen = @()
+if (-not ('StptProbeBatchLogon' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+
+public static class StptProbeBatchLogon {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Attributes {
+        public uint Length;
+        public IntPtr RootDirectory, ObjectName;
+        public uint Flags;
+        public IntPtr SecurityDescriptor, SecurityQualityOfService;
+    }
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct Right {
+        public ushort Length, MaximumLength;
+        [MarshalAs(UnmanagedType.LPWStr)] public string Buffer;
+    }
+    [DllImport("advapi32.dll")]
+    static extern uint LsaOpenPolicy(IntPtr system, ref Attributes attributes, uint access, out IntPtr policy);
+    [DllImport("advapi32.dll")]
+    static extern uint LsaAddAccountRights(IntPtr policy, byte[] sid, ref Right right, uint count);
+    [DllImport("advapi32.dll")]
+    static extern uint LsaRemoveAccountRights(IntPtr policy, byte[] sid, byte allRights, ref Right right, uint count);
+    [DllImport("advapi32.dll")]
+    static extern uint LsaNtStatusToWinError(uint status);
+    [DllImport("advapi32.dll")]
+    static extern uint LsaClose(IntPtr policy);
+
+    static void Check(uint status) {
+        if (status != 0) throw new Win32Exception((int)LsaNtStatusToWinError(status));
+    }
+    public static void Set(SecurityIdentifier sid, bool grant) {
+        const string name = "SeBatchLogonRight";
+        var right = new Right { Buffer = name, Length = (ushort)(2 * name.Length),
+                                MaximumLength = (ushort)(2 * (name.Length + 1)) };
+        var bytes = new byte[sid.BinaryLength];
+        sid.GetBinaryForm(bytes, 0);
+        var attrs = new Attributes { Length = (uint)Marshal.SizeOf(typeof(Attributes)) };
+        IntPtr policy;
+        // POLICY_LOOKUP_NAMES; adding the first right also needs POLICY_CREATE_ACCOUNT.
+        Check(LsaOpenPolicy(IntPtr.Zero, ref attrs, grant ? 0x810u : 0x800u, out policy));
+        try {
+            if (grant) Check(LsaAddAccountRights(policy, bytes, ref right, 1));
+            else {
+                uint status = LsaRemoveAccountRights(policy, bytes, 0, ref right, 1);
+                if (status != 0xc0000034u) Check(status); // The SID may already be absent.
+            }
+        } finally { LsaClose(policy); }
+    }
+}
+'@ -ErrorAction Stop
+}
 $scheduler = New-Object -ComObject 'Schedule.Service'
 $scheduler.Connect()
 $folder = $scheduler.GetFolder('\')
@@ -63,6 +119,8 @@ try {
         try {
             $user = New-LocalUser -Name $name -Password $secret -ErrorAction Stop
             $users += $user
+            [StptProbeBatchLogon]::Set($user.SID, $true)
+            $batchSids += $user.SID
             $marker = [Guid]::NewGuid().ToString('N')
             $account = "$env:COMPUTERNAME\$name"
             $definition = $scheduler.NewTask(0)
@@ -108,11 +166,21 @@ try {
         $seen += $user.SID.Value
     }
     if ($seen[0] -eq $seen[1]) {throw 'Expected distinct SIDs'}
-    "PASS S4U process tokens $($seen -join ', ')"
 } finally {
     foreach ($task in $tasks) {
         Stop-ScheduledTask -TaskName $task -ErrorAction Continue
         Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction Continue
     }
-    foreach ($user in $users) {Remove-LocalUser -SID $user.SID -ErrorAction Continue}
+    $cleanupErrors = @()
+    foreach ($sid in $batchSids) {
+        try { [StptProbeBatchLogon]::Set($sid, $false) }
+        catch { $cleanupErrors += "Revoke SeBatchLogonRight for ${sid}: $_" }
+    }
+    foreach ($user in $users) {
+        try { Remove-LocalUser -SID $user.SID -ErrorAction Stop }
+        catch { $cleanupErrors += "Remove $($user.SID): $_" }
+    }
+    if ($cleanupErrors) { Write-Error ($cleanupErrors -join [Environment]::NewLine) -ErrorAction Continue }
 }
+if ($cleanupErrors) { throw 'S4U fixture cleanup failed' }
+"PASS S4U process tokens $($seen -join ', ')"
