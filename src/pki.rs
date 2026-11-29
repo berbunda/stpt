@@ -16,6 +16,16 @@ fn invalid(reason: &'static str) -> io::Error {
 }
 
 /// Checks locally provisioned policy on the same handle used to read it.
+// Set once, before the dedicated authorization process reads any administrator policy.
+#[cfg(unix)]
+pub(crate) static DEDICATED_READER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(unix)]
+pub(crate) fn trusted_policy_uid(uid: u32) -> bool {
+    uid == 0
+        || (!DEDICATED_READER.load(std::sync::atomic::Ordering::Relaxed)
+            && uid == nix::unistd::geteuid().as_raw())
+}
 pub fn check_policy(file: &File) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -25,10 +35,7 @@ pub fn check_policy(file: &File) -> io::Result<()> {
     {
         use std::os::unix::fs::MetadataExt;
         let meta = file.metadata()?;
-        if !meta.is_file()
-            || meta.mode() & 0o022 != 0
-            || (meta.uid() != 0 && meta.uid() != nix::unistd::geteuid().as_raw())
-        {
+        if !meta.is_file() || meta.mode() & 0o022 != 0 || !trusted_policy_uid(meta.uid()) {
             return Err(invalid("unsafe trust policy owner or permissions"));
         }
         Ok(())

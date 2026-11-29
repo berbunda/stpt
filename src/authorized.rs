@@ -131,14 +131,23 @@ pub trait Accounts: Send + Sync {
 
 /// Accounts of the system user database (`getpwnam`).
 pub struct SystemAccounts {
+    #[cfg(windows)]
+    transport: Option<String>,
     #[cfg(unix)]
     deny_root: bool,
 }
 impl SystemAccounts {
+    #[cfg(windows)]
+    pub fn for_transport(mut self, name: String) -> Self {
+        self.transport = Some(name);
+        self
+    }
     pub fn new(_deny_root: bool) -> Self {
         Self {
             #[cfg(unix)]
             deny_root: _deny_root,
+            #[cfg(windows)]
+            transport: None,
         }
     }
 }
@@ -152,7 +161,10 @@ impl Accounts for SystemAccounts {
     /// Windows deliberately serves only its exact current process Account.
     #[cfg(windows)]
     fn exists(&self, name: &str) -> bool {
-        matches!(crate::process::Account::lookup(name), Ok(Some(_)))
+        self.transport.as_ref().map_or_else(
+            || matches!(crate::process::Account::lookup(name), Ok(Some(_))),
+            |served| name == served,
+        )
     }
 }
 
@@ -461,7 +473,7 @@ fn check_owner_and_mode(meta: &fs::Metadata, path: &Path) -> Result<(), KeysErro
         })
     };
     let owner = meta.uid();
-    if owner != 0 && owner != nix::unistd::geteuid().as_raw() {
+    if !crate::pki::trusted_policy_uid(owner) {
         return unsafe_because("not owned by root");
     }
     if meta.mode() & 0o022 != 0 {

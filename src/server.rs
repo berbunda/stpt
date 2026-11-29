@@ -136,9 +136,13 @@ pub fn run(
         None
     };
     let result = quic::runtime()?.block_on(async {
-        let authorizer = Service::start(&keys_dir, path.as_deref())
-            .await
-            .map_err(Error::Certificate)?;
+        let authorizer = Service::start(
+            &keys_dir,
+            path.as_deref(),
+            config.authorization_account.as_deref(),
+        )
+        .await
+        .map_err(Error::Certificate)?;
         let shared = Arc::new(Shared {
             forwarding: config.forwarding.clone(),
             forward_budget: Default::default(),

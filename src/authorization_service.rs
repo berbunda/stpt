@@ -151,25 +151,88 @@ fn send(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     out.flush()
 }
 
+fn require_denial<T>(result: io::Result<T>, operation: &str) -> io::Result<()> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        Err(e) => Err(io::Error::other(format!("{operation}: {e}"))),
+        Ok(_) => Err(io::Error::other(format!(
+            "authorization account can {operation}"
+        ))),
+    }
+}
+
 pub(crate) fn run() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     nix::sys::prctl::set_dumpable(false)?;
     let mut args = std::env::args_os().skip(2);
     let dir = args.next().ok_or_else(invalid)?;
     let audit = args.next().ok_or_else(invalid)?;
+    let served_account = args.next().ok_or_else(invalid)?;
+    let expected_identity = args.next().ok_or_else(invalid)?;
     let path = args.next().map(PathBuf::from);
     let mut out = io::stdout().lock();
     let start = || -> io::Result<Authority> {
+        if expected_identity != "-" {
+            #[cfg(unix)]
+            crate::pki::DEDICATED_READER.store(true, Ordering::Relaxed);
+            #[cfg(windows)]
+            crate::windows_security::DEDICATED_READER.store(true, Ordering::Relaxed);
+            #[cfg(windows)]
+            if crate::windows_security::current_sid_text()?
+                != expected_identity.to_str().ok_or_else(invalid)?
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            #[cfg(target_os = "linux")]
+            if nix::unistd::geteuid().to_string()
+                != expected_identity.to_str().ok_or_else(invalid)?
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
         let policies = match &path {
             Some(p) => {
-                config::load_server(Some(p))
+                let config = config::load_server(Some(p))
                     .map_err(|e| io::Error::other(e.to_string()))?
-                    .0
-                    .user_ca
+                    .0;
+                if expected_identity != "-" {
+                    let key = config
+                        .identity_key
+                        .unwrap_or_else(|| config::server_directory().join("server_key"));
+                    crate::pki::check_policy(&std::fs::File::open(p)?)?;
+                    #[cfg(windows)]
+                    let can_read = {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        crate::windows_security::check(Path::new(&dir))?;
+                        std::fs::OpenOptions::new()
+                            .access_mode(windows_sys::Win32::Storage::FileSystem::FILE_READ_DATA)
+                            .open(key)
+                    };
+                    #[cfg(not(windows))]
+                    let can_read = std::fs::File::open(key);
+                    require_denial(can_read, "read Server key")?;
+                    require_denial(
+                        std::fs::OpenOptions::new().write(true).open(p),
+                        "write Server policy",
+                    )?;
+                    #[cfg(target_os = "linux")]
+                    if nix::unistd::access(Path::new(&dir), nix::unistd::AccessFlags::W_OK).is_ok()
+                    {
+                        return Err(io::Error::other(
+                            "authorization account can change authorized_keys directory",
+                        ));
+                    }
+                }
+                config.user_ca
             }
             None => Vec::new(),
         };
-        let policy = Authorizer::new(dir.into(), Box::new(SystemAccounts::new(audit == "audit")));
+        let accounts = SystemAccounts::new(audit == "audit");
+        #[cfg(windows)]
+        let accounts = accounts.for_transport(served_account.into_string().map_err(|_| invalid())?);
+        #[cfg(not(windows))]
+        let _ = served_account;
+        let policy = Authorizer::new(dir.into(), Box::new(accounts));
         policy.replace_ca(policies)?;
         Authority::new(
             policy,
@@ -184,7 +247,9 @@ pub(crate) fn run() -> io::Result<()> {
             return Ok(());
         }
     };
-    send(&mut out, &[1, authority.policy.offers_ca() as u8])?;
+    let mut ready = vec![1, authority.policy.offers_ca() as u8];
+    ready.extend(std::process::id().to_be_bytes());
+    send(&mut out, &ready)?;
     let mut input = io::stdin().lock();
     loop {
         let mut len = [0; 4];
@@ -223,7 +288,11 @@ async fn reply(input: &mut tokio::process::ChildStdout) -> io::Result<Vec<u8>> {
 }
 
 impl Service {
-    pub(crate) async fn start(dir: &Path, path: Option<&Path>) -> io::Result<Self> {
+    pub(crate) async fn start(
+        dir: &Path,
+        path: Option<&Path>,
+        account: Option<&str>,
+    ) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         let image = PathBuf::from("/proc/self/exe");
         #[cfg(not(target_os = "linux"))]
@@ -232,20 +301,77 @@ impl Service {
         let audit = crate::audit::enabled();
         #[cfg(not(unix))]
         let audit = false;
-        let mut cmd = tokio::process::Command::new(image);
+        let mut cmd = tokio::process::Command::new(&image);
+        let mut identity = String::from("-");
+        #[cfg(target_os = "linux")]
+        let user = account
+            .map(|name| {
+                nix::unistd::User::from_name(name)?
+                    .ok_or_else(|| io::Error::other("unknown authorization account"))
+            })
+            .transpose()?;
+        #[cfg(target_os = "linux")]
+        if let Some(u) = &user {
+            if u.uid.is_root() || u.uid == nix::unistd::geteuid() {
+                return Err(io::Error::other(
+                    "authorization account must have a distinct non-root UID",
+                ));
+            }
+            identity = u.uid.to_string();
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        if account.is_some() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        #[cfg(not(windows))]
+        let served = "-";
+        #[cfg(windows)]
+        let served = crate::process::Account::current_name()?;
+        #[cfg(windows)]
+        if let Some(sid) = account {
+            if !sid.starts_with("S-1-5-21-")
+                || !sid[9..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                || sid == crate::windows_security::current_sid_text()?
+            {
+                return Err(io::Error::other(
+                    "authorization_account must be a distinct local user SID",
+                ));
+            }
+            identity = sid.to_owned();
+        }
+        let mut args = vec![
+            std::ffi::OsString::from(ROLE),
+            dir.into(),
+            if audit { "audit" } else { "plain" }.into(),
+            served.into(),
+            identity.into(),
+        ];
+        args.extend(path.map(|p| p.as_os_str().to_owned()));
+        #[cfg(windows)]
+        if let Some(sid) = account {
+            let config = path.ok_or_else(invalid)?;
+            cmd = windows_launcher(&image, &args, config, sid)?;
+        } else {
+            cmd.args(&args);
+        }
+        #[cfg(not(windows))]
+        cmd.args(&args);
         #[cfg(windows)]
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-        cmd.arg(ROLE)
-            .arg(dir)
-            .arg(if audit { "audit" } else { "plain" })
-            .args(path)
-            .stdin(Stdio::piped())
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
         #[cfg(target_os = "linux")]
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
+                if let Some(u) = &user
+                    && (nix::libc::setgroups(0, std::ptr::null()) != 0
+                        || nix::libc::setgid(u.gid.as_raw()) != 0
+                        || nix::libc::setuid(u.uid.as_raw()) != 0)
+                {
+                    return Err(io::Error::last_os_error());
+                }
                 if nix::libc::syscall(
                     nix::libc::SYS_close_range,
                     3u32,
@@ -262,8 +388,10 @@ impl Service {
         let mut input = child.stdout.take().unwrap();
         let mut output = child.stdin.take().unwrap();
         let ready = tokio::time::timeout(DEADLINE, reply(&mut input)).await??;
-        let offers = match ready.as_slice() {
-            [1, enabled @ 0..=1] => *enabled != 0,
+        let (offers, pid) = match ready.as_slice() {
+            [1, enabled @ 0..=1, a, b, c, d] => {
+                (*enabled != 0, u32::from_be_bytes([*a, *b, *c, *d]))
+            }
             [0, reason @ ..] => {
                 return Err(io::Error::other(
                     String::from_utf8_lossy(reason).into_owned(),
@@ -271,7 +399,7 @@ impl Service {
             }
             _ => return Err(invalid()),
         };
-        tracing::debug!(pid = child.id().unwrap(), "Authorization service ready");
+        tracing::debug!(pid, "Authorization service ready");
         let (queue, mut jobs) = mpsc::channel::<Job>(64);
         tokio::spawn(async move {
             loop {
@@ -422,6 +550,52 @@ impl Grant {
             }
         });
     }
+}
+
+#[cfg(windows)]
+fn windows_launcher(
+    image: &Path,
+    args: &[std::ffi::OsString],
+    config: &Path,
+    sid: &str,
+) -> io::Result<tokio::process::Command> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    // All arguments are individual Win32 path/name values, never PowerShell source.
+    let mut line = Vec::new();
+    for arg in args {
+        let arg = arg.to_str().ok_or_else(invalid)?;
+        if arg.contains(['"', '\0']) {
+            return Err(invalid());
+        }
+        let trailing = arg.len() - arg.trim_end_matches('\\').len();
+        line.push(format!("\u{22}{arg}{}\u{22}", "\\".repeat(trailing)));
+    }
+    let script = include_str!("authorization_launcher.ps1");
+    let encoded = STANDARD.encode(
+        script
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let system = std::env::var_os("SystemRoot").ok_or_else(invalid)?;
+    let mut cmd = tokio::process::Command::new(
+        PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+    );
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        &encoded,
+    ])
+    .env("STPT_AUTH_IMAGE", image)
+    .env("STPT_AUTH_ARGS", line.join(" "))
+    .env("STPT_AUTH_SID", sid)
+    .env(
+        "STPT_AUTH_CREDENTIAL",
+        config.with_file_name(format!("authorization-{sid}.xml")),
+    );
+    Ok(cmd)
 }
 
 #[cfg(test)]

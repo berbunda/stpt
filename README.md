@@ -173,6 +173,12 @@ SHA256:mskzIR8pKPbyewk8I+WgXjvBQaQbFA9RwVO8MvQ0apc
 
 # Authenticated Connection workers
 
+Set `authorization_account` in the Server configuration to run authorization under a separate OS account. Omitting it keeps the transport account. Changing it requires a Server restart. If the configured identity cannot start, the Server refuses to listen.
+
+On Linux, specify the login name of a provisioned non-root user, for example `authorization_account = "stpt-auth"`. The launcher needs permission to change UID and GID and clear supplementary groups. Give the service read access to root-owned policy files and search access to their directories. Keep policy directories administrator-writable and the private Server key accessible only to the transport.
+
+On Windows, specify the SID of a local standard user. From the transport account on the Server machine, export a PowerShell credential for `COMPUTER\local-user` with `Export-Clixml` to `authorization-<SID>.xml` beside the configuration. Protect this file with an administrator-controlled ACL. Grant the service read/execute access to the installed executable and its runtime libraries, read access to policy, and no access to the private Server key. The authorized-keys filename still names the Account served by the transport.
+
 The Server starts one authorization service before listening. It checks Account policy at login and decides whether the authenticated key permits a requested operation on that Connection. If the service exits, authenticated Connections close. Restart the Server to accept logins again.
 
 On Linux and Windows, each authenticated Connection has a separate process that parses control requests and Channel openings, decodes incoming Channel frames and encodes outgoing frames. The Server admits up to 128 such workers. If it cannot start an isolated worker, the Connection closes. Linux requires procfs, `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11 or later) and seccomp filter support. The filter supports little-endian x86-64 and AArch64. Windows uses restricted tokens, local named pipes and Job objects. [Server architecture](docs/ARCHITECTURE.md)

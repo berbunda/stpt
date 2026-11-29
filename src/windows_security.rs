@@ -113,8 +113,14 @@ pub fn open_read(path: &Path) -> io::Result<std::fs::File> {
         .custom_flags(0x00200000)
         .open(path)
 }
+pub(crate) static DEDICATED_READER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 pub fn check_handle(file: &std::fs::File, private: bool) -> io::Result<()> {
-    check_file_principals(file, private, true)
+    check_file_principals(
+        file,
+        private,
+        !DEDICATED_READER.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 pub(crate) fn check_audit_handle(file: &std::fs::File) -> io::Result<()> {
     check_admin_handle(file, true)

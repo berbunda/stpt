@@ -80,6 +80,8 @@ pub struct ServerConfig {
     pub identity_algorithm: crate::identity::ServerAlgorithm,
     /// Directory with one file of authorized user keys per Account.
     pub authorized_keys: Option<PathBuf>,
+    /// Dedicated authorization process identity (Linux login or Windows local account SID).
+    pub authorization_account: Option<String>,
     /// Output still sent after the primary process of a Session exited: 0–60 seconds,
     /// fractions allowed (PROTOCOL.md §14.10).
     // Server mode is Unix only for now (gate G2).
