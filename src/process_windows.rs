@@ -32,6 +32,12 @@ pub struct Account {
 }
 impl Account {
     pub fn file_worker(&self, peer_limit: u64, max_size: u64) -> io::Result<tokio::process::Child> {
+        self.worker_command("__stpt-file-worker")?
+            .arg(peer_limit.to_string())
+            .arg(max_size.to_string())
+            .spawn()
+    }
+    pub(crate) fn worker_command(&self, role: &str) -> io::Result<tokio::process::Command> {
         if Self::lookup(&self.name)?.as_ref() != Some(self) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -40,9 +46,7 @@ impl Account {
         }
         let mut command = tokio::process::Command::new(std::env::current_exe()?);
         command
-            .arg("__stpt-file-worker")
-            .arg(peer_limit.to_string())
-            .arg(max_size.to_string())
+            .arg(role)
             .env_clear()
             .current_dir(
                 std::env::var_os("SystemRoot")
@@ -53,7 +57,7 @@ impl Account {
             .stderr(std::process::Stdio::inherit())
             .kill_on_drop(true);
         command.creation_flags(CREATE_NO_WINDOW);
-        command.spawn()
+        Ok(command)
     }
     pub fn current_name() -> io::Result<String> {
         let mut name = vec![0u16; 257];

@@ -99,7 +99,11 @@ pub async fn serve(
     } else {
         (crate::authorized::Right::Attach, "session.attach")
     };
-    if !channel.rights.permits(&channel.connection, right).await? {
+    if !channel
+        .rights
+        .permits(&channel.connection, right, &channel.account)
+        .await?
+    {
         channel
             .audit
             .event(operation, action, "refused", Code::ChannelRejected as u64);
@@ -205,7 +209,9 @@ async fn attach(
             size: None,
             info,
         };
-        let attachment = session.attach(request)?;
+        let attachment = session
+            .attach(request, session.id, &channel.account)
+            .await?;
         return Ok((session, attachment));
     };
     if channel.attached.lock().unwrap().contains(&id) {
@@ -227,7 +233,7 @@ async fn attach(
         size: open.size,
         info,
     };
-    let attachment = session.attach(request)?;
+    let attachment = session.attach(request, id, &channel.account).await?;
     Ok((session, attachment))
 }
 

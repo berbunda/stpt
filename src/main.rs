@@ -59,6 +59,7 @@ mod rotation;
 mod server;
 mod session;
 mod session_local;
+mod session_output;
 mod terminal;
 mod tls;
 #[cfg(any(windows, target_os = "linux"))]
@@ -76,6 +77,13 @@ use std::io::Write;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(session_output::ROLE)) {
+        return if session_output::run().is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new(authorization_service::ROLE))
     {

@@ -461,7 +461,9 @@ async fn serve_connection(
     #[cfg(any(target_os = "linux", windows))]
     let parser = worker.bind(connection.clone());
     rights.monitor(connection.clone());
-    let client_files = rights.permits(connection, Right::ClientFiles).await?;
+    let client_files = rights
+        .permits(connection, Right::ClientFiles, &account)
+        .await?;
     wire::write_message(&mut send, &auth::result_message(true), peer_limit).await?;
     tracing::info!(
         remote = %connection.remote_address(),
@@ -603,7 +605,7 @@ async fn serve_connection(
         };
         let refusal = if !admitted {
             Some(Code::LimitExceeded)
-        } else if !rights.permits(connection, right).await? {
+        } else if !rights.permits(connection, right, &context.account).await? {
             Some(Code::ChannelRejected)
         } else {
             None
@@ -811,7 +813,11 @@ async fn open_channel(
             _ => None,
         };
         if let Some((right, event)) = gated
-            && !match context.rights.permits(&connection, right).await {
+            && !match context
+                .rights
+                .permits(&connection, right, &context.account)
+                .await
+            {
                 Ok(allowed) => allowed,
                 Err(failure) => {
                     connection.close(failure.code.varint(), b"");
@@ -1309,8 +1315,18 @@ mod tests {
         let binding = auth::exporter(&a.connection).unwrap();
         let request = a.user.request(&binding, &a.account);
         let (grant, _) = service.login(&request, binding).await.unwrap().unwrap();
-        assert!(grant.permits(&a.connection, Right::List).await.unwrap());
-        assert!(!grant.permits(&b.connection, Right::List).await.unwrap());
+        assert!(
+            grant
+                .permits(&a.connection, Right::List, &a.account)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !grant
+                .permits(&b.connection, Right::List, &a.account)
+                .await
+                .unwrap()
+        );
         assert!(
             service
                 .login(&request, auth::exporter(&b.connection).unwrap())

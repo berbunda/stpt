@@ -25,10 +25,10 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::authorized::KeyInfo;
-use crate::buffer::{OutputBuffer, Piece, Replay};
-use crate::modes::Modes;
+use crate::buffer::{Piece, Replay};
 use crate::process::{self, Account, Io, Program};
 use crate::pty::{Master, Pty};
+use crate::session_output::Service as OutputService;
 use crate::terminal::{Command, Exit, Open, SessionId, Size};
 use crate::wire::{Code, Failure, TERMINAL_DATA, TERMINAL_STDERR};
 
@@ -90,7 +90,26 @@ const AFTER_KILL: Duration = Duration::from_secs(1);
 pub struct Store {
     pub history: Option<Arc<crate::history::Service>>,
     sessions: Mutex<BTreeMap<SessionId, Arc<Session>>>,
+    creating: Mutex<BTreeMap<SessionId, (String, Option<String>)>>,
     pub policy: Policy,
+}
+
+// Keep the name and Account quota reserved across asynchronous process startup.
+struct Reservation<'a> {
+    store: &'a Store,
+    id: SessionId,
+}
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.store.creating.lock().unwrap().remove(&self.id);
+    }
+}
+impl Reservation<'_> {
+    fn commit(self, session: Arc<Session>) {
+        let mut pending = self.store.creating.lock().unwrap();
+        self.store.lock().insert(self.id, session);
+        pending.remove(&self.id);
+    }
 }
 
 impl Store {
@@ -106,10 +125,48 @@ impl Store {
         let store = Arc::new(Self {
             history,
             sessions: Mutex::new(BTreeMap::new()),
+            creating: Mutex::new(BTreeMap::new()),
             policy,
         });
         tokio::spawn(store.clone().reaper());
         store
+    }
+
+    fn reserve(
+        &self,
+        owner: &str,
+        name: &Option<String>,
+        id: SessionId,
+    ) -> Result<Reservation<'_>, Failure> {
+        let mut pending = self.creating.lock().unwrap();
+        let active = self.lock();
+        let names = active
+            .values()
+            .filter(|s| s.owner == owner)
+            .map(|s| &s.name)
+            .chain(
+                pending
+                    .values()
+                    .filter(|(account, _)| account == owner)
+                    .map(|(_, n)| n),
+            );
+        let count = names.clone().count();
+        if count >= self.policy.sessions_per_account {
+            return Err(Failure::new(
+                Code::LimitExceeded,
+                format!("{count} Sessions of the Account"),
+            ));
+        }
+        if let Some(name) = name
+            && names.into_iter().any(|n| n.as_ref() == Some(name))
+        {
+            return Err(Failure::new(
+                Code::SessionNameInUse,
+                format!("Session name {name:?} in use"),
+            ));
+        }
+        pending.insert(id, (owner.to_owned(), name.clone()));
+        Ok(Reservation { store: self, id })
     }
 
     /// Creates a Session for `owner` and starts its program (§15.5). A failure
@@ -133,6 +190,7 @@ impl Store {
             .ok_or_else(|| rejected("the Account no longer exists".into()))?;
 
         let id = SessionId::generate();
+        let reservation = self.reserve(owner, &open.name, id)?;
         let program = match &open.command {
             None => Program::LoginShell,
             Some(Command::Line(line)) => Program::Shell(line.clone()),
@@ -143,22 +201,15 @@ impl Store {
         env.extend(open.env.iter().filter(|(name, _)| allowed(name)).cloned());
         env.push(("STPT_SESSION".to_owned(), id.to_string()));
 
-        let mut sessions = self.lock();
-        let mine: Vec<&Arc<Session>> = sessions.values().filter(|s| s.owner == owner).collect();
-        if mine.len() >= self.policy.sessions_per_account {
-            return Err(Failure::new(
-                Code::LimitExceeded,
-                format!("{} Sessions of the Account", mine.len()),
-            ));
-        }
-        if let Some(name) = &open.name
-            && mine.iter().any(|s| s.name.as_ref() == Some(name))
-        {
-            return Err(Failure::new(
-                Code::SessionNameInUse,
-                format!("Session name {name:?} in use"),
-            ));
-        }
+        let retained = OutputService::start(
+            &account,
+            id,
+            self.policy.buffer_size,
+            open.size.is_some() && open.term.is_some(),
+        )
+        .await
+        .map_err(|e| rejected(format!("Session output process: {e}")))?;
+        let lost = retained.watch_exit();
         let history_endpoint = self
             .history
             .as_ref()
@@ -215,21 +266,19 @@ impl Store {
             policy: self.policy,
             inner: Mutex::new(Inner {
                 state: State::Running,
-                buffer: OutputBuffer::new(self.policy.buffer_size),
+
                 slots: Vec::new(),
-                next_attachment: 1,
                 active: None,
                 size: open.size,
                 idle_since: Some(Instant::now()),
                 exited_at: None,
-                modes: Modes::new(),
             }),
+            retained: tokio::sync::Mutex::new(retained),
             reverse_end: watch::channel(false).0,
             first_attach: tokio::sync::Notify::new(),
             terminated: watch::channel(false).0,
         });
-        sessions.insert(id, session.clone());
-        drop(sessions);
+        reservation.commit(session.clone());
         crate::audit::Context {
             session: Some(id),
             actor: Some(Arc::new((
@@ -246,6 +295,14 @@ impl Store {
             pty = session.pty(),
             "Session created"
         );
+        let watched = Arc::downgrade(&session);
+        let registry = Arc::downgrade(self);
+        tokio::spawn(async move {
+            lost.await;
+            if let (Some(s), Some(store)) = (watched.upgrade(), registry.upgrade()) {
+                s.terminate(&store, true).await;
+            }
+        });
         tokio::spawn(
             session
                 .clone()
@@ -382,9 +439,7 @@ struct Slot {
 
 struct Inner {
     state: State,
-    buffer: OutputBuffer,
     slots: Vec<Slot>,
-    next_attachment: u64,
     /// The Attachment whose size applies (§15.9).
     active: Option<u64>,
     /// The size of the PTY.
@@ -392,8 +447,6 @@ struct Inner {
     /// Since when the Session has no Attachment.
     idle_since: Option<Instant>,
     exited_at: Option<Instant>,
-    /// Terminal modes of the PTY output (§15.11).
-    modes: Modes,
 }
 
 enum SessionIo {
@@ -419,6 +472,7 @@ pub struct Session {
     detach_timeout: Option<Duration>,
     policy: Policy,
     inner: Mutex<Inner>,
+    retained: tokio::sync::Mutex<OutputService>,
     reverse_end: watch::Sender<bool>,
     first_attach: tokio::sync::Notify,
     terminated: watch::Sender<bool>,
@@ -633,7 +687,31 @@ impl Session {
     /// Adds an Attachment (§15.9): checks state and limits, ends the others for a
     /// takeover, computes the replay (§15.11) and registers the Attachment in one
     /// step, so live output follows the replay without gap or overlap.
-    pub fn attach(&self, request: AttachRequest) -> Result<Attachment, Failure> {
+    pub async fn attach(
+        &self,
+        request: AttachRequest,
+        id: SessionId,
+        account: &str,
+    ) -> Result<Attachment, Failure> {
+        // Keep publishing and attaching ordered until the live subscription is installed.
+        let retained = self.retained.lock().await;
+        let snapshot = retained
+            .replay(request.replay, id, account)
+            .await
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    Failure::new(Code::SessionNotFound, "attach: no such Session")
+                } else {
+                    Failure::new(Code::InternalError, format!("Session output process: {e}"))
+                }
+            })?
+            .ok_or_else(|| {
+                Failure::new(
+                    Code::ChannelRejected,
+                    "resume offset beyond the end of output",
+                )
+            })?;
+        let offset = snapshot.offset;
         let mut inner = self.lock();
         if !matches!(inner.state, State::Running | State::Exited(_)) {
             return Err(Failure::new(Code::SessionNotFound, "Session is ending"));
@@ -650,18 +728,11 @@ impl Session {
                 format!("{} Attachments", inner.slots.len()),
             ));
         }
-        let (offset, replay) = inner.buffer.replay(request.replay).map_err(|_| {
-            Failure::new(
-                Code::ChannelRejected,
-                "resume offset beyond the end of output",
-            )
-        })?;
         let lost = match request.replay {
             Replay::Fresh(_) => true,
             Replay::Resume(from) => offset > from,
         };
-        let id = inner.next_attachment;
-        inner.next_attachment += 1;
+        let id = snapshot.attachment;
         let (events_tx, events) = mpsc::channel(EVENT_QUEUE);
         let (end_tx, end) = watch::channel(None);
         inner.slots.push(Slot {
@@ -683,19 +754,17 @@ impl Session {
             State::Exited(exit) => Some(exit),
             _ => None,
         };
-        if id == 1 {
-            self.first_attach.notify_one();
-        }
+        self.first_attach.notify_one();
         Ok(Attachment {
             id,
             read_only: request.read_only,
             offset,
-            replay,
+            replay: snapshot.pieces,
             exited,
             events,
             end,
             redraw: lost && exited.is_none() && self.pty(),
-            modes: inner.modes.restore(),
+            modes: snapshot.modes,
         })
     }
 
@@ -1048,7 +1117,11 @@ impl Session {
             };
             tokio::select! {
                 next = output.next(&mut buf) => match next {
-                    Ok(Some(piece)) => self.publish(piece).await,
+                    Ok(Some(piece)) => if let Err(error) = self.publish(piece).await {
+                        tracing::warn!(%error, "Session output service lost");
+                        self.signal_all(Signal::SIGKILL).await;
+                        break;
+                    },
                     Ok(None) => break,
                     Err(e) => {
                         tracing::debug!(error = %e, "reading output");
@@ -1080,20 +1153,15 @@ impl Session {
     }
 
     /// Numbers a piece of output into the buffer and hands it to every Attachment.
-    async fn publish(&self, piece: Piece) {
+    async fn publish(&self, piece: Piece) -> std::io::Result<()> {
         let targets = {
-            let mut inner = self.lock();
-            if self.pty() {
-                let start = inner.buffer.end();
-                if let Some(index) = inner.modes.feed(&piece.1) {
-                    inner.buffer.screen_starts(start + index as u64);
-                }
-            }
+            let retained = self.retained.lock().await;
+            retained.push(piece.clone()).await?;
             crate::audit::recording::output(&self.owner, self.id, self.pty(), &piece);
-            inner.buffer.push(piece.0, piece.1.clone());
-            targets(&inner)
+            targets(&self.lock())
         };
         self.deliver(targets, Event::Output(piece)).await;
+        Ok(())
     }
 
     /// Hands `event` to the Attachments, at the pace of the slowest; one that takes

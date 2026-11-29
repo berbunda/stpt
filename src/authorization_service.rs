@@ -65,7 +65,7 @@ impl Authority {
             Rights::Unrestricted => u16::MAX,
             Rights::Allow(bits) => bits,
         };
-        let ticket = self.issue(binding, bits);
+        let ticket = self.issue(binding, bits, &accepted.account);
         let mut reply = vec![1];
         reply.extend_from_slice(binding);
         reply.extend(ticket);
@@ -73,20 +73,21 @@ impl Authority {
         reply
     }
 
-    fn issue(&self, binding: &Binding, bits: u16) -> Ticket {
+    fn issue(&self, binding: &Binding, bits: u16, account: &str) -> Ticket {
         let mut context = hmac::Context::with_key(&self.key);
         context.update(binding);
         context.update(&bits.to_be_bytes());
+        context.update(account.as_bytes());
         let mut ticket = [0; 34];
         ticket[..2].copy_from_slice(&bits.to_be_bytes());
         ticket[2..].copy_from_slice(context.sign().as_ref());
         ticket
     }
 
-    fn permits(&self, binding: &Binding, ticket: &Ticket, right: u8) -> bool {
-        let mut signed = [0; 34];
-        signed[..32].copy_from_slice(binding);
-        signed[32..].copy_from_slice(&ticket[..2]);
+    fn permits(&self, binding: &Binding, ticket: &Ticket, right: u8, account: &str) -> bool {
+        let mut signed = binding.to_vec();
+        signed.extend_from_slice(&ticket[..2]);
+        signed.extend_from_slice(account.as_bytes());
         hmac::verify(&self.key, &signed, &ticket[2..]).is_ok()
             && Right::from_tag(right).is_some_and(|r| {
                 Rights::Allow(u16::from_be_bytes([ticket[0], ticket[1]])).permits(r)
@@ -128,11 +129,10 @@ impl Authority {
                 Ok(self.login(binding, &request))
             }
             CHECK => {
-                let (ticket, [right]) = fields.split_first_chunk::<34>().ok_or_else(invalid)?
-                else {
-                    return Err(invalid());
-                };
-                Ok(vec![self.permits(binding, ticket, *right) as u8])
+                let (ticket, fields) = fields.split_first_chunk::<34>().ok_or_else(invalid)?;
+                let (right, account) = fields.split_first().ok_or_else(invalid)?;
+                let account = std::str::from_utf8(account).map_err(|_| invalid())?;
+                Ok(vec![self.permits(binding, ticket, *right, account) as u8])
             }
             _ => Err(invalid()),
         }
@@ -529,11 +529,13 @@ impl Grant {
         &self,
         connection: &quinn::Connection,
         right: Right,
+        account: &str,
     ) -> Result<bool, Failure> {
         let mut request = vec![CHECK];
         request.extend(crate::auth::exporter(connection)?);
         request.extend(self.ticket);
         request.push(right as u8);
+        request.extend_from_slice(account.as_bytes());
         match self.service.rpc(request).await?.as_slice() {
             [0] => Ok(false),
             [1] => Ok(true),
@@ -614,12 +616,13 @@ mod tests {
         let service = authority();
         let a = [0x42; 32];
         let b = [0x71; 32];
-        let mut ticket = service.issue(&a, 1 << Right::List as u8);
-        assert!(service.permits(&a, &ticket, Right::List as u8));
-        assert!(!service.permits(&a, &ticket, Right::Manage as u8));
-        assert!(!service.permits(&b, &ticket, Right::List as u8));
-        assert!(!authority().permits(&a, &ticket, Right::List as u8));
+        let mut ticket = service.issue(&a, 1 << Right::List as u8, "owner");
+        assert!(service.permits(&a, &ticket, Right::List as u8, "owner"));
+        assert!(!service.permits(&a, &ticket, Right::List as u8, "foreign"));
+        assert!(!service.permits(&a, &ticket, Right::Manage as u8, "owner"));
+        assert!(!service.permits(&b, &ticket, Right::List as u8, "owner"));
+        assert!(!authority().permits(&a, &ticket, Right::List as u8, "owner"));
         ticket[..2].copy_from_slice(&u16::MAX.to_be_bytes());
-        assert!(!service.permits(&a, &ticket, Right::Manage as u8));
+        assert!(!service.permits(&a, &ticket, Right::Manage as u8, "owner"));
     }
 }

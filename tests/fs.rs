@@ -988,6 +988,68 @@ mod server {
         });
     }
     #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires root and two local test users with login shells"]
+    fn retained_session_refuses_a_foreign_authenticated_account() {
+        assert!(nix::unistd::geteuid().is_root());
+        super::quic::runtime().unwrap().block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(45), async {
+                let owner_name = std::env::var("STPT_TEST_OWNER").expect("set STPT_TEST_OWNER");
+                let foreign_name = std::env::var("STPT_TEST_FOREIGN").expect("set STPT_TEST_FOREIGN");
+                let uid = |name: &str| nix::unistd::User::from_name(name).unwrap().unwrap().uid;
+                assert_ne!(uid(&owner_name), uid(&foreign_name));
+                assert!(!uid(&owner_name).is_root() && !uid(&foreign_name).is_root());
+                let mut s = Setup::new("session-owner-reconnect", Some(&owner_name), "log_level='debug'");
+                let owner_destination = s.dest.clone();
+                let keys = Path::new(&s.config).with_file_name("authorized_keys");
+                std::fs::copy(keys.join(&owner_name), keys.join(&foreign_name)).unwrap();
+                let owner = Raw::login(&s).await;
+                let (mut tx, mut rx) = owner.connection.open_bi().await.unwrap();
+                let create = Message::new(wire::CHANNEL_OPEN, vec![
+                    (0, Value::Uint(1)), (1, Value::Null),
+                    (3, Value::Array(vec![Value::Text("/bin/cat".into())])),
+                ]);
+                wire::write_message(&mut tx, &create, 65535).await.unwrap();
+                let attached = wire::read_message(&mut rx, 65535).await.unwrap().unwrap();
+                assert_eq!(attached.kind, wire::TERMINAL_ATTACHED);
+                let id = attached.field(0).unwrap().clone();
+                let attach = Message::new(wire::CHANNEL_OPEN, vec![(0, Value::Uint(1)), (1, id.clone())]);
+                let pids = s.server.worker_pids("Session output service ready");
+                assert_eq!(pids.len(), 1);
+                let status = std::fs::read_to_string(format!("/proc/{}/status", pids[0])).unwrap();
+                let ids: Vec<_> = status.lines().find_map(|s| s.strip_prefix("Uid:")).unwrap()
+                    .split_whitespace().map(|s| s.parse::<u32>().unwrap()).collect();
+                assert_eq!(ids, [uid(&owner_name).as_raw(); 4]);
+                owner.close().await;
+                s.dest = format!("{foreign_name}@127.0.0.1:{}", s.server.port);
+                let foreign = Raw::login(&s).await;
+                let (mut tx, mut rx) = foreign.connection.open_bi().await.unwrap();
+                wire::write_message(&mut tx, &attach, 65535).await.unwrap();
+                assert!(matches!(rx.read(&mut [0]).await, Err(quinn::ReadError::Reset(code)) if code == wire::Code::SessionNotFound.varint()));
+                foreign.close().await;
+                s.dest = owner_destination;
+                let owner = Raw::login(&s).await;
+                let (mut tx, mut rx) = owner.connection.open_bi().await.unwrap();
+                wire::write_message(&mut tx, &attach, 65535).await.unwrap();
+                let attached = wire::read_message(&mut rx, 65535).await.unwrap().unwrap();
+                assert_eq!(attached.kind, wire::TERMINAL_ATTACHED);
+                assert_eq!(attached.field(0), Some(&id));
+                let marker = b"after reconnect";
+                let data = Message::new(wire::TERMINAL_DATA, vec![(0, Value::Bytes(marker.to_vec()))]);
+                wire::write_message(&mut tx, &data, 65535).await.unwrap();
+                let mut received = Vec::new();
+                while received.len() < marker.len() {
+                    let echoed = wire::read_message(&mut rx, 65535).await.unwrap().unwrap();
+                    assert_eq!(echoed.kind, wire::TERMINAL_DATA);
+                    let Some(Value::Bytes(bytes)) = echoed.field(0) else { panic!("missing terminal data") };
+                    received.extend_from_slice(bytes);
+                }
+                assert_eq!(received, marker);
+                owner.close().await;
+            }).await.unwrap();
+        });
+    }
+    #[test]
     fn root_server_hides_upload_token_from_another_authenticated_account() {
         if !nix::unistd::geteuid().is_root() {
             return;

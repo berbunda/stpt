@@ -134,7 +134,7 @@ impl Account {
             .stderr(Stdio::null())
             .spawn()
     }
-    fn worker_command(&self, helper: &str) -> io::Result<Command> {
+    pub(crate) fn worker_command(&self, helper: &str) -> io::Result<Command> {
         let root = nix::unistd::geteuid().is_root();
         if !root
             && (self.uid != nix::unistd::geteuid()

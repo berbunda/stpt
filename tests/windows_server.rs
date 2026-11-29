@@ -154,11 +154,21 @@ struct Raw {
 }
 impl Raw {
     async fn login(s: &Setup) -> Self {
-        let address = format!("127.0.0.1:{}", s.server.port).parse().unwrap();
+        Self::login_as(
+            s.server.port,
+            &s.fp,
+            &s.account,
+            &s.home.join("stpt/id_ed25519"),
+        )
+        .await
+    }
+
+    async fn login_as(port: u16, fingerprint: &str, account: &str, key_path: &Path) -> Self {
+        let address = ([127, 0, 0, 1], port).into();
         let endpoint = quic::client(address).unwrap();
         let check = tls::ServerKeyCheck::new(tls::Expected {
             stored: None,
-            fingerprint: Some(s.fp.parse().unwrap()),
+            fingerprint: Some(fingerprint.parse().unwrap()),
         });
         let connection = quic::connect(&endpoint, address, "localhost", check, false)
             .await
@@ -189,10 +199,10 @@ impl Raw {
                 .kind,
             wire::SERVER_HELLO
         );
-        let key = auth::UserKey::load(&s.home.join("stpt/id_ed25519")).unwrap();
+        let key = auth::UserKey::load(key_path).unwrap();
         wire::write_message(
             &mut send,
-            &key.request(&auth::exporter(&connection).unwrap(), &s.account)
+            &key.request(&auth::exporter(&connection).unwrap(), account)
                 .to_message(),
             65535,
         )
@@ -328,6 +338,61 @@ fn conpty_input_resize_and_exit_over_authenticated_quic() {
         }).await.unwrap();
     });
 }
+/// Uses one provisioned Server and two independently authorized Windows identities.
+/// The command reads back its real token SID before reporting a successful creation.
+#[test]
+#[ignore = "requires a Windows Server with two provisioned Session accounts"]
+fn two_windows_accounts_cannot_attach_to_each_others_retained_sessions() {
+    let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+    let port = env("STPT_TEST_PORT").parse().unwrap();
+    let fingerprint = env("STPT_TEST_FINGERPRINT");
+    let users = [env("STPT_TEST_OWNER"), env("STPT_TEST_FOREIGN")];
+    let sids = [env("STPT_TEST_OWNER_SID"), env("STPT_TEST_FOREIGN_SID")];
+    let keys = [env("STPT_TEST_OWNER_KEY"), env("STPT_TEST_FOREIGN_KEY")];
+    assert_ne!(sids[0], sids[1]);
+    let login =
+        async |i: usize| Raw::login_as(port, &fingerprint, &users[i], Path::new(&keys[i])).await;
+    quic::runtime().unwrap().block_on(async {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut ids = Vec::new();
+            for (i,sid) in sids.iter().enumerate() {
+                let peer = login(i).await;
+                let open = terminal::Open {
+                    command: Some(terminal::Command::Line(
+                        "Write-Output ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value); while ($null -ne ($line = [Console]::ReadLine())) { [Console]::WriteLine($line) }".into()
+                    )),
+                    detach_timeout: Some(60),
+                    ..Default::default()
+                };
+                let (_send, mut recv, attached) = peer.open(open).await;
+                read_until(&mut recv, &format!("{sid}\r\n")).await;
+                ids.push(attached.session);
+                peer.close().await;
+            }
+            assert_ne!(ids[0], ids[1]);
+            for i in 0..2 {
+                let peer = login(i).await;
+                let (mut tx, mut rx) = peer.connection.open_bi().await.unwrap();
+                let foreign = terminal::Open {session: Some(ids[1-i]), ..Default::default()};
+                wire::write_message(&mut tx, &foreign.to_message(), 65535).await.unwrap();
+                assert!(matches!(rx.read(&mut [0]).await, Err(quinn::ReadError::Reset(c)) if c == wire::Code::SessionNotFound.varint()));
+                let own = terminal::Open {session: Some(ids[i]), ..Default::default()};
+                let (mut tx, mut rx, attached) = peer.open(own).await;
+                assert_eq!(attached.session, ids[i]);
+                let marker = format!("reattached-{i}");
+                let data = terminal::data(wire::TERMINAL_DATA, format!("{marker}\r\n").as_bytes());
+                wire::write_message(&mut tx,&data,65535).await.unwrap();
+                read_until(&mut rx,&marker).await;
+                wire::write_message(&mut tx,&terminal::eof(),65535).await.unwrap();
+                let exit=wire::read_message(&mut rx,65535).await.unwrap().unwrap();
+                assert_eq!(terminal::Exit::from_message(&exit).unwrap(),terminal::Exit::Code(0));
+                tx.finish().unwrap();
+                peer.close().await;
+            }
+        }).await.unwrap();
+    });
+}
+
 #[test]
 fn session_survives_connection_and_force_termination_kills_descendants() {
     let s = Setup::new("win-session");
