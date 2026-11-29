@@ -462,9 +462,11 @@ async fn serve_connection(
     )
     .await?;
     #[cfg(any(target_os = "linux", windows))]
-    let mut worker = crate::connection_worker::Worker::start()
+    let worker = crate::connection_worker::Worker::start()
         .await
         .inspect_err(|e| tracing::warn!(reason=%e,"Connection worker admission failed"))?;
+    #[cfg(any(target_os = "linux", windows))]
+    let parser = worker.bind(connection.clone());
     wire::write_message(&mut send, &auth::result_message(true), peer_limit).await?;
     tracing::info!(
         remote = %connection.remote_address(),
@@ -480,6 +482,8 @@ async fn serve_connection(
         .set_max_concurrent_bi_streams(VarInt::from_u32(1 + MAX_CHANNELS + forwarding_streams));
     let rights = accepted.rights;
     let context = ChannelContext {
+        #[cfg(any(target_os = "linux", windows))]
+        parser: parser.clone(),
         rights,
         audit: audit.clone(),
         ordinary: Arc::new(tokio::sync::Semaphore::new(MAX_CHANNELS as usize)),
@@ -558,7 +562,10 @@ async fn serve_connection(
     let history_selected = crate::history::selected(&answer.capabilities);
     loop {
         #[cfg(any(target_os = "linux", windows))]
-        let message = worker.read(&mut recv).await?;
+        let message = parser
+            .read(&mut recv, crate::connection_worker::Operation::Control)
+            .await?
+            .ok_or_else(|| Failure::violation("control stream ended"))?;
         #[cfg(not(any(target_os = "linux", windows)))]
         let message = read_control(&mut recv).await?;
         let check =
@@ -717,6 +724,8 @@ async fn authenticate(
 /// What the Channels of an Authenticated Connection need to know.
 #[derive(Clone)]
 struct ChannelContext {
+    #[cfg(any(target_os = "linux", windows))]
+    parser: crate::connection_worker::Parser,
     rights: Rights,
     audit: crate::audit::Context,
     ordinary: Arc<tokio::sync::Semaphore>,
@@ -758,11 +767,23 @@ async fn open_channel(
     mut recv: quinn::RecvStream,
     context: ChannelContext,
 ) {
+    use crate::channel_open::Opening;
     let remote = connection.remote_address();
-    let opening = tokio::time::timeout(
-        crate::forwarding::OPEN,
-        wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT),
-    )
+    let opening = tokio::time::timeout(crate::forwarding::OPEN, async {
+        #[cfg(any(target_os = "linux", windows))]
+        let opening = context
+            .parser
+            .read(&mut recv, crate::connection_worker::Operation::ChannelOpen)
+            .await?
+            .as_ref()
+            .map(Opening::from_reply);
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let opening = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
+            .await?
+            .as_ref()
+            .map(|m| Ok::<_, Failure>(Opening::parse(m)));
+        opening.transpose().map_err(StreamError::from)
+    })
     .await;
     let opening = match opening {
         Ok(r) => r,
@@ -773,11 +794,11 @@ async fn open_channel(
         }
     };
     if let Ok(Some(message)) = &opening {
-        let gated = match control::channel_kind(message) {
-            Ok(crate::files::KIND) if context.files.is_some() => Some((Right::Files, "file.open")),
-            Ok(crate::forwarding::RULE | crate::forwarding::FLOW)
-                if context.forwarding.is_some() =>
-            {
+        let gated = match message {
+            Opening::Other(crate::files::KIND) if context.files.is_some() => {
+                Some((Right::Files, "file.open"))
+            }
+            Opening::Rule(_) | Opening::Flow(_) if context.forwarding.is_some() => {
                 Some((Right::Forward, "channel.open"))
             }
             _ => None,
@@ -797,18 +818,13 @@ async fn open_channel(
         }
     }
     let _ordinary = match &opening {
-        Ok(Some(m))
-            if !matches!(
-                control::channel_kind(m),
-                Ok(crate::forwarding::RULE | crate::forwarding::FLOW)
-            ) =>
-        {
+        Ok(Some(m)) if !matches!(m, Opening::Rule(_) | Opening::Flow(_)) => {
             match context.ordinary.clone().try_acquire_owned() {
                 Ok(p) => Some(p),
                 Err(_) => {
-                    let event = match control::channel_kind(m) {
-                        Ok(control::TERMINAL) => "terminal.open",
-                        Ok(crate::files::KIND) => "file.open",
+                    let event = match m {
+                        Opening::Terminal(_) => "terminal.open",
+                        Opening::Other(crate::files::KIND) => "file.open",
                         _ => "channel.open",
                     };
                     context.audit.event(
@@ -826,15 +842,15 @@ async fn open_channel(
         _ => None,
     };
     let failure = match opening {
-        Ok(Some(message)) => match control::channel_kind(&message) {
-            Ok(crate::forwarding::RULE | crate::forwarding::FLOW) => {
+        Ok(Some(message)) => match message {
+            Opening::Rule(_) | Opening::Flow(_) => {
                 if let Some(state) = context.forwarding {
-                    state.dispatch(send, recv, message).await;
+                    state.dispatch_open(send, recv, message).await;
                     return;
                 }
                 Failure::violation("forwarding without selected capability")
             }
-            Ok(crate::files::KIND) => match &context.files {
+            Opening::Other(crate::files::KIND) => match &context.files {
                 None => Failure::violation("file Channel without negotiated capability"),
                 Some(budget) => {
                     let result = crate::files::serve_account(
@@ -859,7 +875,7 @@ async fn open_channel(
                     }
                 }
             },
-            Ok(control::TERMINAL) => {
+            Opening::Terminal(open) => {
                 let channel = crate::attachment::Channel {
                     rights: context.rights,
                     audit: context.audit,
@@ -876,20 +892,20 @@ async fn open_channel(
                     connection: connection.clone(),
                     attached: context.attached,
                 };
-                match crate::attachment::serve(channel, &message, &context.store).await {
+                match crate::attachment::serve(channel, open, &context.store).await {
                     Ok(()) => return,
                     Err(failure) => failure,
                 }
             }
-            Ok(3) => Failure::violation("client initiated a Server-only Channel"),
-            Ok(kind) => {
+            Opening::InvalidEnvelope(failure) => failure,
+            Opening::Other(3) => Failure::violation("client initiated a Server-only Channel"),
+            Opening::Other(kind) => {
                 tracing::info!(%remote, kind, "Channel of unknown kind rejected");
                 let code = Code::ChannelRejected.varint();
                 let _ = send.reset(code);
                 let _ = recv.stop(code);
                 return;
             }
-            Err(failure) => failure,
         },
         Ok(None) => Failure::violation("Channel stream ended before CHANNEL_OPEN"),
         Err(StreamError::Failure(failure)) => failure,

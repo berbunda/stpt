@@ -186,13 +186,14 @@ impl RunningServer {
         Self { child, port, log }
     }
 
-    pub fn worker_pids(&self) -> Vec<u32> {
+    pub fn worker_pids(&self, event: &str) -> Vec<u32> {
         self.log
             .lock()
             .unwrap()
             .iter()
             .filter_map(|line| {
-                line.split_once("Connection worker ready pid=")
+                line.split_once(event)
+                    .and_then(|(_, rest)| rest.split_once(" pid="))
                     .and_then(|(_, pid)| pid.trim().parse().ok())
             })
             .collect()

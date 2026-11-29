@@ -16,6 +16,87 @@ async fn list(tx: &mut quinn::SendStream, rx: &mut quinn::RecvStream, id: u64) {
     assert_eq!(m.field(0), Some(&Value::Uint(id)));
     assert_eq!(m.field(1), Some(&Value::Uint(0)));
 }
+async fn rule(conn: &quinn::Connection, port: u16) -> (quinn::SendStream, quinn::RecvStream) {
+    let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+    let target = Value::Array(vec![
+        Value::Uint(1),
+        Value::Bytes(vec![127, 0, 0, 1]),
+        Value::Uint(port.into()),
+    ]);
+    let ready = exchange(
+        &mut tx,
+        &mut rx,
+        msg(
+            wire::CHANNEL_OPEN,
+            vec![Value::Uint(4), Value::Uint(1), target],
+        ),
+    )
+    .await;
+    assert_eq!(
+        (ready.kind, ready.field(0)),
+        (0x4020, Some(&Value::Uint(0)))
+    );
+    (tx, rx)
+}
+async fn flow(conn: &quinn::Connection, id: u64) -> (quinn::SendStream, quinn::RecvStream) {
+    let (mut tx, rx) = conn.open_bi().await.unwrap();
+    let open = msg(wire::CHANNEL_OPEN, vec![Value::Uint(5), Value::Uint(id)]);
+    wire::write_message(&mut tx, &open, wire::DEFAULT_MESSAGE_LIMIT)
+        .await
+        .unwrap();
+    (tx, rx)
+}
+async fn denied_flow(conn: &quinn::Connection, foreign: u64) {
+    let (_tx, mut rx) = flow(conn, foreign).await;
+    assert!(
+        matches!(rx.read(&mut [0;1]).await,Err(quinn::ReadError::Reset(c)) if c==wire::Code::ChannelRejected.varint())
+    );
+}
+async fn own_flow(
+    conn: &quinn::Connection,
+    id: u64,
+    listener: &tokio::net::TcpListener,
+    marker: u8,
+) {
+    let (mut tx, mut rx) = flow(conn, id).await;
+    let connected = wire::read_message(&mut rx, wire::DEFAULT_MESSAGE_LIMIT)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (connected.kind, connected.field(0)),
+        (0x4021, Some(&Value::Uint(0)))
+    );
+    let (mut target, _) = listener.accept().await.unwrap();
+    wire::write_message(
+        &mut tx,
+        &msg(0x4022, vec![Value::Bytes(vec![marker])]),
+        wire::DEFAULT_MESSAGE_LIMIT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        tokio::io::AsyncReadExt::read_u8(&mut target).await.unwrap(),
+        marker
+    );
+}
+async fn foreign_channels(a: &quinn::Connection, b: &quinn::Connection) {
+    let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rule_a = rule(a, first.local_addr().unwrap().port()).await;
+    let id_a = u64::from(rule_a.0.id());
+    // This also consumes B's matching stream number, so B's live rule gets a distinct ID.
+    denied_flow(b, id_a).await;
+    let rule_b = rule(b, second.local_addr().unwrap().port()).await;
+    let id_b = u64::from(rule_b.0.id());
+    assert_ne!(id_a, id_b);
+    tokio::join!(denied_flow(a, id_b), denied_flow(b, id_a));
+    // Any stray TCP connect would be first in the listener backlog and fail the marker check.
+    tokio::join!(
+        own_flow(a, id_a, &first, 0xa1),
+        own_flow(b, id_b, &second, 0xb2)
+    );
+}
 pub(super) async fn check() {
     #[cfg(windows)]
     let account = std::env::var("USERNAME").unwrap();
@@ -25,7 +106,12 @@ pub(super) async fn check() {
         .unwrap()
         .name;
     let user = auth::UserKey::generate();
-    let conf = common::server_config("rj001-live", "log_level='debug'");
+    let conf = common::server_config(
+        "rj001-live",
+        &format!(
+            "log_level='trace'\n[forwarding.accounts.'{account}']\nlocal=true\ntargets=[{{network='127.0.0.1/32'}}]"
+        ),
+    );
     let dir = Path::new(&conf).parent().unwrap();
     let keys = dir.join("authorized_keys").join(&account);
     std::fs::write(&keys, user.public_key().to_base64()).unwrap();
@@ -51,7 +137,18 @@ pub(super) async fn check() {
         let (mut tx, mut rx) = conn.open_bi().await.unwrap();
         let hello = msg(
             wire::CLIENT_HELLO,
-            vec![Value::Array(vec![Value::Uint(0xff00_0001)])],
+            vec![
+                Value::Array(vec![Value::Uint(0xff00_0001)]),
+                Value::Map(vec![(
+                    Value::Uint(4),
+                    Value::Map(vec![
+                        (Value::Uint(0), Value::Uint(1)),
+                        (Value::Uint(1), Value::Uint(2)),
+                        (Value::Uint(2), Value::Uint(4)),
+                        (Value::Uint(3), Value::Array(vec![Value::Uint(1)])),
+                    ]),
+                )]),
+            ],
         );
         assert_eq!(
             exchange(&mut tx, &mut rx, hello).await.kind,
@@ -67,8 +164,9 @@ pub(super) async fn check() {
     list(&mut ax, &mut ar, 17).await;
     let (b, mut bx, mut br) = login().await;
     tokio::join!(list(&mut ax, &mut ar, 81), list(&mut bx, &mut br, 19));
+    foreign_channels(&a, &b).await;
     let pids = loop {
-        let pids = server.worker_pids();
+        let pids = server.worker_pids("Connection worker ready");
         if pids.len() >= 2 {
             break pids;
         }
@@ -76,6 +174,14 @@ pub(super) async fn check() {
     };
     assert_eq!(pids.len(), 2);
     assert_ne!(pids[0], pids[1]);
+    // Only an IPC round trip emits this event. A transport-side parser bypass would fail.
+    let mut opens = server.worker_pids("Connection worker parsed CHANNEL_OPEN");
+    while opens.len() < 7 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        opens = server.worker_pids("Connection worker parsed CHANNEL_OPEN");
+    }
+    assert_eq!(opens.iter().filter(|&&pid| pid == pids[0]).count(), 3);
+    assert_eq!(opens.iter().filter(|&&pid| pid == pids[1]).count(), 4);
     #[cfg(windows)]
     for i in 0..2 {
         windows_denials(pids[i], pids[1 - i], server.pid(), &dir.join("server_key"));
@@ -116,7 +222,7 @@ pub(super) async fn check() {
     list(&mut bx, &mut br, 81).await;
     b.close(0u32.into(), b"");
     println!(
-        "live Server: same Account, two worker PIDs, independent requests and isolated worker loss"
+        "live Server: same Account, two worker PIDs, foreign flows denied both ways, own TCP targets reached, isolated worker loss"
     );
 }
 

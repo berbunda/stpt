@@ -13,7 +13,7 @@ Single Cargo package `stpt` (binary crate, edition 2024). Minimum Rust version (
 |---|---|
 | `src/main.rs` | entry point: parses the command line, runs the command, reports its error |
 | `src/cli.rs` | command line definition and dispatch to a role |
-| `src/connection_worker.rs`, `src/connection_worker/` | OS-isolated authenticated control parser, one child and private IPC channel per Connection on Linux and Windows |
+| `src/connection_worker.rs`, `src/connection_worker/` | OS-isolated parser for authenticated control requests and CHANNEL_OPEN, one child and private IPC channel per Connection on Linux and Windows |
 | `src/client.rs` | Client commands for Connections and remote operations |
 | `src/audit.rs`, `src/audit/windows.rs` | Server audit events, protected storage and the Windows `audit-collector` command (§24) |
 | `src/server.rs` | Server role: `stpt server` |
@@ -399,9 +399,9 @@ The in-memory index retains AES-256-GCM ciphertext bound to the Session ID and e
 
 Capability 5 negotiates paged reads on the authenticated control channel. Page preparation checks ownership and Account read policy. The first QUIC write is ordered against Session removal and read-policy generation changes. The Client validates each complete page before emitting any escaped command text. The [review](RH_REVIEW.md#rh003-session-command-history) maps the behavior to the acceptance scenarios.
 
-## Authenticated Connection worker (RJ001, 0.7.8-0)
+## Authenticated Connection worker (RJ001, 0.7.9-0)
 
-After the authorizer accepts login, the Server starts one copy of its own executable and waits for its private IPC channel before sending a successful AUTH_RESULT. A process-wide semaphore bounds live workers and pending launches to 128. The transport sends only bounded authenticated control frame payloads to the worker assigned to that Connection. The worker decodes the request and returns its canonical scalar arguments in at most 128 bytes. The Server checks the request against the capabilities, key rights, Account and outstanding IDs captured on that Connection. The IPC schema contains no Connection selector. Loss of the worker closes its Connection. Retained Sessions follow the existing disconnect policy.
+After the authorizer accepts login, the Server starts one copy of its own executable and waits for its private IPC channel before sending a successful AUTH_RESULT. A process-wide semaphore bounds live workers and pending launches to 128. The transport reads the QUIC length prefix and sends each complete authenticated control request or CHANNEL_OPEN payload to the assigned worker. One task owns the worker pipe and serializes exchanges through a bounded queue. Each caller receives its own one-shot reply. If a Channel opening times out, the pipe owner drains any in-flight reply before starting the next exchange. Control replies are bounded to 128 bytes. Opening replies can carry terminal arguments up to the existing 65,535-byte message limit. The Server checks the request against the capabilities, key rights, Account and outstanding IDs captured on that Connection. The Server validates the typed opening parameters and dispatches on the QUIC stream it already holds. Forwarding flow IDs resolve against the rule table for that Connection. The worker has no API to select a Connection or a destination stream for its reply. Loss of the worker closes its Connection. Retained Sessions follow the existing disconnect policy.
 
 Linux workers execute the running image with close-on-exec applied to extra descriptors. A root launcher clears supplementary groups and changes to numeric UID/GID 65534. The worker disables dumpability and installs a seccomp allowlist under `no_new_privs` before signalling readiness. It can read fd 0 and write fd 1. The remaining calls support allocation, synchronization and exit. Anonymous pipes are unique to the Connection. This also isolates workers when an unprivileged Server and its workers share a UID. Parent death and Connection teardown terminate the worker.
 

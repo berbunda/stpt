@@ -285,7 +285,7 @@ async fn rule_exchange(
         let m = wire::read_message(&mut r, DEFAULT_MESSAGE_LIMIT)
             .await?
             .unwrap();
-        let result = state.server_rule(&mut s, &mut r, &m).await;
+        let result = state.server_rule(&mut s, &mut r, Rule::parse(&m)).await;
         if let Err(ref e) = result {
             state.fail_stream(&mut s, &mut r, e)
         }
@@ -490,7 +490,7 @@ async fn zero_receive_credit_cancellation_interrupts_success_and_failure_ready()
                     .await
                     .unwrap()
                     .unwrap();
-                state2.server_rule(&mut s, &mut r, &m).await
+                state2.server_rule(&mut s, &mut r, Rule::parse(&m)).await
             });
             let (mut s, _r) = client.open_bi().await.unwrap();
             wire::write_message(

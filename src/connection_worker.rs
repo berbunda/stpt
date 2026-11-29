@@ -1,4 +1,4 @@
-//! One private authenticated control parser per Connection. The transport selects the pipe;
+//! One private parser for authenticated control requests and Channel openings per Connection. The transport selects the pipe;
 //! the worker reply has no field for an Account, Connection or permission set.
 use crate::wire::{self, Code, Failure, Message, StreamError};
 use std::{
@@ -55,46 +55,112 @@ impl Worker {
         tracing::debug!(pid = child.id(), "Connection worker ready");
         Ok(Self { child, _slot: slot })
     }
-    pub(crate) async fn read(
-        &mut self,
-        recv: &mut quinn::RecvStream,
-    ) -> Result<Message, StreamError> {
-        let payload = tokio::select! {
-            _ = self.child.output.read_u8() => return Err(internal("unsolicited reply or worker exit").into()),
-            frame = async {
-                let mut first = [0];
-                match recv.read_exact(&mut first).await {
-                    Ok(()) => wire::read_started_payload(recv,wire::DEFAULT_MESSAGE_LIMIT,first[0]).await,
-                    Err(quinn::ReadExactError::FinishedEarly(0)) => Err(Failure::violation("control stream ended").into()),
-                    Err(e) => Err(e.into())
+    pub(crate) fn bind(mut self, connection: quinn::Connection) -> Parser {
+        let (sender, mut queue) = tokio::sync::mpsc::channel::<Job>(16);
+        tokio::spawn(async move {
+            loop {
+                let job = tokio::select! {
+                    biased;
+                    _ = connection.closed() => return,
+                    _ = self.child.output.read_u8() => break,
+                    job = queue.recv() => match job {
+                        Some(job) => job,
+                        None => return,
+                    },
+                };
+                if job.answer.is_closed() {
+                    continue;
                 }
-            } => frame?,
-        };
-        let reply = tokio::time::timeout(DEADLINE, async {
-            self.child
-                .input
-                .write_all(&(payload.len() as u32).to_be_bytes())
-                .await?;
-            self.child.input.write_all(&payload).await?;
-            self.child.input.flush().await?;
-            let length = self.child.output.read_u8().await? as usize;
-            if length > MAX_REPLY {
-                return Err(io::Error::other("oversize worker reply"));
+                // Finish a started exchange even if the stream's opening deadline has expired.
+                // Its one-shot reply can never be consumed by a different stream.
+                let result = tokio::select! {
+                    _ = connection.closed() => return,
+                    result = tokio::time::timeout(DEADLINE, self.exchange(job.operation, &job.payload)) => result,
+                };
+                match result {
+                    Ok(Ok(bytes)) => {
+                        if matches!(job.operation, Operation::ChannelOpen) {
+                            tracing::trace!(
+                                pid = self.child.id(),
+                                "Connection worker parsed CHANNEL_OPEN"
+                            );
+                        }
+                        let _ = job.answer.send(bytes);
+                    }
+                    _ => break,
+                }
             }
-            let mut reply = vec![0; length];
-            self.child.output.read_exact(&mut reply).await?;
-            Ok(reply)
-        })
-        .await
-        .map_err(internal)?
-        .map_err(internal)?;
-        if reply.is_empty() {
-            return Err(Failure::violation("invalid authenticated control message").into());
+            connection.close(Code::InternalError.varint(), b"");
+        });
+        Parser(sender)
+    }
+
+    async fn exchange(&mut self, operation: Operation, payload: &[u8]) -> io::Result<Vec<u8>> {
+        self.child.input.write_u8(operation as u8).await?;
+        self.child.input.write_u32(payload.len() as u32).await?;
+        self.child.input.write_all(payload).await?;
+        self.child.input.flush().await?;
+        let len = self.child.output.read_u32().await? as usize;
+        if len > operation.limit() {
+            return Err(io::Error::other("oversize worker reply"));
         }
-        Ok(Message::decode(&reply)?)
+        let mut bytes = vec![0; len];
+        self.child.output.read_exact(&mut bytes).await?;
+        Ok(bytes)
     }
 }
 
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Operation {
+    Control = 1,
+    ChannelOpen = 2,
+}
+impl Operation {
+    fn limit(self) -> usize {
+        match self {
+            Self::Control => MAX_REPLY,
+            Self::ChannelOpen => wire::DEFAULT_MESSAGE_LIMIT as usize,
+        }
+    }
+}
+struct Job {
+    operation: Operation,
+    payload: Vec<u8>,
+    answer: tokio::sync::oneshot::Sender<Vec<u8>>,
+}
+#[derive(Clone)]
+pub(crate) struct Parser(tokio::sync::mpsc::Sender<Job>);
+impl Parser {
+    pub(crate) async fn read(
+        &self,
+        recv: &mut quinn::RecvStream,
+        operation: Operation,
+    ) -> Result<Option<Message>, StreamError> {
+        let mut first = [0];
+        match recv.read_exact(&mut first).await {
+            Ok(()) => {}
+            Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let payload =
+            wire::read_started_payload(recv, wire::DEFAULT_MESSAGE_LIMIT, first[0]).await?;
+        let (answer, reply) = tokio::sync::oneshot::channel();
+        self.0
+            .send(Job {
+                operation,
+                payload,
+                answer,
+            })
+            .await
+            .map_err(|_| internal("worker exited"))?;
+        let bytes = reply.await.map_err(internal)?;
+        if bytes.is_empty() {
+            return Err(Failure::violation("invalid frame from authenticated Client").into());
+        }
+        Ok(Some(Message::decode(&bytes)?))
+    }
+}
 pub(crate) fn run() -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -112,11 +178,17 @@ fn parse(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
     output.write_all(&[READY])?;
     output.flush()?;
     loop {
-        let mut header = [0; 4];
-        if input.read(&mut header[..1])? == 0 {
+        let mut tag = [0];
+        if input.read(&mut tag)? == 0 {
             return Ok(());
         }
-        input.read_exact(&mut header[1..])?;
+        let operation = match tag[0] {
+            1 => Operation::Control,
+            2 => Operation::ChannelOpen,
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        };
+        let mut header = [0; 4];
+        input.read_exact(&mut header)?;
         let len = u32::from_be_bytes(header);
         if len == 0 || u64::from(len) > wire::DEFAULT_MESSAGE_LIMIT {
             return Err(io::ErrorKind::InvalidData.into());
@@ -124,13 +196,16 @@ fn parse(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
         let mut payload = vec![0; len as usize];
         input.read_exact(&mut payload)?;
         let reply = Message::decode(&payload)
-            .map(canonical_request)
+            .map(|m| match operation {
+                Operation::Control => canonical_request(m),
+                Operation::ChannelOpen => crate::channel_open::Opening::parse(&m).into_reply(),
+            })
             .map(|m| m.encode())
             .unwrap_or_default();
-        if reply.len() > MAX_REPLY {
+        if reply.len() > operation.limit() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        output.write_all(&[reply.len() as u8])?;
+        output.write_all(&(reply.len() as u32).to_be_bytes())?;
         output.write_all(&reply)?;
         output.flush()?;
     }
@@ -179,4 +254,53 @@ async fn distinct_native_workers_start() {
         own.child.check_pipe_access(&own.child, true);
         own.child.check_pipe_access(&foreign.child, false);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn channel_ipc_keeps_large_parameters_and_refusal_codes() {
+    use crate::{
+        cbor::Value,
+        channel_open::Opening,
+        terminal::{Command, Open},
+    };
+    let open = Open {
+        command: Some(Command::Line("x".repeat(60_000))),
+        ..Open::default()
+    };
+    let invalid = Message::new(
+        wire::CHANNEL_OPEN,
+        vec![
+            (0, Value::Uint(crate::control::TERMINAL)),
+            (1, Value::Null),
+            (
+                4,
+                Value::Map(vec![(
+                    Value::Text("X".into()),
+                    Value::Text("y".repeat(4097)),
+                )]),
+            ),
+        ],
+    );
+    let mut input = vec![];
+    for message in [open.to_message(), invalid] {
+        let payload = message.encode();
+        input.push(Operation::ChannelOpen as u8);
+        input.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        input.extend_from_slice(&payload);
+    }
+    let mut output = vec![];
+    parse(input.as_slice(), &mut output).unwrap();
+    assert_eq!(output[0], READY);
+    let mut bytes = &output[1..];
+    let mut next = || {
+        let mut length = [0; 4];
+        Read::read_exact(&mut bytes, &mut length).unwrap();
+        let (reply, rest) = bytes.split_at(u32::from_be_bytes(length) as usize);
+        bytes = rest;
+        Opening::from_reply(&Message::decode(reply).unwrap()).unwrap()
+    };
+    assert!(matches!(next(),Opening::Terminal(Ok(actual)) if actual==open));
+    assert!(matches!(next(),Opening::Terminal(Err(f)) if f.code==Code::LimitExceeded));
+    assert!(bytes.is_empty());
 }

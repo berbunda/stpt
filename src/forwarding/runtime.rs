@@ -336,19 +336,34 @@ impl State {
     }
     pub async fn dispatch(
         self: Arc<Self>,
-        mut send: quinn::SendStream,
-        mut recv: quinn::RecvStream,
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
         m: Message,
     ) {
-        let kind = uint(&m, 0);
-        let result = match kind {
-            Ok(RULE) if self.account.is_some() => self.server_rule(&mut send, &mut recv, &m).await,
-            Ok(RULE) => Err(bad("Server opened a rule").into()),
-            Ok(FLOW) => self.receive_flow(&mut send, &mut recv, &m).await,
+        self.dispatch_open(send, recv, crate::channel_open::Opening::parse(&m))
+            .await;
+    }
+    pub(crate) async fn dispatch_open(
+        self: Arc<Self>,
+        mut send: quinn::SendStream,
+        mut recv: quinn::RecvStream,
+        open: crate::channel_open::Opening,
+    ) {
+        use crate::channel_open::Opening;
+        let flow = matches!(open, Opening::Flow(_));
+        let result = match open {
+            Opening::Rule(rule) if self.account.is_some() => {
+                self.server_rule(&mut send, &mut recv, rule).await
+            }
+            Opening::Rule(_) => Err(bad("Server opened a rule").into()),
+            Opening::Flow(Ok((id, target))) => {
+                self.receive_flow(&mut send, &mut recv, id, target).await
+            }
+            Opening::Flow(Err(e)) => Err(e.into()),
             _ => Err(bad("invalid forwarding Channel").into()),
         };
         if let Err(e) = result {
-            if self.account.is_some() && kind.is_ok_and(|k| k == FLOW) {
+            if self.account.is_some() && flow {
                 self.audit.event(
                     crate::audit::reference(),
                     "forward.flow",
@@ -377,10 +392,10 @@ impl State {
         self: &Arc<Self>,
         send: &mut quinn::SendStream,
         recv: &mut quinn::RecvStream,
-        m: &Message,
+        rule: std::result::Result<Rule, Failure>,
     ) -> Result<()> {
         let deadline = Instant::now() + self.timers.open;
-        let rule = Rule::parse(m)?;
+        let rule = rule?;
         let name = match rule.mode {
             1 => "forward.local.rule",
             2 => "forward.remote.rule",
@@ -477,13 +492,9 @@ impl State {
         self: &Arc<Self>,
         send: &mut quinn::SendStream,
         recv: &mut quinn::RecvStream,
-        m: &Message,
+        id: u64,
+        dynamic: Option<Target>,
     ) -> Result<()> {
-        let id = uint(m, 1)?;
-        if id >= (1 << 62) {
-            return Err(bad("invalid rule ID").into());
-        }
-        let dynamic = m.field(2).map(|v| Target::parse(v, false)).transpose()?;
         let live = self
             .rules
             .lock()

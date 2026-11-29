@@ -239,6 +239,14 @@ pub struct Rule {
     pub target: Option<Target>,
     pub bind: Option<SocketAddr>,
 }
+pub(crate) fn flow_parameters(m: &Message) -> Result<(u64, Option<Target>), Failure> {
+    let id = uint(m, 1)?;
+    if id >= (1 << 62) {
+        return Err(bad("invalid rule ID"));
+    }
+    let dynamic = m.field(2).map(|v| Target::parse(v, false)).transpose()?;
+    Ok((id, dynamic))
+}
 impl Rule {
     pub fn parse(m: &Message) -> Result<Self, Failure> {
         let mode = uint(m, 1)?;
@@ -264,12 +272,15 @@ impl Rule {
         Ok(Self { mode, target, bind })
     }
     pub fn message(&self) -> Message {
+        self.message_with_bind(self.bind.map(socket_value))
+    }
+    pub(crate) fn message_with_bind(&self, bind: Option<Value>) -> Message {
         let mut f = vec![(0, Value::Uint(RULE)), (1, Value::Uint(self.mode))];
         if let Some(t) = &self.target {
             f.push((2, t.value()))
         }
-        if let Some(a) = self.bind {
-            f.push((3, socket_value(a)))
+        if let Some(value) = bind {
+            f.push((3, value))
         }
         Message::new(wire::CHANNEL_OPEN, f)
     }

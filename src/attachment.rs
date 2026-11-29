@@ -76,10 +76,10 @@ impl From<Failure> for Stop {
 /// Connection is to be closed with it.
 pub async fn serve(
     mut channel: Channel,
-    open: &Message,
+    open: Result<Open, Failure>,
     store: &Arc<Store>,
 ) -> Result<(), Failure> {
-    let open = match Open::from_message(open) {
+    let open = match open {
         Ok(open) => open,
         Err(failure) => {
             channel.audit.event(
