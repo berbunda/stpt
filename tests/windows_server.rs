@@ -889,22 +889,27 @@ fn windows_files_reparse_metadata_and_native_name_refusals() {
     assert!(stderr(&s.fs("list", &[real.to_str().unwrap()])).contains("UNSUPPORTED"));
     std::fs::remove_file(odd).unwrap();
 }
+fn spawn_file_worker() -> std::process::Child {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    // Match the Server's pipe-only worker: console events must not end an IPC request.
+    Command::new(env!("CARGO_BIN_EXE_stpt"))
+        .args(["__stpt-file-worker", "65535", "1048576"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
 #[test]
 fn windows_worker_integrity_race_and_forced_exit_clean_staging() {
     use file_protocol as p;
-    use std::process::Stdio;
     let data = dir("win-files-worker-data");
     let target = data.join("target");
-    let spawn = || {
-        Command::new(env!("CARGO_BIN_EXE_stpt"))
-            .args(["__stpt-file-worker", "65535", "1048576"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
     for force in [false, true] {
-        let mut child = spawn();
+        let mut child = spawn_file_worker();
         let mut input = child.stdin.take().unwrap();
         let mut output = child.stdout.take().unwrap();
         let q = upload_request(&target, Value::Array(vec![Value::Uint(0)]));
@@ -931,7 +936,7 @@ fn windows_worker_integrity_race_and_forced_exit_clean_staging() {
                 .starts_with(".stpt-upload-")
         }));
     }
-    let mut child = spawn();
+    let mut child = spawn_file_worker();
     let mut input = child.stdin.take().unwrap();
     let mut output = child.stdout.take().unwrap();
     p::write_ipc(
@@ -1195,8 +1200,6 @@ fn windows_file_deadline_retains_upload_and_server_policy_applies() {
 
 #[test]
 fn windows_upload_keeps_private_acl_and_checks_destination_authority_at_publication() {
-    use file_protocol as p;
-    use std::process::Stdio;
     let s = Setup::new("win-files-acl");
     let data = dir("win-files-acl-data");
     let source = data.join("source");
@@ -1213,13 +1216,79 @@ fn windows_upload_keeps_private_acl_and_checks_destination_authority_at_publicat
         &[source.to_str().unwrap(), target.to_str().unwrap()],
     );
     windows_security::check_private(&target).unwrap();
+    check_denied_publication(&data, &s.account, || Ok(()));
+}
+
+#[test]
+fn windows_worker_returns_access_after_ctrl_break() {
+    use std::os::windows::process::CommandExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::System::Console::{
+        CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent, GetConsoleProcessList, SetConsoleCtrlHandler,
+    };
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    const CHILD: &str = "STPT_TEST_CTRL_BREAK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // A hidden console of our own keeps the broadcast away from Cargo and other tests.
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "windows_worker_returns_access_after_ctrl_break",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            stderr(&out)
+        );
+        return;
+    }
+
+    let mut pid = 0;
+    assert_eq!(unsafe { GetConsoleProcessList(&mut pid, 1) }, 1);
+    assert_eq!(pid, std::process::id());
+    static RECEIVED: AtomicBool = AtomicBool::new(false);
+    unsafe extern "system" fn on_break(event: u32) -> i32 {
+        if event == CTRL_BREAK_EVENT {
+            RECEIVED.store(true, Ordering::Release);
+            return 1;
+        }
+        0
+    }
+    assert_ne!(unsafe { SetConsoleCtrlHandler(Some(on_break), 1) }, 0);
+    let data = dir("win-files-ctrl-break");
+    check_denied_publication(&data, "*S-1-1-0", || {
+        if unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let start = std::time::Instant::now();
+        while !RECEIVED.load(Ordering::Acquire) {
+            if start.elapsed() >= Duration::from_secs(5) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Ctrl+Break delivery",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    });
+}
+
+fn check_denied_publication(
+    data: &Path,
+    account: &str,
+    after_deny: impl FnOnce() -> std::io::Result<()>,
+) {
+    use file_protocol as p;
     let dest = data.join("denied");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_stpt"))
-        .args(["__stpt-file-worker", "65535", "1048576"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = spawn_file_worker();
     let mut input = child.stdin.take().unwrap();
     let mut output = child.stdout.take().unwrap();
     p::write_ipc(
@@ -1229,29 +1298,40 @@ fn windows_upload_keeps_private_acl_and_checks_destination_authority_at_publicat
     .unwrap();
     assert_eq!(p::read_ipc(&mut output).unwrap().unwrap().kind, p::ACCEPTED);
     let out = Command::new("icacls.exe")
-        .arg(&data)
+        .arg(data)
         .arg("/deny")
-        .arg(format!("{}:(WD)", s.account))
+        .arg(format!("{account}:(WD)"))
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
-    p::write_ipc(&mut input, &p::data(0, 0, b"abcdef".to_vec())).unwrap();
     let mut hash = p::Hash::new(1).unwrap();
     hash.update(b"abcdef");
-    p::write_ipc(
-        &mut input,
-        &p::end(0, p::Status::Ok, 6, Some(hash.finish())),
-    )
-    .unwrap();
-    let result = p::read_ipc(&mut output).unwrap().unwrap();
+    let result = (|| {
+        after_deny()?;
+        p::write_ipc(&mut input, &p::data(0, 0, b"abcdef".to_vec()))?;
+        p::write_ipc(
+            &mut input,
+            &p::end(0, p::Status::Ok, 6, Some(hash.finish())),
+        )?;
+        p::read_ipc(&mut output)
+            .map_err(|e| std::io::Error::other(e.reason))?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))
+    })();
+    let before_close = child.try_wait();
     drop(input);
-    child.wait().unwrap();
+    let exit = child.wait();
     let out = Command::new("icacls.exe")
-        .arg(&data)
-        .args(["/remove:d", &s.account])
+        .arg(data)
+        .args(["/remove:d", account])
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", stderr(&out));
+    let exit = exit.expect("wait for file worker");
+    let result = result.unwrap_or_else(|error| {
+        panic!("file worker {}: {error} before publication result (before closing stdin: {before_close:?}, final exit: {exit})", child.id())
+    });
+    assert!(exit.success(), "file worker exited with {exit}");
+    assert_eq!(result.kind, p::RESULT);
     assert_eq!(p::status(&result).unwrap(), p::Status::Access, "{result:?}");
     assert!(!dest.exists());
 }
