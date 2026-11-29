@@ -97,6 +97,14 @@ pub fn run(
     );
     config::log_source(path.as_deref());
 
+    #[cfg(any(windows, target_os = "linux"))]
+    let key = match &config.tls_signer {
+        Some(signer) => {
+            crate::tls_signer::transport_key(signer, &config).map_err(Error::Certificate)?
+        }
+        None => server_key(&config)?,
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
     let key = server_key(&config)?;
     if print_fingerprint {
         println!("{}", key.public_key().fingerprint());
@@ -955,7 +963,7 @@ fn control_failure(error: StreamError) -> Failure {
 }
 
 /// Loads the Server Identity key, creating it at the first start (§9.1).
-fn server_key(config: &ServerConfig) -> Result<ServerKey, Error> {
+pub(crate) fn server_key(config: &ServerConfig) -> Result<ServerKey, Error> {
     let path = config
         .identity_key
         .clone()

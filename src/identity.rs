@@ -231,6 +231,13 @@ impl ServerKey {
         Ok(self)
     }
 
+    pub(crate) fn from_signer(spki: Vec<u8>, signer: Arc<dyn rustls::sign::SigningKey>) -> Self {
+        Self {
+            certified: Arc::new(CertifiedKey::new(vec![CertificateDer::from(spki)], signer)),
+            x509: false,
+        }
+    }
+
     pub(crate) fn certified(&self) -> Arc<CertifiedKey> {
         self.certified.clone()
     }

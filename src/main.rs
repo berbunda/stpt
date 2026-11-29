@@ -61,6 +61,8 @@ mod session;
 mod session_local;
 mod terminal;
 mod tls;
+#[cfg(any(windows, target_os = "linux"))]
+mod tls_signer;
 mod trust;
 #[cfg(windows)]
 mod windows_security;

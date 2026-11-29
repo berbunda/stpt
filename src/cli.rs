@@ -64,6 +64,13 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Serve TLS CertificateVerify requests under the identity-key owner's OS account
+    #[cfg(any(target_os = "linux", windows))]
+    TlsSigner {
+        /// Print the identity fingerprint and exit
+        #[arg(long)]
+        fingerprint: bool,
+    },
     /// Write protected audit records from one local Windows Server (elevated collector)
     #[cfg(windows)]
     AuditCollector {
@@ -569,6 +576,10 @@ pub fn run(cli: Cli) -> Result<ExitCode, Error> {
         }
         Command::Session { action } => {
             crate::session_local::run(action).map_err(Error::SessionLocal)
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        Command::TlsSigner { fingerprint } => {
+            crate::tls_signer::run(cli.common.config.as_deref(), fingerprint)
         }
         Command::Server {
             listen,

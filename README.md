@@ -171,11 +171,24 @@ SHA256:mskzIR8pKPbyewk8I+WgXjvBQaQbFA9RwVO8MvQ0apc
 ```
 </details>
 
+# TLS signing service
+
+On Linux and Windows, provision two OS accounts and set an absolute `identity_key` path in the administrator-controlled Server configuration. Give only the signing service and trusted administrators access to the key and its parent directory. Run the transport as an unprivileged account. Add this table after the top-level settings, substituting local user SIDs for the two login names on Windows.
+
+```toml
+[tls_signer]
+endpoint = "production"
+signer_account = "stpt-key"
+transport_account = "stpt-net"
+```
+
+Start `stpt tls-signer --config PATH` under the signing account before starting `stpt server --config PATH` under the transport account. Use `stpt tls-signer --config PATH --fingerprint` under the signing account to obtain the pin. The transport requires an OS permission denial when opening the key. Each new full TLS handshake needs a response from the signing service. Existing configurations without this table use the transport's local identity key.
+
 # Authenticated Connection workers
 
 Set `authorization_account` in the Server configuration to run authorization under a separate OS account. Omitting it keeps the transport account. Changing it requires a Server restart. If the configured identity cannot start, the Server refuses to listen.
 
-On Linux, specify the login name of a provisioned non-root user, for example `authorization_account = "stpt-auth"`. The launcher needs permission to change UID and GID and clear supplementary groups. Give the service read access to root-owned policy files and search access to their directories. Keep policy directories administrator-writable and the private Server key accessible only to the transport.
+On Linux, specify the login name of a provisioned non-root user, for example `authorization_account = "stpt-auth"`. The launcher needs permission to change UID and GID and clear supplementary groups. Give the service read access to root-owned policy files and search access to their directories. Keep policy directories administrator-writable. Restrict the private Server key to the signing account when using a separate signer, or to the transport account when using local signing.
 
 On Windows, specify the SID of a local standard user. From the transport account on the Server machine, export a PowerShell credential for `COMPUTER\local-user` with `Export-Clixml` to `authorization-<SID>.xml` beside the configuration. Protect this file with an administrator-controlled ACL. Grant the service read/execute access to the installed executable and its runtime libraries, read access to policy, and no access to the private Server key. The authorized-keys filename still names the Account served by the transport.
 

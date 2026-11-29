@@ -76,6 +76,8 @@ pub struct ServerConfig {
     pub log_level: Option<logging::Level>,
     /// Key file of the Server Identity, created if missing.
     pub identity_key: Option<PathBuf>,
+    #[cfg(any(windows, target_os = "linux"))]
+    pub tls_signer: Option<crate::tls_signer::Config>,
     #[serde(default)]
     pub identity_algorithm: crate::identity::ServerAlgorithm,
     /// Directory with one file of authorized user keys per Account.
@@ -158,6 +160,10 @@ pub fn load_client(explicit: Option<&Path>) -> Result<(ClientConfig, Option<Path
 }
 pub fn load_server(explicit: Option<&Path>) -> Result<(ServerConfig, Option<PathBuf>), Error> {
     load_inner(explicit, Some(server_path()), true, |c: &ServerConfig| {
+        #[cfg(any(windows, target_os = "linux"))]
+        if c.tls_signer.is_some() {
+            return true;
+        }
         c.certificate_chain.is_some() || !c.user_ca.is_empty()
     })
 }
