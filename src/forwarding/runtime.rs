@@ -95,7 +95,15 @@ pub async fn run(state: Arc<State>, options: Options) -> Result<()> {
         )
         .await?;
     println!("forwarding {:?} on {}", options.mode, rule.actual);
-    let result = tokio::select! {r=rule.wait()=>r,r=tokio::signal::ctrl_c()=>r.map_err(Error::Io),_=state.connection.closed()=>Err(Status::Failed.into())};
+    let result = tokio::select! {
+        result = rule.wait() => match result {
+            // Rule cleanup can complete on Connection loss before closed() is polled.
+            Ok(()) if state.connection.close_reason().is_some() => Err(Status::Failed.into()),
+            other => other,
+        },
+        signal = tokio::signal::ctrl_c() => signal.map_err(Error::Io),
+        _ = state.connection.closed() => Err(Status::Failed.into()),
+    };
     rule.close().await;
     result
 }
