@@ -11,7 +11,10 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::auth::{self, AuthRequest};
-use crate::authorized::{Accepted, Authorizer, KeyInfo, Right, Rights, SystemAccounts};
+use crate::authorization_service::{Grant, Service};
+#[cfg(test)]
+use crate::authorized::Authorizer;
+use crate::authorized::{KeyInfo, Right};
 use crate::cli::Common;
 use crate::config::{self, ServerConfig};
 use crate::control::{self, Sender, State};
@@ -74,7 +77,7 @@ pub struct Shared {
     pub file_timeout: Duration,
     pub max_file_channels: u32,
     pub deadlines: Deadlines,
-    pub authorizer: Authorizer,
+    pub authorizer: Service,
     pub store: Arc<Store>,
 }
 
@@ -133,9 +136,8 @@ pub fn run(
         None
     };
     let result = quic::runtime()?.block_on(async {
-        let authorizer = Authorizer::new(keys_dir, Box::new(SystemAccounts));
-        authorizer
-            .replace_ca(config.user_ca)
+        let authorizer = Service::start(&keys_dir, path.as_deref())
+            .await
             .map_err(Error::Certificate)?;
         let shared = Arc::new(Shared {
             forwarding: config.forwarding.clone(),
@@ -168,7 +170,7 @@ pub fn run(
             source,
         })?;
         let stop = stop_signal().map_err(Error::Signals)?;
-        let reload = tokio::spawn(reload_certificates(shared.clone(), path));
+        let reload = tokio::spawn(reload_certificates(shared.clone()));
         tracing::info!(listen = %local, "listening");
         tokio::select! {
             () = serve(endpoint.clone(), shared.clone()) => {}
@@ -198,44 +200,23 @@ pub fn run(
 }
 
 /// A single reader builds a complete generation off the async I/O threads.
-async fn reload_certificates(shared: Arc<Shared>, loaded_path: Option<std::path::PathBuf>) {
-    let mut seen = loaded_path.is_some();
-    let path = loaded_path.unwrap_or_else(config::server_path);
+async fn reload_certificates(shared: Arc<Shared>) {
     let mut last_error = None;
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let shared = shared.clone();
-        let path = path.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let policies = match config::load_ca_policy(&path) {
-                Err(config::Error::Read { source, .. })
-                    if !seen && source.kind() == std::io::ErrorKind::NotFound =>
-                {
-                    return Ok(None);
-                }
-                result => result.map_err(std::io::Error::other)?,
-            };
-            shared.authorizer.replace_ca(policies).map(Some)
-        })
-        .await;
-        match result {
-            Ok(Ok(None)) => continue,
-            Ok(Ok(Some(changed))) => {
-                seen = true;
+        match shared.authorizer.reload().await {
+            Ok(changed) => {
                 if changed || last_error.is_some() {
                     tracing::info!("certificate policy loaded");
                 }
                 last_error = None;
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 let reason = e.to_string();
                 if last_error.as_ref() != Some(&reason) {
                     tracing::warn!(%reason, "certificate policy reload failed; retaining last generation");
                     last_error = Some(reason);
                 }
-            }
-            Err(e) => {
-                tracing::error!(%e, "certificate policy worker failed");
             }
         }
     }
@@ -453,7 +434,7 @@ async fn serve_connection(
         recv: &mut recv,
         peer_limit,
     };
-    let accepted = authenticate(
+    let (key, account, rights) = authenticate(
         control,
         shared,
         &answer.auth_methods,
@@ -467,12 +448,14 @@ async fn serve_connection(
         .inspect_err(|e| tracing::warn!(reason=%e,"Connection worker admission failed"))?;
     #[cfg(any(target_os = "linux", windows))]
     let parser = worker.bind(connection.clone());
+    rights.monitor(connection.clone());
+    let client_files = rights.permits(connection, Right::ClientFiles).await?;
     wire::write_message(&mut send, &auth::result_message(true), peer_limit).await?;
     tracing::info!(
         remote = %connection.remote_address(),
-        account = ?accepted.account,
-        key = %accepted.fingerprint,
-        label = ?accepted.label,
+        account = ?account,
+        key = %auth::ed25519_spki(&key.key).fingerprint(),
+        label = ?key.label,
         "Connection authenticated"
     );
     // §8.2, §14.5: Channels become available.
@@ -480,7 +463,6 @@ async fn serve_connection(
         crate::forwarding::selected(&answer.capabilities).map_or(0, |s| (s.rules + s.flows) as u32);
     connection
         .set_max_concurrent_bi_streams(VarInt::from_u32(1 + MAX_CHANNELS + forwarding_streams));
-    let rights = accepted.rights;
     let codec = crate::channel_data::Codec {
         #[cfg(any(target_os = "linux", windows))]
         worker: Some(parser.clone()),
@@ -489,7 +471,7 @@ async fn serve_connection(
         codec: codec.clone(),
         #[cfg(any(target_os = "linux", windows))]
         parser: parser.clone(),
-        rights,
+        rights: rights.clone(),
         audit: audit.clone(),
         ordinary: Arc::new(tokio::sync::Semaphore::new(MAX_CHANNELS as usize)),
         forwarding: crate::forwarding::selected(&answer.capabilities).map(|selection| {
@@ -497,12 +479,12 @@ async fn serve_connection(
                 connection.clone(),
                 peer_limit,
                 selection,
-                Some(accepted.account.clone()),
+                Some(account.clone()),
                 Some(
                     shared
                         .forwarding
                         .accounts
-                        .get(&accepted.account)
+                        .get(&account)
                         .cloned()
                         .unwrap_or_default(),
                 ),
@@ -514,9 +496,9 @@ async fn serve_connection(
             state
         }),
         #[cfg(target_os = "linux")]
-        mount: rights.permits(Right::ClientFiles) && crate::hello::mount(&answer.capabilities),
+        mount: client_files && crate::hello::mount(&answer.capabilities),
         reverse: crate::hello::reverse_limit(&answer.capabilities)
-            .filter(|_| rights.permits(Right::ClientFiles))
+            .filter(|_| client_files)
             .map(|_| std::sync::Arc::new(tokio::sync::Semaphore::new(1))),
         file_workers: shared.file_workers.clone(),
         file_resume: shared.file_resume.clone(),
@@ -524,11 +506,8 @@ async fn serve_connection(
         file_timeout: shared.file_timeout,
         files: crate::files::selected(&answer.capabilities)
             .map(|max| crate::files::Budget::new(max as u32)),
-        account: accepted.account.clone(),
-        key: KeyInfo {
-            key: accepted.key,
-            label: accepted.label.clone(),
-        },
+        account: account.clone(),
+        key,
         peer_limit,
         store: shared.store.clone(),
         attached: Default::default(),
@@ -563,7 +542,7 @@ async fn serve_connection(
     let context = Arc::new(crate::requests::Context {
         audit: audit.clone(),
         store: shared.store.clone(),
-        account: accepted.account.clone(),
+        account: account.clone(),
         peer_limit,
     });
     let history_selected = crate::history::selected(&answer.capabilities);
@@ -612,7 +591,7 @@ async fn serve_connection(
         };
         let refusal = if !admitted {
             Some(Code::LimitExceeded)
-        } else if !rights.permits(right) {
+        } else if !rights.permits(connection, right).await? {
             Some(Code::ChannelRejected)
         } else {
             None
@@ -662,7 +641,7 @@ async fn authenticate(
     offered: &[u64],
     deadline: Instant,
     audit: &mut crate::audit::Context,
-) -> Result<Accepted, End> {
+) -> Result<(KeyInfo, String, Grant), End> {
     let deadlines = shared.deadlines;
     let remote = control.connection.remote_address();
     let exporter = auth::exporter(control.connection)?;
@@ -689,17 +668,25 @@ async fn authenticate(
             ))
             .into());
         }
-        let (worker, deciding) = (shared.clone(), request.clone());
-        let decision =
-            tokio::task::spawn_blocking(move || worker.authorizer.decide(&deciding, &exporter))
-                .await
-                .map_err(|e| Failure::new(Code::InternalError, format!("authorization: {e}")))?;
+        let decision = timeout_at(deadline, shared.authorizer.login(&request, exporter))
+            .await
+            .map_err(|_| Failure::new(Code::Timeout, "authorization deadline"))??;
         let op = crate::audit::reference();
         let success = match decision {
-            Ok(accepted) if audit.admit(op, "authentication").await => {
-                audit.actor = Some(Arc::new((accepted.account.clone(), accepted.fingerprint)));
+            Some((grant, label)) if audit.admit(op, "authentication").await => {
+                audit.actor = Some(Arc::new((
+                    request.account.clone(),
+                    auth::ed25519_spki(&request.key).fingerprint(),
+                )));
                 audit.event(op, "authentication", "accepted", 0);
-                Some(accepted)
+                Some((
+                    KeyInfo {
+                        key: request.key,
+                        label,
+                    },
+                    request.account,
+                    grant,
+                ))
             }
             _ => {
                 failures += 1;
@@ -734,7 +721,7 @@ struct ChannelContext {
     codec: crate::channel_data::Codec,
     #[cfg(any(target_os = "linux", windows))]
     parser: crate::connection_worker::Parser,
-    rights: Rights,
+    rights: Grant,
     audit: crate::audit::Context,
     ordinary: Arc<tokio::sync::Semaphore>,
     forwarding: Option<Arc<crate::forwarding::runtime::State>>,
@@ -812,7 +799,13 @@ async fn open_channel(
             _ => None,
         };
         if let Some((right, event)) = gated
-            && !context.rights.permits(right)
+            && !match context.rights.permits(&connection, right).await {
+                Ok(allowed) => allowed,
+                Err(failure) => {
+                    connection.close(failure.code.varint(), b"");
+                    return;
+                }
+            }
         {
             context.audit.event(
                 crate::audit::reference(),
@@ -1082,7 +1075,7 @@ mod tests {
         async fn serve(
             _deadlines: Deadlines,
             account: &str,
-            shared: impl FnOnce(Authorizer) -> Shared,
+            shared: impl FnOnce(Service) -> Shared,
         ) -> Self {
             Self::serve_accounts(account, &[], shared).await
         }
@@ -1090,7 +1083,7 @@ mod tests {
         async fn serve_accounts(
             account: &str,
             others: &[&str],
-            shared: impl FnOnce(Authorizer) -> Shared,
+            shared: impl FnOnce(Service) -> Shared,
         ) -> Self {
             use std::sync::atomic::{AtomicUsize, Ordering};
             static SERVERS: AtomicUsize = AtomicUsize::new(0);
@@ -1113,7 +1106,7 @@ mod tests {
                 .map(str::to_owned)
                 .collect();
             let authorizer = Authorizer::new(dir.clone(), Box::new(Only(accounts)));
-            let shared = Arc::new(shared(authorizer));
+            let shared = Arc::new(shared(Service::test(authorizer)));
             tokio::spawn(async move {
                 while let Some(incoming) = server.accept().await {
                     tokio::spawn(connection(incoming, shared.clone()));
@@ -1291,6 +1284,28 @@ mod tests {
         for id in [7, 8, u64::MAX] {
             assert_eq!(request(&mut send, &mut recv, id).await, LIST_RESULT);
         }
+    }
+
+    #[tokio::test]
+    async fn authority_rechecks_the_connection_at_admission() {
+        let a = Peer::start(Deadlines::default()).await;
+        let b = Peer::connect(a.addr, a.server_key.clone(), a.user.clone(), &a.account).await;
+        let service = Service::test(Authorizer::new(
+            a.keys_dir.clone().unwrap(),
+            Box::new(Only(vec![a.account.clone()])),
+        ));
+        let binding = auth::exporter(&a.connection).unwrap();
+        let request = a.user.request(&binding, &a.account);
+        let (grant, _) = service.login(&request, binding).await.unwrap().unwrap();
+        assert!(grant.permits(&a.connection, Right::List).await.unwrap());
+        assert!(!grant.permits(&b.connection, Right::List).await.unwrap());
+        assert!(
+            service
+                .login(&request, auth::exporter(&b.connection).unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]

@@ -34,6 +34,7 @@ pub fn validate_label(label: &str) -> Result<String, &'static str> {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[repr(u8)]
 pub enum Right {
     Create,
     Attach,
@@ -55,6 +56,15 @@ const RIGHTS: &[(&str, Right)] = &[
     ("client-files", Right::ClientFiles),
     ("forward", Right::Forward),
 ];
+
+impl Right {
+    pub(crate) fn from_tag(tag: u8) -> Option<Self> {
+        RIGHTS
+            .iter()
+            .map(|(_, right)| *right)
+            .find(|right| *right as u8 == tag)
+    }
+}
 
 impl std::str::FromStr for Right {
     type Err = &'static str;
@@ -120,12 +130,23 @@ pub trait Accounts: Send + Sync {
 }
 
 /// Accounts of the system user database (`getpwnam`).
-pub struct SystemAccounts;
+pub struct SystemAccounts {
+    #[cfg(unix)]
+    deny_root: bool,
+}
+impl SystemAccounts {
+    pub fn new(_deny_root: bool) -> Self {
+        Self {
+            #[cfg(unix)]
+            deny_root: _deny_root,
+        }
+    }
+}
 
 impl Accounts for SystemAccounts {
     #[cfg(unix)]
     fn exists(&self, name: &str) -> bool {
-        matches!(nix::unistd::User::from_name(name), Ok(Some(user)) if !crate::audit::enabled() || !user.uid.is_root())
+        matches!(nix::unistd::User::from_name(name), Ok(Some(user)) if !self.deny_root || !user.uid.is_root())
     }
 
     /// Windows deliberately serves only its exact current process Account.

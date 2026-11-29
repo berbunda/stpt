@@ -1,6 +1,7 @@
 mod attachment;
 mod audit;
 mod auth;
+mod authorization_service;
 mod authorized;
 mod buffer;
 mod cbor;
@@ -73,6 +74,15 @@ use std::io::Write;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(authorization_service::ROLE))
+    {
+        return if authorization_service::run().is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     #[cfg(any(target_os = "linux", windows))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(connection_worker::ROLE))
     {

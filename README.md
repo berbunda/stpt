@@ -173,6 +173,8 @@ SHA256:mskzIR8pKPbyewk8I+WgXjvBQaQbFA9RwVO8MvQ0apc
 
 # Authenticated Connection workers
 
+The Server starts one authorization service before listening. It checks Account policy at login and decides whether the authenticated key permits a requested operation on that Connection. If the service exits, authenticated Connections close. Restart the Server to accept logins again.
+
 On Linux and Windows, each authenticated Connection has a separate process that parses control requests and Channel openings, decodes incoming Channel frames and encodes outgoing frames. The Server admits up to 128 such workers. If it cannot start an isolated worker, the Connection closes. Linux requires procfs, `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11 or later) and seccomp filter support. The filter supports little-endian x86-64 and AArch64. Windows uses restricted tokens, local named pipes and Job objects. [Server architecture](docs/ARCHITECTURE.md)
 
 # Windows Server

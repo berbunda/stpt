@@ -27,7 +27,7 @@ use crate::wire::{
 /// A terminal Channel stream with what the Server knows about its Connection.
 pub struct Channel {
     pub codec: crate::channel_data::Codec,
-    pub rights: crate::authorized::Rights,
+    pub rights: crate::authorization_service::Grant,
     pub audit: crate::audit::Context,
     #[cfg(target_os = "linux")]
     pub mount: bool,
@@ -99,7 +99,7 @@ pub async fn serve(
     } else {
         (crate::authorized::Right::Attach, "session.attach")
     };
-    if !channel.rights.permits(right) {
+    if !channel.rights.permits(&channel.connection, right).await? {
         channel
             .audit
             .event(operation, action, "refused", Code::ChannelRejected as u64);

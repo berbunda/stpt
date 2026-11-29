@@ -162,7 +162,7 @@ pub(super) async fn check() {
     let server = common::RunningServer::start(&["--config", &conf, "--listen", "127.0.0.1:0"]);
     let addr = ([127, 0, 0, 1], server.port).into();
     let endpoint = quic::client(addr).unwrap();
-    let login = || async {
+    let login = async |replay: Option<Message>| {
         let check = tls::ServerKeyCheck::new(tls::Expected {
             stored: None,
             fingerprint: Some(pin),
@@ -190,15 +190,18 @@ pub(super) async fn check() {
             exchange(&mut tx, &mut rx, hello).await.kind,
             wire::SERVER_HELLO
         );
+        if let Some(replay) = replay {
+            assert!(!auth::result_from_message(&exchange(&mut tx, &mut rx, replay).await).unwrap());
+        }
         let signed = user
             .request(&auth::exporter(&conn).unwrap(), &account)
             .to_message();
         assert!(auth::result_from_message(&exchange(&mut tx, &mut rx, signed).await).unwrap());
         (conn, tx, rx)
     };
-    let (a, mut ax, mut ar) = login().await;
+    let (a, mut ax, mut ar) = login(None).await;
     list(&mut ax, &mut ar, 17).await;
-    let (b, mut bx, mut br) = login().await;
+    let (b, mut bx, mut br) = login(None).await;
     tokio::join!(list(&mut ax, &mut ar, 81), list(&mut bx, &mut br, 19));
     let (flow_a, flow_b) = foreign_channels(&a, &b).await;
     let pids = loop {
@@ -227,9 +230,21 @@ pub(super) async fn check() {
             assert_eq!(server.worker_data_sizes(&event, *pid), expected);
         }
     }
+    let authorities = server.worker_pids("Authorization service ready");
+    let [authority] = authorities.as_slice() else {
+        panic!("expected one authorization service")
+    };
+    assert!(!pids.contains(authority));
+    assert_ne!(*authority, server.pid());
     #[cfg(windows)]
     for i in 0..2 {
-        windows_denials(pids[i], pids[1 - i], server.pid(), &dir.join("server_key"));
+        windows_denials(
+            pids[i],
+            pids[1 - i],
+            server.pid(),
+            *authority,
+            &dir.join("server_key"),
+        );
     }
     #[cfg(target_os = "linux")]
     {
@@ -246,8 +261,52 @@ pub(super) async fn check() {
                 }));
             }
         }
+    }
+    terminate(pids[0]);
+    assert!(
+        matches!(a.closed().await,quinn::ConnectionError::ApplicationClosed(c) if c.error_code==wire::Code::InternalError.varint())
+    );
+    list(&mut bx, &mut br, 81).await;
+    // Existing B retains its login policy. The same key on C now grants no rights.
+    std::fs::write(
+        &keys,
+        format!("allow=none {}\n", user.public_key().to_base64()),
+    )
+    .unwrap();
+    let replay = user
+        .request(&auth::exporter(&b).unwrap(), &account)
+        .to_message();
+    let (c, mut cx, mut cr) = login(Some(replay)).await;
+    let mut claimed = msg(wire::SESSION_LIST, vec![Value::Uint(81)]);
+    claimed
+        .body
+        .push((Value::Uint(90), Value::Uint(u16::MAX.into())));
+    let result = exchange(&mut cx, &mut cr, claimed).await;
+    assert_eq!(result.kind, wire::REQUEST_RESULT);
+    assert_eq!(result.field(0), Some(&Value::Uint(81)));
+    assert_eq!(
+        result.field(1),
+        Some(&Value::Uint(wire::Code::ChannelRejected as u64))
+    );
+    list(&mut bx, &mut br, 81).await;
+    denied_flow(&c, 0).await;
+    terminate(*authority);
+    for conn in [b, c] {
+        assert!(
+            matches!(conn.closed().await,quinn::ConnectionError::ApplicationClosed(c) if c.error_code==wire::Code::InternalError.varint())
+        );
+    }
+
+    println!(
+        "live Server: same Account, two worker PIDs, foreign flows denied both ways, own TCP targets reached, isolated worker loss, Connection-bound authorization, service loss closes both Connections"
+    );
+}
+
+fn terminate(pid: u32) {
+    #[cfg(target_os = "linux")]
+    {
         nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pids[0] as i32),
+            nix::unistd::Pid::from_raw(pid as i32),
             nix::sys::signal::Signal::SIGKILL,
         )
         .unwrap();
@@ -256,23 +315,15 @@ pub(super) async fn check() {
     unsafe {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::Threading::*;
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pids[0]);
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
         assert!(!h.is_null());
         let h = OwnedHandle::from_raw_handle(h);
         assert_ne!(TerminateProcess(h.as_raw_handle(), 1), 0);
     }
-    assert!(
-        matches!(a.closed().await,quinn::ConnectionError::ApplicationClosed(c) if c.error_code==wire::Code::InternalError.varint())
-    );
-    list(&mut bx, &mut br, 81).await;
-    b.close(0u32.into(), b"");
-    println!(
-        "live Server: same Account, two worker PIDs, foreign flows denied both ways, own TCP targets reached, isolated worker loss"
-    );
 }
 
 #[cfg(windows)]
-fn windows_denials(worker: u32, sibling: u32, server: u32, key: &Path) {
+fn windows_denials(worker: u32, sibling: u32, server: u32, authority: u32, key: &Path) {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::{Foundation::ERROR_ACCESS_DENIED, Security::*, System::Threading::*};
     // Exercise the exact primary token of the live worker on this synchronous test thread.
@@ -294,7 +345,7 @@ fn windows_denials(worker: u32, sibling: u32, server: u32, key: &Path) {
             }
         }
         let _revert = Revert;
-        for pid in [sibling, server] {
+        for pid in [sibling, server, authority] {
             for right in [PROCESS_DUP_HANDLE, PROCESS_VM_READ, 0x40000] {
                 let handle = OpenProcess(right, 0, pid);
                 assert!(

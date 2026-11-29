@@ -130,7 +130,7 @@ pub fn server_until_listening(args: &[&str]) -> Vec<String> {
 pub struct RunningServer {
     child: std::process::Child,
     pub port: u16,
-    /// Log lines after `listening`, collected while it runs.
+    /// Startup and runtime log lines, collected while the Server runs.
     log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
@@ -176,7 +176,7 @@ impl RunningServer {
             log.push(line);
         };
         // Keep reading, so the Server never blocks on a full pipe.
-        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::new(std::sync::Mutex::new(log));
         let collected = log.clone();
         std::thread::spawn(move || {
             for line in lines.map_while(Result::ok) {
