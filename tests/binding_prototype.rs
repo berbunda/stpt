@@ -12,6 +12,9 @@ mod cbor;
 mod file_protocol;
 #[path = "../src/identity.rs"]
 mod identity;
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "binding_isolation/mod.rs"]
+mod isolation;
 #[path = "../src/pki.rs"]
 mod pki;
 #[path = "../src/quic.rs"]
@@ -62,11 +65,17 @@ fn bytes(m: &Message, field: u64) -> Option<&[u8]> {
     }
 }
 
-#[derive(Debug)]
 struct Peer {
     child: Child,
-    input: ChildStdin,
-    output: ChildStdout,
+    input: Box<dyn io::Write + Send>,
+    output: Box<dyn io::Read + Send>,
+}
+impl std::fmt::Debug for Peer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Peer")
+            .field("pid", &self.child.id())
+            .finish()
+    }
 }
 impl Peer {
     fn start(role: &str, args: &[&str]) -> Self {
@@ -79,8 +88,8 @@ impl Peer {
             .spawn()
             .unwrap();
         Self {
-            input: child.stdin.take().unwrap(),
-            output: child.stdout.take().unwrap(),
+            input: Box::new(child.stdin.take().unwrap()),
+            output: Box::new(child.stdout.take().unwrap()),
             child,
         }
     }
@@ -109,7 +118,17 @@ fn certificate_verify_prefix() -> Vec<u8> {
     prefix
 }
 fn signer_process() {
-    let key = identity::ServerKey::generate();
+    let key = match std::env::args_os().nth(2) {
+        Some(path) => {
+            identity::ServerKey::load_or_create(
+                std::path::Path::new(&path),
+                identity::ServerAlgorithm::Ed25519,
+            )
+            .unwrap()
+            .0
+        }
+        None => identity::ServerKey::generate(),
+    };
     let signer = key
         .certified()
         .key
@@ -254,7 +273,9 @@ fn authority_process() {
                         return false;
                     }
                     b.principal = Some(request.account);
-                    exercise_worker(b);
+                    if std::env::args().nth(1).as_deref() == Some("authority") {
+                        exercise_worker(b);
+                    }
                     true
                 });
                 Value::Bool(accepted)
@@ -324,7 +345,20 @@ impl Registered {
 }
 
 async fn scenario() {
-    let mut signer = Peer::start("signer", &[]);
+    #[cfg(any(windows, target_os = "linux"))]
+    let isolated =
+        (std::env::args().nth(1).as_deref() == Some("os-scenario")).then(isolation::Fixture::new);
+    let signer_args = Vec::<&str>::new();
+    #[cfg(any(windows, target_os = "linux"))]
+    let key_path = isolated.as_ref().map(|f| f.key_path());
+    #[cfg(any(windows, target_os = "linux"))]
+    let signer_args = key_path
+        .as_ref()
+        .map(|path| vec![path.to_str().unwrap()])
+        .unwrap_or(signer_args);
+    let mut signer = Peer::start("signer", &signer_args);
+    #[cfg(any(windows, target_os = "linux"))]
+    let signer_pid = signer.child.id();
     let public = identity::PublicKey::from_spki(bytes(&signer.receive(), 0).unwrap());
     let key = CertifiedKey::new(
         vec![public.as_spki().to_vec().into()],
@@ -350,7 +384,14 @@ async fn scenario() {
     let addr = endpoint.local_addr().unwrap();
     let clients = quic::client(addr).unwrap();
     let user = auth::UserKey::generate();
-    let mut authority = Peer::start("authority", &[&user.public_key().to_base64()]);
+    let policy = user.public_key().to_base64();
+    #[cfg(any(windows, target_os = "linux"))]
+    let mut authority = match &isolated {
+        Some(fixture) => fixture.authority(&policy),
+        None => Peer::start("authority", &[&policy]),
+    };
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let mut authority = Peer::start("authority", &[&policy]);
     let connect = || async {
         let check = tls::ServerKeyCheck::new(tls::Expected {
             stored: Some(public.clone()),
@@ -383,6 +424,10 @@ async fn scenario() {
         )
         .await
     );
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(fixture) = &isolated {
+        fixture.verify([&a, &b], &mut authority, signer_pid);
+    }
 
     let old = a.server.remote_address();
     quic::rebind(&clients, addr).unwrap();
@@ -436,29 +481,41 @@ async fn scenario() {
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("signer") => signer_process(),
-        Some("authority") => authority_process(),
+        Some("authority" | "os-authority") => authority_process(),
         Some("worker") => worker_process(),
-        Some("scenario") => quic::runtime().unwrap().block_on(scenario()),
+        #[cfg(any(windows, target_os = "linux"))]
+        Some("os-worker") => isolation::worker(),
+        Some("scenario" | "os-scenario") => quic::runtime().unwrap().block_on(scenario()),
+        #[cfg(any(windows, target_os = "linux"))]
+        Some("os-isolation") => run_scenario("os-scenario"),
+        #[cfg(not(any(windows, target_os = "linux")))]
+        Some("os-isolation") => panic!("unsupported OS isolation test platform"),
         _ => {
-            // A process deadline also covers blocking pipe operations in the TLS callback.
-            let mut run = Command::new(std::env::current_exe().unwrap())
-                .arg("scenario")
-                .spawn()
-                .unwrap();
-            let start = Instant::now();
-            loop {
-                if let Some(exit) = run.try_wait().unwrap() {
-                    assert!(exit.success(), "scenario {exit}");
-                    break;
-                }
-                if start.elapsed() > Duration::from_secs(30) {
-                    run.kill().unwrap();
-                    run.wait().unwrap();
-                    panic!("binding prototype timed out");
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            println!("RJ001: cross-Connection refusal, live migration and worker IPC scope passed");
+            run_scenario("scenario");
+            #[cfg(windows)]
+            run_scenario("os-scenario");
         }
     }
+}
+
+fn run_scenario(role: &str) {
+    // A process deadline also covers blocking pipe operations in the TLS callback.
+    let mut run = Command::new(std::env::current_exe().unwrap())
+        .arg(role)
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    loop {
+        if let Some(exit) = run.try_wait().unwrap() {
+            assert!(exit.success(), "{role} {exit}");
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(30) {
+            run.kill().unwrap();
+            run.wait().unwrap();
+            panic!("{role} timed out");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    println!("RJ001: {role} passed");
 }
