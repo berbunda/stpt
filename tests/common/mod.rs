@@ -198,6 +198,18 @@ impl RunningServer {
             })
             .collect()
     }
+    pub fn worker_data_sizes(&self, event: &str, pid: u32) -> Vec<usize> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|line| {
+                let (_, rest) = line.split_once(event)?;
+                let (size, owner) = rest.split_once(" pid=")?;
+                (owner.trim().parse::<u32>().ok()? == pid).then(|| size.parse().unwrap())
+            })
+            .collect()
+    }
     pub fn pid(&self) -> u32 {
         self.child.id()
     }

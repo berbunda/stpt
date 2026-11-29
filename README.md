@@ -173,7 +173,7 @@ SHA256:mskzIR8pKPbyewk8I+WgXjvBQaQbFA9RwVO8MvQ0apc
 
 # Authenticated Connection workers
 
-On Linux and Windows, each authenticated Connection has a separate process that parses control requests and Channel openings. The Server admits up to 128 such workers. If it cannot start an isolated worker, the Connection closes. Linux requires procfs, `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11 or later) and seccomp filter support. The filter supports little-endian x86-64 and AArch64. Windows uses restricted tokens, local named pipes and Job objects. [Server architecture](docs/ARCHITECTURE.md)
+On Linux and Windows, each authenticated Connection has a separate process that parses control requests and Channel openings, decodes incoming Channel frames and encodes outgoing frames. The Server admits up to 128 such workers. If it cannot start an isolated worker, the Connection closes. Linux requires procfs, `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11 or later) and seccomp filter support. The filter supports little-endian x86-64 and AArch64. Windows uses restricted tokens, local named pipes and Job objects. [Server architecture](docs/ARCHITECTURE.md)
 
 # Windows Server
 Windows 11 runs terminal Sessions through ConPTY and commands through built-in Windows PowerShell (`-NoProfile`). The Account is the exact canonical name returned by `[Environment]::UserName` on the Server. It must match the Account in `ACCOUNT@HOST` and its authorized-keys filename. Domain aliases and other Accounts are refused; no password logon, S4U, Account switching or impersonation is performed. Account commands use the Server's current token, including its elevation state. Run it with the token you intend to grant the authorized keys.

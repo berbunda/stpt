@@ -102,6 +102,7 @@ pub async fn serve(
 }
 
 pub struct Service<'a> {
+    pub codec: crate::channel_data::Codec,
     pub audit: &'a crate::audit::Context,
     pub account: &'a str,
     pub max_size: u64,
@@ -167,12 +168,16 @@ async fn serve_inner(
         }
     };
     let _ = send.set_priority(BULK_PRIORITY);
+    let codec = service
+        .as_ref()
+        .map(|s| s.codec.clone())
+        .unwrap_or_default();
     let ready = Message::new(wire::FILES_READY, vec![]);
-    if let Err(error) = wire::write_message(&mut send, &ready, peer_limit).await {
+    if let Err(error) = codec.write(&mut send, &ready, peer_limit).await {
         return server_error(error, &mut send, &mut recv);
     }
     let next = tokio::select! {
-        message = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT) => message,
+        message = codec.read(&mut recv, DEFAULT_MESSAGE_LIMIT) => message,
         _ = send.stopped() => { abort(&mut send, &mut recv, Code::NoError); return Ok(()); }
     };
     match next {
@@ -317,7 +322,9 @@ async fn worker_relay(
             Ok((l, w)) => (Some(l), w),
             Err(status) => {
                 operation.lock().unwrap().finish("refused", status as u64);
-                wire::write_message(&mut send, &p::result(request.id, status, None), peer_limit)
+                service
+                    .codec
+                    .write(&mut send, &p::result(request.id, status, None), peer_limit)
                     .await
                     .map_err(|_| Failure::new(Code::InternalError, "resume refusal"))?;
                 let _ = send.finish();
@@ -368,7 +375,7 @@ async fn worker_relay(
                 .map_err(|_| StreamError::Reset(Code::InternalError.varint()))?;
             loop {
                 let Some(mut message) =
-                    wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT).await?
+                    service.codec.read(&mut recv, DEFAULT_MESSAGE_LIMIT).await?
                 else {
                     // FIN between frames interrupts an outstanding operation.
                     // Do not inject a private close command into DATA/receipt
@@ -468,7 +475,7 @@ async fn worker_relay(
                 {
                     l.token(token.clone());
                 }
-                wire::write_message(&mut send, &m, peer_limit).await?;
+                service.codec.write(&mut send, &m, peer_limit).await?;
                 let mut state = progress.lock().unwrap();
                 state.1 = tokio::time::Instant::now();
                 state.0 = exchange.lock().unwrap().active();

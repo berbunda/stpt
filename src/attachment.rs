@@ -20,12 +20,13 @@ use crate::cbor::Value;
 use crate::session::{AttachRequest, AttachmentInfo, Event, Session, Store};
 use crate::terminal::{self, Attached, Exit, Open, SessionId};
 use crate::wire::{
-    self, Code, DEFAULT_MESSAGE_LIMIT, Failure, Message, StreamError, TERMINAL_DATA, TERMINAL_EOF,
+    Code, DEFAULT_MESSAGE_LIMIT, Failure, Message, StreamError, TERMINAL_DATA, TERMINAL_EOF,
     TERMINAL_RESIZE, TERMINAL_SIGNAL,
 };
 
 /// A terminal Channel stream with what the Server knows about its Connection.
 pub struct Channel {
+    pub codec: crate::channel_data::Codec,
     pub rights: crate::authorized::Rights,
     pub audit: crate::audit::Context,
     #[cfg(target_os = "linux")]
@@ -180,6 +181,7 @@ async fn attach(
     store: &Arc<Store>,
 ) -> Result<(Arc<Session>, crate::session::Attachment), Failure> {
     let info = AttachmentInfo {
+        codec: channel.codec.clone(),
         audit: channel.audit.clone(),
         #[cfg(target_os = "linux")]
         mount: channel.mount,
@@ -275,6 +277,7 @@ async fn relay(
     attachment: crate::session::Attachment,
     store: &Store,
 ) -> Result<End, Stop> {
+    let codec = &channel.codec;
     let limit = channel.peer_limit;
     let send = &mut channel.send;
     let attached = Attached {
@@ -283,9 +286,11 @@ async fn relay(
         offset: attachment.offset,
         modes: attachment.modes.clone(),
     };
-    wire::write_message(send, &attached.to_message(), limit).await?;
+    codec.write(send, &attached.to_message(), limit).await?;
     for (kind, data) in &attachment.replay {
-        wire::write_message(send, &terminal::data(*kind, data), limit).await?;
+        codec
+            .write(send, &terminal::data(*kind, data), limit)
+            .await?;
     }
     if attachment.redraw {
         let session = session.clone();
@@ -293,14 +298,14 @@ async fn relay(
     }
     let ended = match attachment.exited {
         Some(exit) => {
-            wire::write_message(send, &exit.to_message(), limit).await?;
+            codec.write(send, &exit.to_message(), limit).await?;
             Ended::Exit(exit)
         }
         None => {
             let (mut events, mut end) = (attachment.events, attachment.end);
             let read_only = attachment.read_only;
-            let input = input(session, attachment.id, read_only, &mut channel.recv);
-            let output = output(send, &mut events, &mut end, limit);
+            let input = input(codec, session, attachment.id, read_only, &mut channel.recv);
+            let output = output(codec, send, &mut events, &mut end, limit);
             match first(input, output).await? {
                 None => {
                     let _ = channel.send.finish();
@@ -359,6 +364,7 @@ enum Ended {
 /// Sends the Session's output and finally its exit status, unless the Server ends
 /// the Attachment first.
 async fn output(
+    codec: &crate::channel_data::Codec,
     send: &mut SendStream,
     events: &mut mpsc::Receiver<Event>,
     end: &mut watch::Receiver<Option<Code>>,
@@ -368,10 +374,10 @@ async fn output(
         tokio::select! {
             event = events.recv() => match event {
                 Some(Event::Output((kind, data))) => {
-                    wire::write_message(send, &terminal::data(kind, &data), limit).await?;
+                    codec.write(send, &terminal::data(kind, &data), limit).await?;
                 }
                 Some(Event::Exit(exit)) => {
-                    wire::write_message(send, &exit.to_message(), limit).await?;
+                    codec.write(send, &exit.to_message(), limit).await?;
                     return Ok(Ended::Exit(exit));
                 }
                 // The Session dropped this Attachment; its reason follows on `end`.
@@ -390,6 +396,7 @@ async fn output(
 
 /// Input of the Client until its FIN (§14.7–§14.9, §15.9).
 async fn input(
+    codec: &crate::channel_data::Codec,
     session: &Session,
     id: u64,
     read_only: bool,
@@ -397,7 +404,7 @@ async fn input(
 ) -> Result<(), Stop> {
     let pty = session.pty();
     let mut eof = false;
-    while let Some(message) = wire::read_message(recv, DEFAULT_MESSAGE_LIMIT).await? {
+    while let Some(message) = codec.read(recv, DEFAULT_MESSAGE_LIMIT).await? {
         let violation =
             |reason: &str| -> Result<(), Stop> { Err(Failure::violation(reason).into()) };
         if read_only

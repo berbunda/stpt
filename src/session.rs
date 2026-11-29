@@ -355,6 +355,7 @@ pub enum Event {
 /// Who is attached, for the Session list (§15.10).
 #[derive(Debug, Clone)]
 pub struct AttachmentInfo {
+    pub codec: crate::channel_data::Codec,
     pub audit: crate::audit::Context,
     #[cfg(target_os = "linux")]
     pub mount: bool,

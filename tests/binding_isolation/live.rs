@@ -57,7 +57,8 @@ async fn own_flow(
     id: u64,
     listener: &tokio::net::TcpListener,
     marker: u8,
-) {
+) -> (Vec<usize>, Vec<usize>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (mut tx, mut rx) = flow(conn, id).await;
     let connected = wire::read_message(&mut rx, wire::DEFAULT_MESSAGE_LIMIT)
         .await
@@ -68,19 +69,54 @@ async fn own_flow(
         (0x4021, Some(&Value::Uint(0)))
     );
     let (mut target, _) = listener.accept().await.unwrap();
-    wire::write_message(
-        &mut tx,
-        &msg(0x4022, vec![Value::Bytes(vec![marker])]),
-        wire::DEFAULT_MESSAGE_LIMIT,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        tokio::io::AsyncReadExt::read_u8(&mut target).await.unwrap(),
-        marker
+    let mut inbound = Vec::new();
+    let mut outbound = Vec::new();
+    for sequence in 0..3u8 {
+        let bytes = vec![marker ^ sequence; usize::from(marker) * 11 + usize::from(sequence)];
+        wire::write_message(
+            &mut tx,
+            &msg(0x4022, vec![Value::Bytes(bytes.clone())]),
+            wire::DEFAULT_MESSAGE_LIMIT,
+        )
+        .await
+        .unwrap();
+        let mut received = vec![0; bytes.len()];
+        target.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, bytes);
+        inbound.push(bytes.len());
+
+        let response = vec![!marker ^ sequence; bytes.len() + 37];
+        target.write_all(&response).await.unwrap();
+        let mut received = Vec::new();
+        while received.len() < response.len() {
+            let m = wire::read_message(&mut rx, wire::DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(m.kind, 0x4022);
+            let Some(Value::Bytes(chunk)) = m.field(0) else {
+                panic!("missing flow data")
+            };
+            assert!(!chunk.is_empty());
+            received.extend_from_slice(chunk);
+            outbound.push(chunk.len());
+        }
+        assert_eq!(received, response);
+    }
+    tx.finish().unwrap();
+    assert_eq!(target.read(&mut [0]).await.unwrap(), 0);
+    target.shutdown().await.unwrap();
+    assert!(
+        wire::read_message(&mut rx, wire::DEFAULT_MESSAGE_LIMIT)
+            .await
+            .unwrap()
+            .is_none()
     );
+    (inbound, outbound)
 }
-async fn foreign_channels(a: &quinn::Connection, b: &quinn::Connection) {
+type FlowSizes = (Vec<usize>, Vec<usize>);
+
+async fn foreign_channels(a: &quinn::Connection, b: &quinn::Connection) -> (FlowSizes, FlowSizes) {
     let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rule_a = rule(a, first.local_addr().unwrap().port()).await;
@@ -95,7 +131,7 @@ async fn foreign_channels(a: &quinn::Connection, b: &quinn::Connection) {
     tokio::join!(
         own_flow(a, id_a, &first, 0xa1),
         own_flow(b, id_b, &second, 0xb2)
-    );
+    )
 }
 pub(super) async fn check() {
     #[cfg(windows)]
@@ -164,7 +200,7 @@ pub(super) async fn check() {
     list(&mut ax, &mut ar, 17).await;
     let (b, mut bx, mut br) = login().await;
     tokio::join!(list(&mut ax, &mut ar, 81), list(&mut bx, &mut br, 19));
-    foreign_channels(&a, &b).await;
+    let (flow_a, flow_b) = foreign_channels(&a, &b).await;
     let pids = loop {
         let pids = server.worker_pids("Connection worker ready");
         if pids.len() >= 2 {
@@ -182,6 +218,15 @@ pub(super) async fn check() {
     }
     assert_eq!(opens.iter().filter(|&&pid| pid == pids[0]).count(), 3);
     assert_eq!(opens.iter().filter(|&&pid| pid == pids[1]).count(), 4);
+    for (pid, (incoming, outgoing)) in pids.iter().zip([flow_a, flow_b]) {
+        for (direction, expected) in [("decode", incoming), ("encode", outgoing)] {
+            let event =
+                format!("Connection worker processed Channel data direction=\"{direction}\" size=");
+            // Log collection runs independently of QUIC. Wait for the last completed frame.
+            assert!(server.wait_for_log(&format!("{event}{} pid={pid}", expected.last().unwrap())));
+            assert_eq!(server.worker_data_sizes(&event, *pid), expected);
+        }
+    }
     #[cfg(windows)]
     for i in 0..2 {
         windows_denials(pids[i], pids[1 - i], server.pid(), &dir.join("server_key"));

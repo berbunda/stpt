@@ -481,7 +481,12 @@ async fn serve_connection(
     connection
         .set_max_concurrent_bi_streams(VarInt::from_u32(1 + MAX_CHANNELS + forwarding_streams));
     let rights = accepted.rights;
+    let codec = crate::channel_data::Codec {
+        #[cfg(any(target_os = "linux", windows))]
+        worker: Some(parser.clone()),
+    };
     let context = ChannelContext {
+        codec: codec.clone(),
         #[cfg(any(target_os = "linux", windows))]
         parser: parser.clone(),
         rights,
@@ -503,7 +508,9 @@ async fn serve_connection(
                 ),
                 shared.forward_budget.clone(),
             );
-            Arc::get_mut(&mut state).unwrap().audit = audit.clone();
+            let settings = Arc::get_mut(&mut state).unwrap();
+            settings.audit = audit.clone();
+            settings.codec = codec.clone();
             state
         }),
         #[cfg(target_os = "linux")]
@@ -724,6 +731,7 @@ async fn authenticate(
 /// What the Channels of an Authenticated Connection need to know.
 #[derive(Clone)]
 struct ChannelContext {
+    codec: crate::channel_data::Codec,
     #[cfg(any(target_os = "linux", windows))]
     parser: crate::connection_worker::Parser,
     rights: Rights,
@@ -859,6 +867,7 @@ async fn open_channel(
                         context.peer_limit,
                         budget,
                         crate::files::Service {
+                            codec: context.codec,
                             audit: &context.audit,
                             account: &context.account,
                             max_size: context.max_file_size,
@@ -877,6 +886,7 @@ async fn open_channel(
             },
             Opening::Terminal(open) => {
                 let channel = crate::attachment::Channel {
+                    codec: context.codec,
                     rights: context.rights,
                     audit: context.audit,
                     #[cfg(target_os = "linux")]

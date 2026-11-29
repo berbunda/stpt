@@ -79,6 +79,7 @@ pub fn dispatch(
             })
             .await?;
             let mut c = Channel::new(&info.connection, streams, info.peer_limit);
+            c.codec = info.codec.clone();
             c.audit = Some(op);
             c.timers.progress = info.progress;
             let r = async {
@@ -298,6 +299,7 @@ mod tests {
             q.client.set_max_concurrent_bi_streams(1u32.into());
             let slots = Arc::new(tokio::sync::Semaphore::new(1));
             let info = AttachmentInfo {
+                codec: Default::default(),
                 audit: Default::default(),
                 mount: true,
                 reverse: Some(slots.clone()),

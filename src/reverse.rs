@@ -30,7 +30,7 @@ const PENDING: u64 = 0x4010;
 const APPROVED: u64 = 0x4011;
 const START: u64 = 0x4012;
 const READY: u64 = 0x4013;
-const DATA: u64 = 0x4014;
+pub(crate) const DATA: u64 = 0x4014;
 const END: u64 = 0x4015;
 const RESULT: u64 = 0x4016;
 const DENIED: u64 = 0x4017;
@@ -93,6 +93,7 @@ impl Default for Timers {
     }
 }
 struct Channel {
+    codec: crate::channel_data::Codec,
     audit: Option<crate::audit::Operation>,
     timers: Timers,
     max_size: u64,
@@ -113,6 +114,7 @@ impl Drop for Channel {
 impl Channel {
     fn new(conn: &Connection, pair: (SendStream, RecvStream), limit: u64) -> Self {
         Self {
+            codec: Default::default(),
             max_size: p::DEFAULT_MAX_SIZE,
             audit: None,
             timers: Timers::default(),
@@ -125,7 +127,8 @@ impl Channel {
     }
     async fn send(&mut self, m: Message) -> R<()> {
         deadline(self.timers.progress, async {
-            wire::write_message(&mut self.tx, &m, self.limit)
+            self.codec
+                .write(&mut self.tx, &m, self.limit)
                 .await
                 .map_err(stream)
         })
@@ -133,7 +136,8 @@ impl Channel {
     }
     async fn next(&mut self, d: Duration) -> R<Message> {
         deadline(d, async {
-            wire::read_message(&mut self.rx, wire::DEFAULT_MESSAGE_LIMIT)
+            self.codec
+                .read(&mut self.rx, wire::DEFAULT_MESSAGE_LIMIT)
                 .await
                 .map_err(stream)?
                 .ok_or_else(interrupted)
@@ -152,7 +156,9 @@ impl Channel {
     }
     async fn eof(&mut self) -> R<()> {
         deadline(self.timers.progress, async {
-            match wire::read_message(&mut self.rx, wire::DEFAULT_MESSAGE_LIMIT)
+            match self
+                .codec
+                .read(&mut self.rx, wire::DEFAULT_MESSAGE_LIMIT)
                 .await
                 .map_err(stream)?
             {
@@ -187,7 +193,8 @@ impl Channel {
         before_end(
             &mut self.rx,
             deadline(self.timers.progress, async {
-                wire::write_message(&mut self.tx, &frame, self.limit)
+                self.codec
+                    .write(&mut self.tx, &frame, self.limit)
                     .await
                     .map_err(stream)
             }),
@@ -616,6 +623,7 @@ pub fn dispatch(
             })
             .await?;
             let mut c = Channel::new(&info.connection, streams, info.peer_limit);
+            c.codec = info.codec.clone();
             c.audit = Some(op);
             c.timers.open = opening.saturating_duration_since(tokio::time::Instant::now());
             c.max_size = info.max_size;

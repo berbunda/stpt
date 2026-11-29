@@ -237,14 +237,26 @@ pub async fn read_message(
     recv: &mut RecvStream,
     limit: u64,
 ) -> Result<Option<Message>, StreamError> {
-    let mut first = [0u8; 1];
-    match recv.read_exact(&mut first).await {
-        Ok(()) => {}
-        Err(ReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    read_started_message(recv, limit, first[0]).await.map(Some)
+    read_payload(recv, limit)
+        .await?
+        .as_deref()
+        .map(Message::decode)
+        .transpose()
+        .map_err(Into::into)
 }
+
+pub async fn read_payload(
+    recv: &mut RecvStream,
+    limit: u64,
+) -> Result<Option<Vec<u8>>, StreamError> {
+    let mut first = [0];
+    match recv.read_exact(&mut first).await {
+        Ok(()) => read_started_payload(recv, limit, first[0]).await.map(Some),
+        Err(ReadExactError::FinishedEarly(0)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+#[cfg(target_os = "linux")]
 pub async fn read_started_message(
     recv: &mut RecvStream,
     limit: u64,
@@ -287,7 +299,14 @@ pub async fn write_message(
     message: &Message,
     limit: u64,
 ) -> Result<(), StreamError> {
-    let payload = message.encode();
+    write_payload(send, &message.encode(), limit).await
+}
+
+pub async fn write_payload(
+    send: &mut SendStream,
+    payload: &[u8],
+    limit: u64,
+) -> Result<(), StreamError> {
     if payload.len() as u64 > limit {
         return Err(Failure::new(
             Code::InternalError,
@@ -298,7 +317,7 @@ pub async fn write_message(
         )
         .into());
     }
-    send.write_all(&frame(&payload)).await?;
+    send.write_all(&frame(payload)).await?;
     Ok(())
 }
 

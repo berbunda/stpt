@@ -1,4 +1,4 @@
-//! One private parser for authenticated control requests and Channel openings per Connection. The transport selects the pipe;
+//! One private worker for authenticated control and Channel traffic per Connection. The transport selects the pipe;
 //! the worker reply has no field for an Account, Connection or permission set.
 use crate::wire::{self, Code, Failure, Message, StreamError};
 use std::{
@@ -85,6 +85,25 @@ impl Worker {
                                 "Connection worker parsed CHANNEL_OPEN"
                             );
                         }
+                        let record = match job.operation {
+                            Operation::Decode => Some(("decode", bytes.as_slice())),
+                            Operation::Encode => Some(("encode", job.payload.as_slice())),
+                            _ => None,
+                        };
+                        if tracing::enabled!(tracing::Level::TRACE)
+                            && let Some((direction, record)) = record
+                            && let Some((header, rest)) = record.split_first_chunk::<4>()
+                            && let Some(size) =
+                                rest.len().checked_sub(u32::from_be_bytes(*header) as usize)
+                            && size > 0
+                        {
+                            tracing::trace!(
+                                direction,
+                                size,
+                                pid = self.child.id(),
+                                "Connection worker processed Channel data"
+                            );
+                        }
                         let _ = job.answer.send(bytes);
                     }
                     _ => break,
@@ -115,12 +134,19 @@ impl Worker {
 pub(crate) enum Operation {
     Control = 1,
     ChannelOpen = 2,
+    Decode = 3,
+    Encode = 4,
 }
 impl Operation {
+    fn input_limit(self) -> usize {
+        wire::DEFAULT_MESSAGE_LIMIT as usize + if matches!(self, Self::Encode) { 4 } else { 0 }
+    }
+
     fn limit(self) -> usize {
         match self {
             Self::Control => MAX_REPLY,
-            Self::ChannelOpen => wire::DEFAULT_MESSAGE_LIMIT as usize,
+            Self::ChannelOpen | Self::Encode => wire::DEFAULT_MESSAGE_LIMIT as usize,
+            Self::Decode => wire::DEFAULT_MESSAGE_LIMIT as usize + 4,
         }
     }
 }
@@ -129,7 +155,7 @@ struct Job {
     payload: Vec<u8>,
     answer: tokio::sync::oneshot::Sender<Vec<u8>>,
 }
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct Parser(tokio::sync::mpsc::Sender<Job>);
 impl Parser {
     pub(crate) async fn read(
@@ -137,14 +163,22 @@ impl Parser {
         recv: &mut quinn::RecvStream,
         operation: Operation,
     ) -> Result<Option<Message>, StreamError> {
-        let mut first = [0];
-        match recv.read_exact(&mut first).await {
-            Ok(()) => {}
-            Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let Some(payload) = wire::read_payload(recv, wire::DEFAULT_MESSAGE_LIMIT).await? else {
+            return Ok(None);
+        };
+        Ok(Some(Message::decode(
+            &self.request(operation, payload).await?,
+        )?))
+    }
+
+    pub(crate) async fn request(
+        &self,
+        operation: Operation,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, Failure> {
+        if payload.len() > operation.input_limit() {
+            return Err(internal("oversize IPC request"));
         }
-        let payload =
-            wire::read_started_payload(recv, wire::DEFAULT_MESSAGE_LIMIT, first[0]).await?;
         let (answer, reply) = tokio::sync::oneshot::channel();
         self.0
             .send(Job {
@@ -156,9 +190,11 @@ impl Parser {
             .map_err(|_| internal("worker exited"))?;
         let bytes = reply.await.map_err(internal)?;
         if bytes.is_empty() {
-            return Err(Failure::violation("invalid frame from authenticated Client").into());
+            return Err(Failure::violation(
+                "invalid frame from authenticated Client",
+            ));
         }
-        Ok(Some(Message::decode(&bytes)?))
+        Ok(bytes)
     }
 }
 pub(crate) fn run() -> io::Result<()> {
@@ -185,23 +221,29 @@ fn parse(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
         let operation = match tag[0] {
             1 => Operation::Control,
             2 => Operation::ChannelOpen,
+            3 => Operation::Decode,
+            4 => Operation::Encode,
             _ => return Err(io::ErrorKind::InvalidData.into()),
         };
         let mut header = [0; 4];
         input.read_exact(&mut header)?;
         let len = u32::from_be_bytes(header);
-        if len == 0 || u64::from(len) > wire::DEFAULT_MESSAGE_LIMIT {
+        if len == 0 || len as usize > operation.input_limit() {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut payload = vec![0; len as usize];
         input.read_exact(&mut payload)?;
-        let reply = Message::decode(&payload)
-            .map(|m| match operation {
-                Operation::Control => canonical_request(m),
-                Operation::ChannelOpen => crate::channel_open::Opening::parse(&m).into_reply(),
-            })
-            .map(|m| m.encode())
-            .unwrap_or_default();
+        let reply = match operation {
+            Operation::Encode => crate::channel_data::unpack(&payload).map(|m| m.encode()),
+            Operation::Decode => crate::channel_data::decode_record(&payload),
+            Operation::Control => Message::decode(&payload).map(|m| canonical_request(m).encode()),
+            Operation::ChannelOpen => Message::decode(&payload).map(|m| {
+                crate::channel_open::Opening::parse(&m)
+                    .into_reply()
+                    .encode()
+            }),
+        }
+        .unwrap_or_default();
         if reply.len() > operation.limit() {
             return Err(io::ErrorKind::InvalidData.into());
         }

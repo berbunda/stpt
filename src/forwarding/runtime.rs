@@ -236,6 +236,7 @@ impl Drop for Guard {
     }
 }
 pub struct State {
+    pub codec: crate::channel_data::Codec,
     pub audit: crate::audit::Context,
     pub connection: quinn::Connection,
     pub limit: u64,
@@ -260,6 +261,7 @@ impl State {
         let account_budget = global.account(account.as_deref().unwrap_or("client"));
         Arc::new(Self {
             connection,
+            codec: Default::default(),
             audit: Default::default(),
             limit,
             budget: Budget::new(selection.rules, selection.flows),
@@ -383,7 +385,7 @@ impl State {
         recv: &mut quinn::RecvStream,
     ) -> Result<()> {
         tokio::select! {
-            m=wire::read_message(recv,DEFAULT_MESSAGE_LIMIT)=>match m?{None=>{let _=send.finish();Ok(())},Some(_)=>Err(bad("message after FORWARD_READY").into())},
+            m=self.codec.read(recv,DEFAULT_MESSAGE_LIMIT)=>match m?{None=>{let _=send.finish();Ok(())},Some(_)=>Err(bad("message after FORWARD_READY").into())},
             _=send.stopped()=>Ok(()),
             _=self.connection.closed()=>Ok(()),
         }
@@ -460,7 +462,7 @@ impl State {
                 tokio::select! {biased;
                     _=send.stopped()=>return Ok(()),
                     m=recv.read(&mut input)=>{match m.map_err(StreamError::from)?{None=>{let _=send.finish();return Ok(())},Some(_)=>return Err(bad("Client sent rule bytes before READY").into())}},
-                    r=timeout_at(deadline,wire::write_message(send,&reply,self.limit))=>{r.map_err(|_|Error::Timeout)??;}
+                    r=timeout_at(deadline,self.codec.write(send,&reply,self.limit))=>{r.map_err(|_|Error::Timeout)??;}
                 }
 
                 send.finish().map_err(|_| Error::Status(Status::Failed))?;
@@ -475,7 +477,7 @@ impl State {
         tokio::select! {biased;
             _=send.stopped()=>return Ok(()),
             m=recv.read(&mut input)=>{match m.map_err(StreamError::from)?{None=>{let _=send.finish();return Ok(())},Some(_)=>return Err(bad("Client sent rule bytes before READY").into())}},
-            r=timeout_at(deadline,wire::write_message(send,&reply,self.limit))=>{r.map_err(|_|Error::Timeout)??;}
+            r=timeout_at(deadline,self.codec.write(send,&reply,self.limit))=>{r.map_err(|_|Error::Timeout)??;}
         }
 
         guard.live.phase.send_replace(Phase::Active);
@@ -588,14 +590,14 @@ impl State {
             _=revoked(live.phase.subscribe())=>return Err(Status::Denied.into()),
             _=send.stopped()=>return Err(Status::Failed.into()),
             e=premature(recv)=>return Err(e),
-            r=timeout_at(deadline,wire::write_message(send,&reply,self.limit))=>{r.map_err(|_|Error::Timeout)??;}
+            r=timeout_at(deadline,self.codec.write(send,&reply,self.limit))=>{r.map_err(|_|Error::Timeout)??;}
         }
         let Some(socket) = socket else {
             send.finish().map_err(|_| Error::Status(Status::Failed))?;
             return tokio::select! {biased;
                 _=revoked(live.phase.subscribe())=>Err(Status::Denied.into()),
                 _=send.stopped()=>Err(Status::Failed.into()),
-                r=timeout(self.timers.open,next_frame(recv,self.timers.progress))=>match r.map_err(|_|Error::Timeout)??{None=>Ok(()),Some(_)=>Err(bad("DATA after failed CONNECTED").into())}
+                r=timeout(self.timers.open,next_frame(&self.codec, recv,self.timers.progress))=>match r.map_err(|_|Error::Timeout)??{None=>Ok(()),Some(_)=>Err(bad("DATA after failed CONNECTED").into())}
             };
         };
         let result = self.relay(socket, send, recv, &live).await;
@@ -638,8 +640,10 @@ impl State {
             if !self.selection.modes.contains(&rule.mode) {
                 return Err(Status::Unsupported.into());
             }
-            wire::write_message(&mut send, &wire_rule.message(), self.limit).await?;
-            let m = next_frame(&mut recv, self.timers.progress)
+            self.codec
+                .write(&mut send, &wire_rule.message(), self.limit)
+                .await?;
+            let m = next_frame(&self.codec, &mut recv, self.timers.progress)
                 .await?
                 .ok_or(Status::Failed)?;
             let (s, bound) = outcome(&m, READY, rule.mode == 2)?;
@@ -782,8 +786,10 @@ impl State {
                 if let Some(t) = &target {
                     f.push((2, t.value()))
                 }
-                wire::write_message(send, &Message::new(wire::CHANNEL_OPEN, f), self.limit).await?;
-                let m = next_frame(recv, self.timers.progress)
+                self.codec
+                    .write(send, &Message::new(wire::CHANNEL_OPEN, f), self.limit)
+                    .await?;
+                let m = next_frame(&self.codec, recv, self.timers.progress)
                     .await?
                     .ok_or(Status::Failed)?;
                 outcome(&m, CONNECTED, true).map_err(Error::from)
@@ -806,7 +812,7 @@ impl State {
                         let _ = streams.send.finish();
                         match timeout(
                             self.timers.open,
-                            wire::read_message(&mut streams.recv, DEFAULT_MESSAGE_LIMIT),
+                            self.codec.read(&mut streams.recv, DEFAULT_MESSAGE_LIMIT),
                         )
                         .await
                         .map_err(|_| Error::Timeout)??
@@ -868,6 +874,7 @@ impl State {
                     break;
                 }
                 progress_write(
+                    &self.codec,
                     send,
                     &Message::new(DATA, vec![(0, Value::Bytes(b[..n].to_vec()))]),
                     self.limit,
@@ -880,7 +887,7 @@ impl State {
         };
         let download = async {
             loop {
-                let m = next_frame(recv, self.timers.progress).await?;
+                let m = next_frame(&self.codec, recv, self.timers.progress).await?;
                 if !live.active() {
                     return Err(Status::Denied.into());
                 }
@@ -974,6 +981,7 @@ async fn revoked(mut p: watch::Receiver<Phase>) {
     }
 }
 async fn next_frame(
+    codec: &crate::channel_data::Codec,
     recv: &mut quinn::RecvStream,
     progress: std::time::Duration,
 ) -> Result<Option<Message>> {
@@ -999,7 +1007,7 @@ async fn next_frame(
     }
     let mut payload = vec![0; len as usize];
     read_progress(recv, &mut payload, progress).await?;
-    Ok(Some(Message::decode(&payload)?))
+    Ok(Some(codec.decode(payload).await?))
 }
 async fn read_progress(
     recv: &mut quinn::RecvStream,
@@ -1017,13 +1025,14 @@ async fn read_progress(
     Ok(())
 }
 async fn progress_write(
+    codec: &crate::channel_data::Codec,
     send: &mut quinn::SendStream,
     m: &Message,
     limit: u64,
     progress: std::time::Duration,
     live: &Live,
 ) -> Result<()> {
-    let payload = m.encode();
+    let payload = codec.encode(m).await?;
     if payload.len() as u64 > limit {
         return Err(Status::Failed.into());
     }

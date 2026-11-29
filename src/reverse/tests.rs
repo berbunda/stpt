@@ -174,6 +174,7 @@ async fn loss_case(loss: Loss) {
     q.client.set_max_concurrent_bi_streams(1u32.into());
     let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
     let info = AttachmentInfo {
+        codec: Default::default(),
         audit: Default::default(),
         #[cfg(target_os = "linux")]
         mount: false,

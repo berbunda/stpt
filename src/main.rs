@@ -4,6 +4,7 @@ mod auth;
 mod authorized;
 mod buffer;
 mod cbor;
+mod channel_data;
 mod channel_open;
 mod cli;
 mod client;
