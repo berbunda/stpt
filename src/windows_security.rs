@@ -274,10 +274,7 @@ pub fn create_private(path: &Path) -> io::Result<std::fs::File> {
         OwnedHandle::from_raw_handle(raw)
     }))
 }
-/// Atomically create private Client state, or validate an existing object.
-/// An inherited DACL followed by a later restriction can leave an already-open
-/// reader with access, so the descriptor must participate in CreateFileW.
-fn state_descriptor(inherit: bool) -> io::Result<Local> {
+pub(crate) fn current_sid_text() -> io::Result<String> {
     let own = current_sid()?;
     let mut owner = std::ptr::null_mut();
     if unsafe { ConvertSidToStringSidW(own.as_ptr() as _, &mut owner) } == 0 {
@@ -292,6 +289,13 @@ fn state_descriptor(inherit: bool) -> io::Result<Local> {
     }
     let owner = String::from_utf16(unsafe { std::slice::from_raw_parts(owner, length) })
         .map_err(|_| io::Error::other("invalid owner SID text"))?;
+    Ok(owner)
+}
+/// Atomically create private Client state, or validate an existing object.
+/// An inherited DACL followed by a later restriction can leave an already-open
+/// reader with access, so the descriptor must participate in CreateFileW.
+fn state_descriptor(inherit: bool) -> io::Result<Local> {
+    let owner = current_sid_text()?;
     let grants = if inherit {
         "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)"
     } else {

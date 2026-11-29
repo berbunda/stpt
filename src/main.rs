@@ -8,6 +8,8 @@ mod cli;
 mod client;
 mod commands;
 mod config;
+#[cfg(any(target_os = "linux", windows))]
+mod connection_worker;
 mod consent;
 mod console;
 mod control;
@@ -69,6 +71,15 @@ use std::io::Write;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    #[cfg(any(target_os = "linux", windows))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(connection_worker::ROLE))
+    {
+        return if connection_worker::run().is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     #[cfg(unix)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__stpt-network-worker"))
     {

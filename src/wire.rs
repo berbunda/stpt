@@ -250,6 +250,16 @@ pub async fn read_started_message(
     limit: u64,
     first: u8,
 ) -> Result<Message, StreamError> {
+    Ok(Message::decode(
+        &read_started_payload(recv, limit, first).await?,
+    )?)
+}
+
+pub async fn read_started_payload(
+    recv: &mut RecvStream,
+    limit: u64,
+    first: u8,
+) -> Result<Vec<u8>, StreamError> {
     let first = [first];
     let mut length = [0u8; 8];
     let size = varint_size(first[0]);
@@ -268,7 +278,7 @@ pub async fn read_started_message(
     }
     let mut payload = vec![0u8; length as usize];
     recv.read_exact(&mut payload).await?;
-    Ok(Message::decode(&payload)?)
+    Ok(payload)
 }
 
 /// Writes `message` as one frame; `limit` is the peer's message size limit.

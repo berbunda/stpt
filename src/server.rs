@@ -461,6 +461,11 @@ async fn serve_connection(
         audit,
     )
     .await?;
+    #[cfg(any(target_os = "linux", windows))]
+    let mut worker = crate::connection_worker::Worker::start()
+        .await
+        .inspect_err(|e| tracing::warn!(reason=%e,"Connection worker admission failed"))?;
+    wire::write_message(&mut send, &auth::result_message(true), peer_limit).await?;
     tracing::info!(
         remote = %connection.remote_address(),
         account = ?accepted.account,
@@ -552,6 +557,9 @@ async fn serve_connection(
     });
     let history_selected = crate::history::selected(&answer.capabilities);
     loop {
+        #[cfg(any(target_os = "linux", windows))]
+        let message = worker.read(&mut recv).await?;
+        #[cfg(not(any(target_os = "linux", windows)))]
         let message = read_control(&mut recv).await?;
         let check =
             control::check(message.kind, Sender::Client, State::Authenticated).and_then(|()| {
@@ -694,11 +702,15 @@ async fn authenticate(
                 None
             }
         };
-        let result = auth::result_message(success.is_some());
-        wire::write_message(control.send, &result, control.peer_limit).await?;
         if let Some(accepted) = success {
             return Ok(accepted);
         }
+        wire::write_message(
+            control.send,
+            &auth::result_message(false),
+            control.peer_limit,
+        )
+        .await?;
     }
 }
 

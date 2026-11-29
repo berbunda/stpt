@@ -8,6 +8,8 @@
 mod auth;
 #[path = "../src/cbor.rs"]
 mod cbor;
+#[cfg(any(windows, target_os = "linux"))]
+mod common;
 #[path = "../src/file_protocol.rs"]
 mod file_protocol;
 #[path = "../src/identity.rs"]
@@ -15,6 +17,9 @@ mod identity;
 #[cfg(any(windows, target_os = "linux"))]
 #[path = "binding_isolation/mod.rs"]
 mod isolation;
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "binding_isolation/live.rs"]
+mod live;
 #[path = "../src/pki.rs"]
 mod pki;
 #[path = "../src/quic.rs"]
@@ -22,8 +27,7 @@ mod quic;
 #[path = "../src/tls.rs"]
 mod tls;
 #[cfg(windows)]
-#[path = "../src/windows_security.rs"]
-mod windows_security;
+use common::windows_security;
 #[path = "../src/wire.rs"]
 mod wire;
 mod hello {
@@ -490,7 +494,15 @@ fn main() {
         Some("os-isolation") => run_scenario("os-scenario"),
         #[cfg(not(any(windows, target_os = "linux")))]
         Some("os-isolation") => panic!("unsupported OS isolation test platform"),
+        #[cfg(any(windows, target_os = "linux"))]
+        Some("server-isolation") => quic::runtime().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), live::check())
+                .await
+                .unwrap()
+        }),
         _ => {
+            #[cfg(any(windows, target_os = "linux"))]
+            run_scenario("server-isolation");
             run_scenario("scenario");
             #[cfg(windows)]
             run_scenario("os-scenario");

@@ -125,13 +125,13 @@ pub enum Io {
     Pty { slave: Arc<Console>, term: String },
     Pipes,
 }
-struct Job(OwnedHandle);
+pub(super) struct Job(pub(super) OwnedHandle);
 fn registry() -> &'static Mutex<BTreeMap<u32, Weak<Job>>> {
     static JOBS: OnceLock<Mutex<BTreeMap<u32, Weak<Job>>>> = OnceLock::new();
     JOBS.get_or_init(Default::default)
 }
 impl Job {
-    fn new() -> io::Result<Arc<Self>> {
+    pub(super) fn new(max_processes: Option<u32>) -> io::Result<Arc<Self>> {
         // SAFETY: create unnamed, non-inheritable Job; initialized limits match API size.
         unsafe {
             let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -141,6 +141,10 @@ impl Job {
             let job = Arc::new(Self(OwnedHandle::from_raw_handle(raw)));
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if let Some(limit) = max_processes {
+                limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+                limits.BasicLimitInformation.ActiveProcessLimit = limit;
+            }
             if SetInformationJobObject(
                 raw,
                 JobObjectExtendedLimitInformation,
@@ -199,12 +203,12 @@ impl Drop for Child {
         let _ = self.job.terminate();
     }
 }
-struct Attributes {
+pub(super) struct Attributes {
     _storage: Vec<usize>,
-    ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
+    pub(super) ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
 }
 impl Attributes {
-    fn new() -> io::Result<Self> {
+    pub(super) fn new() -> io::Result<Self> {
         unsafe {
             let mut size = 0;
             InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
@@ -219,7 +223,12 @@ impl Attributes {
             })
         }
     }
-    fn set(&mut self, key: usize, value: *const std::ffi::c_void, size: usize) -> io::Result<()> {
+    pub(super) fn set(
+        &mut self,
+        key: usize,
+        value: *const std::ffi::c_void,
+        size: usize,
+    ) -> io::Result<()> {
         if unsafe {
             UpdateProcThreadAttribute(
                 self.ptr,
@@ -416,7 +425,7 @@ pub fn spawn(
         }
     };
     startup.lpAttributeList = attrs.ptr;
-    let job = Job::new()?;
+    let job = Job::new(None)?;
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: all strings, environment, attribute storage and inherited handles
     // remain live until CreateProcess returns. No process runs before Job admission.

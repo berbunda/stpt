@@ -1,10 +1,10 @@
 # RJ001 draft: Server privilege separation
 
-**Design for review, 2026-11-29.** This proposal applies the PJ001 threat model in `stpt-protocol` commit `c6921d3` to STPT 0.7.7-2. Implementation and native isolation tests remain open. All roles run the installed STPT binary in different processes. The Client, wire format and authentication transcript stay compatible with draft-77. [Current implementation](ARCHITECTURE.md)
+**Design for review, 2026-11-29.** This proposal applies the PJ001 threat model in `stpt-protocol` commit `c6921d3` to STPT 0.7.7-2. The Server integration section below records the first implemented boundary. All roles run the installed STPT binary in different processes. The Client, wire format and authentication transcript stay compatible with draft-77. [Current implementation](ARCHITECTURE.md)
 
 ## Processes and authority
 
-Today the Server holds the QUIC endpoint, identity, authorizer and Session store in one process. Some effects already cross an OS boundary: Unix file and forwarding helpers run with Account credentials, Linux mounts have a privileged setup path, and Windows has protected collectors. The first split should remove OS privilege from network parsing while keeping the source of TLS channel binding explicit. [Server entry point](../src/server.rs) · [Unix process backend](../src/process.rs) · [Windows process backend](../src/process_windows.rs)
+In 0.7.7-2 the Server holds the QUIC endpoint, identity, authorizer and Session store in one process. Some effects already cross an OS boundary: Unix file and forwarding helpers run with Account credentials, Linux mounts have a privileged setup path, and Windows has protected collectors. The first split should remove OS privilege from network parsing while keeping the source of TLS channel binding explicit. [Server entry point](../src/server.rs) · [Unix process backend](../src/process.rs) · [Windows process backend](../src/process_windows.rs)
 
 | Proposed process | Owns | Permitted calls and limits |
 |---|---|---|
@@ -94,3 +94,13 @@ The driver holds two authenticated QUIC Connections to the same Server using the
 | Windows | Each worker starts under a restricted primary token with a per-Connection restricting SID and handle inheritance disabled. It checks its token's restricting SIDs. Local named pipes use explicit DACLs. Only the assigned role receives client access. A spare instance leaves a live listener available during negative checks. | Both workers were denied permission to change the foreign pipe, authority pipe and key DACLs. Opening the sibling, driver, authority or signer process for handle duplication, memory reads or DACL changes also failed. [Windows test](../tests/binding_isolation/windows.rs) |
 
 These checks cover access to the prototype's live objects after worker launch. The Windows fixture sets service process and key DACLs before starting either worker. Production integration still needs protected creation and launch ordering across concurrent admissions, service credentials, supervision and cleanup. Linux deployment still needs a lifecycle for allocating and releasing isolated worker identities. The Server runtime and Session services remain under development in RJ001.
+
+## Server integration of authenticated control parsing
+
+STPT 0.7.8-0 applies this boundary to the `stpt server` entry point. Linux uses inherited pipes and a syscall filter to support both root and ordinary Server users without a UID pool. Windows uses the prototype's per-worker restricting SID, with low integrity, a private pipe, a client PID check and a single-process Job. [Runtime architecture](ARCHITECTURE.md)
+
+On 2026-11-29 the executable test authenticated two simultaneous Connections with one Ed25519 key and Account on native Windows x86-64 and in Debian 12 x86-64. Both returned their own request IDs. Killing A's parser closed A with INTERNAL_ERROR. B then successfully reused A's request ID. Windows exercised both live worker tokens against the sibling and Server processes and the actual Server key file. The native DACL test checks each token for read/write access on both connected pipes, including the mandatory integrity label. Linux tests exercise denied reads of a sibling's descriptors and address space from inside the confined process, and verify the live Server's workers run with seccomp and no new privileges.
+
+The executable test passed five consecutive runs on each platform, with the Linux Server running as an ordinary user. It also passed with a root Server in the disposable Debian container. The full Windows suite and the full Debian suite (ordinary user, serial execution), formatting, and Clippy for all targets passed with Rust 1.100.1.
+
+Run `cargo test --locked --test binding_prototype -- server-isolation` for the executable test and `cargo test --locked --bin stpt connection_worker::` for the native worker checks. Channel opening and bulk data paths, the separate signer, authorization and Session services, and the privileged broker remain open in RJ001.

@@ -13,6 +13,7 @@ Single Cargo package `stpt` (binary crate, edition 2024). Minimum Rust version (
 |---|---|
 | `src/main.rs` | entry point: parses the command line, runs the command, reports its error |
 | `src/cli.rs` | command line definition and dispatch to a role |
+| `src/connection_worker.rs`, `src/connection_worker/` | OS-isolated authenticated control parser, one child and private IPC channel per Connection on Linux and Windows |
 | `src/client.rs` | Client commands for Connections and remote operations |
 | `src/audit.rs`, `src/audit/windows.rs` | Server audit events, protected storage and the Windows `audit-collector` command (§24) |
 | `src/server.rs` | Server role: `stpt server` |
@@ -397,3 +398,11 @@ At Session creation, the collection policy can allocate one reporting endpoint b
 The in-memory index retains AES-256-GCM ciphertext bound to the Session ID and entry ID. Linux generates a per-run key in the Server. The Windows elevated history collector holds the storage key. Each Session retains up to 256 records, 256 KiB of ciphertext and 24 hours of entries. Session removal drops its book. The service admits up to four books per Account, 32 globally and 16 concurrent reads. The policy watcher reloads the protected configuration every 250 ms and applies empty permissions on read failure.
 
 Capability 5 negotiates paged reads on the authenticated control channel. Page preparation checks ownership and Account read policy. The first QUIC write is ordered against Session removal and read-policy generation changes. The Client validates each complete page before emitting any escaped command text. The [review](RH_REVIEW.md#rh003-session-command-history) maps the behavior to the acceptance scenarios.
+
+## Authenticated Connection worker (RJ001, 0.7.8-0)
+
+After the authorizer accepts login, the Server starts one copy of its own executable and waits for its private IPC channel before sending a successful AUTH_RESULT. A process-wide semaphore bounds live workers and pending launches to 128. The transport sends only bounded authenticated control frame payloads to the worker assigned to that Connection. The worker decodes the request and returns its canonical scalar arguments in at most 128 bytes. The Server checks the request against the capabilities, key rights, Account and outstanding IDs captured on that Connection. The IPC schema contains no Connection selector. Loss of the worker closes its Connection. Retained Sessions follow the existing disconnect policy.
+
+Linux workers execute the running image with close-on-exec applied to extra descriptors. A root launcher clears supplementary groups and changes to numeric UID/GID 65534. The worker disables dumpability and installs a seccomp allowlist under `no_new_privs` before signalling readiness. It can read fd 0 and write fd 1. The remaining calls support allocation, synchronization and exit. Anonymous pipes are unique to the Connection. This also isolates workers when an unprivileged Server and its workers share a UID. Parent death and Connection teardown terminate the worker.
+
+Windows creates a low-integrity restricted primary token with a random per-Connection restricting SID. The worker inherits no handles. Its local first-instance named pipe grants the assigned SID client access, excludes pipe-instance creation and carries a low mandatory label. The Server validates the connecting PID. The worker checks that its token cannot open the transport process for memory reads, handle duplication or DACL changes. A single-process kill-on-close Job owns its lifetime. The QUIC endpoint, identity, authorization, Channel dispatch and Session store still reside in the Server. [Native checks and remaining RJ001 work](RJ001_DESIGN.md)

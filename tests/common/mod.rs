@@ -186,6 +186,21 @@ impl RunningServer {
         Self { child, port, log }
     }
 
+    pub fn worker_pids(&self) -> Vec<u32> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|line| {
+                line.split_once("Connection worker ready pid=")
+                    .and_then(|(_, pid)| pid.trim().parse().ok())
+            })
+            .collect()
+    }
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Waits up to 5 s for a log line containing `text`.
     pub fn wait_for_log(&self, text: &str) -> bool {
         let start = std::time::Instant::now();
