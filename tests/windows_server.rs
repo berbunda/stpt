@@ -427,6 +427,124 @@ fn two_account_reconnect(pty: bool) {
 }
 
 #[test]
+#[ignore = "requires two provisioned S4U accounts and history and audit collectors"]
+fn s4u_session_local_and_history_require_the_target_job() {
+    let get = |name| std::env::var(name).unwrap();
+    let port = get("STPT_TEST_PORT").parse().unwrap();
+    let fingerprint = get("STPT_TEST_FINGERPRINT");
+    let users = [get("STPT_TEST_OWNER"), get("STPT_TEST_FOREIGN")];
+    let keys = [get("STPT_TEST_OWNER_KEY"), get("STPT_TEST_FOREIGN_KEY")];
+    let exe = get("STPT_TEST_BINARY");
+    let home = get("STPT_TEST_CLIENT_HOME");
+    let script = format!(
+        "{}\n$exe='{}'\n{}",
+        include_str!("../src/history/stpt_history.ps1"),
+        exe.replace('\'', "''"),
+        r#"
+$child='function Send-StptHistoryLine { '+(Get-Command Send-StptHistoryLine).Definition+' }; if (Send-StptHistoryLine "descendant" $true $true $true) { exit 91 }; exit 0'
+$encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child))
+$original=$env:STPT_SESSION
+if ($env:STPT_HISTORY_ENDPOINT -ne ("\\.\pipe\stpt-history-"+$original)) { exit 92 }
+& powershell.exe -NoProfile -NonInteractive -EncodedCommand $encoded
+if ($LASTEXITCODE -ne 0) { exit 93 }
+[Console]::WriteLine("ready="+$original)
+while ($null -ne ($target=[Console]::ReadLine())) {
+    $env:STPT_SESSION=$target
+    $env:STPT_HISTORY_ENDPOINT="\\.\pipe\stpt-history-"+$target
+    $attachments=(& $exe session attachments 2>$null)
+    $local=($LASTEXITCODE -eq 0 -and $attachments -eq "1")
+    $history=Send-StptHistoryLine ("from-"+$original) $true $true $true
+    [Console]::WriteLine("result="+$local+"/"+$history)
+}
+"#
+    );
+    quic::runtime().unwrap().block_on(async {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            let mut connections = Vec::new();
+            for i in 0..2 {
+                connections
+                    .push(Raw::login_as(port, &fingerprint, &users[i], Path::new(&keys[i])).await);
+            }
+            // Two Sessions under each SID distinguish a Job check from an Account ACL.
+            let mut sessions = Vec::new();
+            let mut ids = Vec::new();
+            for peer in &connections {
+                for _ in 0..2 {
+                    let (tx, mut rx, attached) = peer
+                        .open(terminal::Open {
+                            command: Some(terminal::Command::Line(script.clone())),
+                            ..Default::default()
+                        })
+                        .await;
+                    let id = attached.session.to_string();
+                    read_until(&mut rx, &format!("ready={id}")).await;
+                    sessions.push((tx, rx));
+                    ids.push(id);
+                }
+            }
+            for (i, (tx, rx)) in sessions.iter_mut().enumerate() {
+                for target in [i, i ^ 1, i ^ 2] {
+                    let data = terminal::data(
+                        wire::TERMINAL_DATA,
+                        format!("{}\r\n", ids[target]).as_bytes(),
+                    );
+                    wire::write_message(tx, &data, 65535).await.unwrap();
+                    let expected = if i == target {
+                        "result=True/True"
+                    } else {
+                        "result=False/False"
+                    };
+                    read_until(rx, expected).await;
+                }
+            }
+            for (i, id) in ids.iter().enumerate() {
+                let owner = i / 2;
+                for user in [owner, 1 - owner] {
+                    let result = tokio::process::Command::new(&exe)
+                        .args([
+                            "history",
+                            &format!("{}@127.0.0.1:{port}", users[user]),
+                            id,
+                            "--identity",
+                            &keys[user],
+                            "--fingerprint",
+                            &fingerprint,
+                        ])
+                        .env("APPDATA", &home)
+                        .output()
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        result.status.success(),
+                        user == owner,
+                        "{}",
+                        String::from_utf8_lossy(&result.stderr)
+                    );
+                    if user == owner {
+                        let output = String::from_utf8(result.stdout).unwrap();
+                        let lines = output.lines().collect::<Vec<_>>();
+                        assert_eq!(lines.len(), 1, "{output}");
+                        assert!(lines[0].ends_with(&format!("from-{id}")), "{output}");
+                    } else {
+                        assert!(result.stdout.is_empty());
+                    }
+                }
+            }
+            for (mut tx, _) in sessions {
+                wire::write_message(&mut tx, &terminal::eof(), 65535)
+                    .await
+                    .unwrap();
+            }
+            for peer in connections {
+                peer.close().await;
+            }
+        })
+        .await
+        .unwrap()
+    })
+}
+
+#[test]
 fn session_survives_connection_and_force_termination_kills_descendants() {
     let s = Setup::new("win-session");
     let exe = s.probe();

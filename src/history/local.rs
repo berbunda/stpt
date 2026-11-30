@@ -27,11 +27,18 @@ impl Endpoint {
         owner: &str,
         id: SessionId,
         env: &mut Vec<(String, String)>,
+        #[cfg(windows)] peer_sid: Option<&str>,
     ) -> Option<Self> {
         if !host.register(owner, id) {
             return None;
         }
-        let result = Self::bind(host.clone(), id, env);
+        let result = Self::bind(
+            host.clone(),
+            id,
+            env,
+            #[cfg(windows)]
+            peer_sid,
+        );
         if result.is_err() {
             host.remove(id);
             super::loss(id)
@@ -42,6 +49,7 @@ impl Endpoint {
         host: Arc<Service>,
         id: SessionId,
         env: &mut Vec<(String, String)>,
+        #[cfg(windows)] peer_sid: Option<&str>,
     ) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         let (name, listener) = {
@@ -61,14 +69,27 @@ impl Endpoint {
         };
         #[cfg(windows)]
         let (name, listener) = {
-            let name = format!(r"\\.\pipe\stpt-history-{}", SessionId::generate());
-            let pipe = tokio::net::windows::named_pipe::ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .max_instances(1)
-                .in_buffer_size(8192)
-                .out_buffer_size(1)
-                .create(&name)?;
+            let locator = if peer_sid.is_some() {
+                id
+            } else {
+                SessionId::generate()
+            };
+            let name = format!(r"\\.\pipe\stpt-history-{locator}");
+            let pipe = if let Some(sid) = peer_sid {
+                crate::windows_pipe::listen(
+                    &name,
+                    &crate::windows_security::current_sid_text()?,
+                    sid,
+                )?
+            } else {
+                tokio::net::windows::named_pipe::ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .reject_remote_clients(true)
+                    .max_instances(1)
+                    .in_buffer_size(8192)
+                    .out_buffer_size(1)
+                    .create(&name)?
+            };
             (name, pipe)
         };
         #[cfg(any(target_os = "linux", windows))]
@@ -93,6 +114,7 @@ impl Endpoint {
     }
     pub async fn serve(mut self, session: &Session) {
         self.registered = false;
+        #[cfg(not(windows))]
         let Some(pid) = session.history_pid() else {
             return;
         };
@@ -120,26 +142,19 @@ impl Endpoint {
                     && cred.pid() == Some(pid as i32)
                     && session.owns_local_process(pid as i32, cred.uid())
                 {
-                    receive(&self.host, session, &mut stream, &live).await;
+                    receive(&self.host, session, &mut stream, || {
+                        std::future::ready(live())
+                    })
+                    .await;
                 }
             }
         }
         #[cfg(windows)]
         {
-            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+            use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::{
-                Foundation::{ERROR_NO_DATA, WAIT_TIMEOUT},
-                System::{
-                    Pipes::GetNamedPipeClientProcessId,
-                    Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
-                },
+                Foundation::ERROR_NO_DATA, System::Pipes::GetNamedPipeClientProcessId,
             };
-            let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
-            if raw.is_null() {
-                return;
-            }
-            let leader = unsafe { OwnedHandle::from_raw_handle(raw) };
-            let live = || unsafe { WaitForSingleObject(leader.as_raw_handle(), 0) == WAIT_TIMEOUT };
             loop {
                 if let Err(e) = self.listener.connect().await {
                     if e.raw_os_error() == Some(ERROR_NO_DATA as i32) {
@@ -151,22 +166,23 @@ impl Endpoint {
                 let mut peer = 0;
                 if unsafe { GetNamedPipeClientProcessId(self.listener.as_raw_handle(), &mut peer) }
                     != 0
-                    && peer == pid
-                    && live()
-                    && session.owns_local_pid(peer)
+                    && session.owns_local_pid(peer, true).await
                 {
-                    receive(&self.host, session, &mut self.listener, &live).await;
+                    receive(&self.host, session, &mut self.listener, || {
+                        session.owns_local_pid(peer, true)
+                    })
+                    .await;
                 }
                 let _ = self.listener.disconnect();
             }
         }
     }
 }
-async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
+async fn receive<S: AsyncRead + AsyncWrite + Unpin, F: Future<Output = bool> + Send>(
     host: &Arc<Service>,
     session: &Session,
     stream: &mut S,
-    live: &(impl Fn() -> bool + Sync),
+    live: impl FnOnce() -> F + Send,
 ) {
     let Some(generation) = host.generation(&session.owner) else {
         return;
@@ -191,7 +207,7 @@ async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
     })
     .await;
     let Ok(Ok(data)) = frame else { return };
-    if !live() {
+    if !live().await {
         return;
     }
     let host = host.clone();

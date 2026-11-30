@@ -212,7 +212,7 @@ Put the user's public key in `authorized_keys\ACCOUNT` and add a table to the Se
 alice = 'S-1-5-21-111111111-222222222-333333333-1001'
 ```
 
-These Accounts support Session creation, listing, management and reattachment, subject to their authorized-key rights. Interactive S4U Sessions use ConPTY under the token of the Session owner. Reconnecting resumes the running shell with its terminal state. Windows file operations and TCP forwarding remain scoped to the transport Account.
+These Accounts support Session creation, listing, management and reattachment, subject to their authorized-key rights. Interactive S4U Sessions use ConPTY under the token of the Session owner. Reconnecting resumes the running shell with its terminal state. Processes in the command Job can use the Session-local API. With history collection enabled, only the original command process can submit history for its Session. Reading history requires the configured Account policy and key right. Windows file operations and TCP forwarding remain scoped to the transport Account.
 
 
 Default Server files are under `%PROGRAMDATA%\stpt`. For a foreground Server without administrator setup, choose a dedicated directory under your own `%LOCALAPPDATA%`, create its `authorized_keys` subdirectory and pass an explicit configuration file. Protect the directory, configuration and authorized keys from writes by other ordinary Accounts. For example, in PowerShell, for a new directory you own:

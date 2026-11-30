@@ -221,12 +221,23 @@ impl Store {
         .await
         .map_err(|e| rejected(format!("Session output process: {e}")))?;
         let lost = retained.watch_exit();
-        let history_endpoint = self
-            .history
-            .as_ref()
-            .and_then(|h| crate::history::Endpoint::open(h, owner, id, &mut env));
-        let local = crate::session_local::Endpoint::new(id, &mut env)
-            .map_err(|e| rejected(format!("Session endpoint: {e}")))?;
+        let history_endpoint = self.history.as_ref().and_then(|h| {
+            crate::history::Endpoint::open(
+                h,
+                owner,
+                id,
+                &mut env,
+                #[cfg(windows)]
+                account.s4u.then_some(account.sid.as_str()),
+            )
+        });
+        let local = crate::session_local::Endpoint::new(
+            id,
+            &mut env,
+            #[cfg(windows)]
+            account.s4u.then_some(account.sid.as_str()),
+        )
+        .map_err(|e| rejected(format!("Session endpoint: {e}")))?;
         let spawn_failed = |e| rejected(format!("starting the program: {e}"));
         #[cfg(target_os = "linux")]
         let namespace = crate::fuse_mount::available()
@@ -239,6 +250,8 @@ impl Store {
         let native_pty = open.size.zip(open.term.as_ref());
         #[cfg(windows)]
         let native_pty = native_pty.filter(|_| !account.s4u);
+        #[cfg(windows)]
+        let mut membership = None;
         let (io, output, child) = match native_pty {
             Some((size, term)) => {
                 let Pty { master, slave } =
@@ -259,25 +272,36 @@ impl Store {
                 let mut child = spawn(Io::Pipes).map_err(spawn_failed)?;
                 #[cfg(windows)]
                 if account.s4u {
-                    let request =
-                        crate::windows_session::command_request(open, id, self.policy.exit_grace);
-                    timeout(Duration::from_secs(12), async {
-                        let stdin = child.stdin.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?;
-                        stdin.write_u32(request.len() as u32).await?;
-                        stdin.write_all(&request).await?;
-                        stdin.flush().await?;
-                        let stdout = child
-                            .stdout
-                            .as_mut()
-                            .ok_or(std::io::ErrorKind::BrokenPipe)?;
-                        if stdout.read_u8().await? != crate::windows_session::READY {
-                            return Err(std::io::ErrorKind::InvalidData.into());
-                        }
-                        Ok::<(), std::io::Error>(())
-                    })
-                    .await
-                    .map_err(|_| rejected("S4U command startup timed out".into()))?
-                    .map_err(spawn_failed)?;
+                    let verifier =
+                        crate::windows_session::membership::Pending::new(id, &account.sid)
+                            .map_err(spawn_failed)?;
+                    let request = crate::windows_session::command_request(
+                        open,
+                        id,
+                        self.policy.exit_grace,
+                        &verifier,
+                        history_endpoint.is_some(),
+                    );
+                    membership = Some(
+                        timeout(Duration::from_secs(12), async {
+                            let stdin =
+                                child.stdin.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?;
+                            stdin.write_u32(request.len() as u32).await?;
+                            stdin.write_all(&request).await?;
+                            stdin.flush().await?;
+                            let stdout = child
+                                .stdout
+                                .as_mut()
+                                .ok_or(std::io::ErrorKind::BrokenPipe)?;
+                            if stdout.read_u8().await? != crate::windows_session::READY {
+                                return Err(std::io::ErrorKind::InvalidData.into());
+                            }
+                            verifier.accept().await
+                        })
+                        .await
+                        .map_err(|_| rejected("S4U command startup timed out".into()))?
+                        .map_err(spawn_failed)?,
+                    );
                 }
                 #[cfg(windows)]
                 let owner_pty = account.s4u && open.size.is_some() && open.term.is_some();
@@ -315,6 +339,8 @@ impl Store {
             #[cfg(target_os = "linux")]
             namespace,
             leader: child.id().map(|pid| Pid::from_raw(pid as i32)),
+            #[cfg(windows)]
+            membership,
             account,
             io,
             detach_timeout: open
@@ -527,6 +553,8 @@ pub struct Session {
     #[cfg(target_os = "linux")]
     namespace: Option<Arc<std::fs::File>>,
     leader: Option<Pid>,
+    #[cfg(windows)]
+    membership: Option<crate::windows_session::membership::Membership>,
     account: Account,
     io: SessionIo,
     detach_timeout: Option<Duration>,
@@ -587,10 +615,15 @@ impl Session {
                 .is_some_and(|leader| nix::unistd::getsid(Some(Pid::from_raw(pid))) == Ok(leader))
     }
     #[cfg(windows)]
-    pub fn owns_local_pid(&self, pid: u32) -> bool {
-        self.leader
-            .is_some_and(|leader| process::in_session_job(leader, pid))
+    pub async fn owns_local_pid(&self, pid: u32, leader_only: bool) -> bool {
+        if let Some(check) = &self.membership {
+            return check.allows(pid, leader_only).await;
+        }
+        self.leader.is_some_and(|leader| {
+            (!leader_only || leader.as_raw() as u32 == pid) && process::in_session_job(leader, pid)
+        })
     }
+    #[cfg(not(windows))]
     pub(crate) fn history_pid(&self) -> Option<u32> {
         self.leader.map(|p| p.as_raw() as u32)
     }

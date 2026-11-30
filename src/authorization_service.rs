@@ -80,7 +80,8 @@ impl Authority {
                 bits & ((1 << Right::Create as u8)
                     | (1 << Right::Attach as u8)
                     | (1 << Right::List as u8)
-                    | (1 << Right::Manage as u8)),
+                    | (1 << Right::Manage as u8)
+                    | (1 << Right::History as u8)),
             ),
             None => (&self.served_sid, bits),
         };

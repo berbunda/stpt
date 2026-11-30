@@ -434,3 +434,7 @@ The transport retains the Session registry, timers and live Attachment routing. 
 ## Interactive Windows S4U Sessions (0.7.16-0)
 
 The S4U worker creates ConPTY under the Session owner's token and attaches the command to it before acknowledging startup. A bounded input queue serializes terminal bytes and resize requests over the relay pipe. The worker applies each resize to the pseudoconsole before consuming subsequent input. Its combined output goes through the Account replay service. A QUIC disconnect releases the Attachment while the pseudoconsole and supervised shell remain alive. Pipe-based commands retain their separate output and error streams.
+
+## Windows S4U Session-local access (0.7.17-0)
+
+The transport obtains the opener PID from the local named pipe. It asks the S4U worker holding the command Job to check the live process with `IsProcessInJob`. Each Session has a private verifier pipe authenticated during command startup. Losing the verifier denies subsequent requests. Session-local operations admit Job members. History submission also requires the original command PID. The history collector retains its existing Account and key checks for reads.

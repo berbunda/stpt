@@ -11,6 +11,7 @@ use std::{io, os::windows::io::AsHandle, path::PathBuf, process::Stdio, time::Du
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::time::{sleep, timeout};
+pub(crate) mod membership;
 
 pub(crate) const WORKER: &str = "__stpt-session-s4u";
 pub(crate) const CLIENT: &str = "__stpt-session-relay";
@@ -71,9 +72,17 @@ pub(crate) fn check_local_account(name: &str, expected_sid: &str) -> io::Result<
     Ok(())
 }
 pub(crate) const READY: u8 = 0xfa;
-pub(crate) fn command_request(open: &Open, id: SessionId, grace: Duration) -> Vec<u8> {
+pub(crate) fn command_request(
+    open: &Open,
+    id: SessionId,
+    grace: Duration,
+    verifier: &membership::Pending,
+    history: bool,
+) -> Vec<u8> {
     let mut request = grace.as_nanos().to_be_bytes().to_vec();
     request.extend(id.0);
+    request.extend(verifier.challenge.0);
+    request.extend(if history { std::process::id() } else { 0 }.to_be_bytes());
     request.extend(
         Open {
             command: open.command.clone(),
@@ -143,8 +152,11 @@ async fn client(sid: &str, request: &str) -> io::Result<i32> {
         .env("STPT_SID",sid).env("STPT_INSTANCE",id.to_string()).stdin(Stdio::null()).stdout(Stdio::null())
         .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW).kill_on_drop(true);
     let (mut control, mut input) = timeout(START, async {
-        if !launch.status().await?.success() {
-            return Err(io::Error::other("S4U task launch failed"));
+        let status = launch.status().await?;
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "S4U task launch failed ({status})"
+            )));
         }
         let ctrl = loop {
             match windows_pipe::connect(&ctrl, sid).await {
@@ -180,7 +192,7 @@ async fn client(sid: &str, request: &str) -> io::Result<i32> {
     };
     let mut stderr = stdio(io::stderr())?;
     let response = async {
-        let mut buf = [0; CHUNK];
+        let mut buf = vec![0; CHUNK];
         loop {
             let tag = control.read_u8().await?;
             let n = control.read_u32().await?;
@@ -240,6 +252,9 @@ async fn worker(transport: &str, instance: &str) -> io::Result<()> {
             return Err(invalid());
         }
         let (id, request) = request.split_first_chunk::<16>().ok_or_else(invalid)?;
+        let (challenge, request) = request.split_first_chunk::<16>().ok_or_else(invalid)?;
+        let (history_pid, request) = request.split_first_chunk::<4>().ok_or_else(invalid)?;
+        let checks = membership::connect(SessionId(*id), transport, challenge).await?;
         let msg = Message::decode(request).map_err(|_| invalid())?;
         let mut open = Open::from_message(&msg).map_err(|_| invalid())?;
         if open.env.iter().any(|(n, _)| !crate::session::allowed(n)) {
@@ -247,6 +262,15 @@ async fn worker(transport: &str, instance: &str) -> io::Result<()> {
         }
         open.env
             .push(("STPT_SESSION".into(), SessionId(*id).to_string()));
+        let history_pid = u32::from_be_bytes(*history_pid);
+        if history_pid != 0 {
+            open.env.push((
+                "STPT_HISTORY_ENDPOINT".into(),
+                format!(r"\\.\pipe\stpt-history-{}", SessionId(*id)),
+            ));
+            open.env
+                .push(("STPT_HISTORY_SERVER_PID".into(), history_pid.to_string()));
+        }
         let program = match open.command {
             None => Program::LoginShell,
             Some(Command::Line(s)) => Program::Shell(s),
@@ -264,13 +288,17 @@ async fn worker(transport: &str, instance: &str) -> io::Result<()> {
                 },
             )?;
             control.write_u8(READY).await?;
-            return bridge(
-                control,
-                pty_input(input, &pty.master),
-                Output::<tokio::io::Empty>::Console(&pty.master),
-                tokio::io::empty(),
-                child.wait(),
-                grace,
+            return membership::supervise(
+                checks,
+                child.id().ok_or_else(invalid)?,
+                bridge(
+                    control,
+                    pty_input(input, &pty.master),
+                    Output::<tokio::io::Empty>::Console(&pty.master),
+                    tokio::io::empty(),
+                    child.wait(),
+                    grace,
+                ),
             )
             .await;
         }
@@ -279,13 +307,17 @@ async fn worker(transport: &str, instance: &str) -> io::Result<()> {
         let stdin = child.stdin.take().ok_or_else(invalid)?;
         let stdout = child.stdout.take().ok_or_else(invalid)?;
         let stderr = child.stderr.take().ok_or_else(invalid)?;
-        bridge(
-            control,
-            pipe_input(input, stdin),
-            Output::Pipe(stdout),
-            stderr,
-            child.wait(),
-            grace,
+        membership::supervise(
+            checks,
+            child.id().ok_or_else(invalid)?,
+            bridge(
+                control,
+                pipe_input(input, stdin),
+                Output::Pipe(stdout),
+                stderr,
+                child.wait(),
+                grace,
+            ),
         )
         .await
     }
@@ -312,7 +344,7 @@ async fn bridge(
         tokio::pin!(exit);
         let mut status = None;
         let mut deadline = None;
-        let (mut out, mut err) = ([0; CHUNK], [0; CHUNK]);
+        let (mut out, mut err) = (vec![0; CHUNK], vec![0; CHUNK]);
         let (mut end_out, mut end_err) = (false, false);
         while !end_out || !end_err {
             let grace_over = async {
@@ -370,7 +402,7 @@ async fn pipe_input(
     std::future::pending().await
 }
 async fn pty_input(mut input: NamedPipeServer, master: &crate::pty::Master) -> io::Result<()> {
-    let mut buffer = [0; CHUNK];
+    let mut buffer = vec![0; CHUNK];
     loop {
         let n = input.read_u32().await? as usize;
         if n == 0 {

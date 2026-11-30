@@ -27,6 +27,14 @@ pub(crate) fn sid(text: &str) -> io::Result<Local> {
 }
 const PIPE_ACCESS: u32 = 0x0012019b; // data, attributes, READ_CONTROL, SYNCHRONIZE; excludes creating pipe instances.
 
+pub(crate) fn open_local(name: &str) -> io::Result<NamedPipeClient> {
+    let file = std::fs::OpenOptions::new()
+        .access_mode(PIPE_ACCESS)
+        .custom_flags(FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS)
+        .open(name)?;
+    unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
+}
+
 pub(crate) async fn connect(name: &str, owner_sid: &str) -> io::Result<NamedPipeClient> {
     let file = loop {
         match std::fs::OpenOptions::new()

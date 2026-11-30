@@ -555,13 +555,18 @@ pub fn in_session_job(leader: Pid, pid: u32) -> bool {
     };
     // SAFETY: own the process and Job handles during the kernel membership check.
     unsafe {
-        let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let raw = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
         if raw.is_null() {
             return false;
         }
         let process = OwnedHandle::from_raw_handle(raw);
         let mut member = 0;
-        IsProcessInJob(process.as_raw_handle(), job.0.as_raw_handle(), &mut member) != 0
+        WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT
+            && IsProcessInJob(process.as_raw_handle(), job.0.as_raw_handle(), &mut member) != 0
             && member != 0
     }
 }

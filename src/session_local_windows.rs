@@ -3,11 +3,10 @@ use super::*;
 use std::os::windows::io::AsRawHandle;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
+    net::windows::named_pipe::{NamedPipeServer, ServerOptions},
 };
 use windows_sys::Win32::{
     Foundation::{ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED},
-    Storage::FileSystem::SECURITY_ANONYMOUS,
     System::Pipes::GetNamedPipeClientProcessId,
 };
 fn name(id: &str) -> String {
@@ -15,7 +14,18 @@ fn name(id: &str) -> String {
 }
 pub struct Endpoint(NamedPipeServer);
 impl Endpoint {
-    pub fn new(id: crate::terminal::SessionId, _: &mut Vec<(String, String)>) -> io::Result<Self> {
+    pub fn new(
+        id: crate::terminal::SessionId,
+        _: &mut Vec<(String, String)>,
+        peer_sid: Option<&str>,
+    ) -> io::Result<Self> {
+        if let Some(sid) = peer_sid {
+            return Ok(Self(crate::windows_pipe::listen(
+                &name(&id.to_string()),
+                &crate::windows_security::current_sid_text()?,
+                sid,
+            )?));
+        }
         Ok(Self(
             ServerOptions::new()
                 .first_pipe_instance(true)
@@ -37,11 +47,14 @@ impl Endpoint {
             let mut pid = 0;
             // Kernel-reported opener, checked against the owned Session Job.
             if unsafe { GetNamedPipeClientProcessId(self.0.as_raw_handle(), &mut pid) } != 0
-                && session.owns_local_pid(pid)
+                && session.owns_local_pid(pid, false).await
             {
                 let _ = tokio::time::timeout(TIMEOUT, async {
                     let mut b = [0u8; 18];
                     self.0.read_exact(&mut b).await?;
+                    if !session.owns_local_pid(pid, false).await {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
                     let data = super::reply(session, &b);
                     self.0.write_u16(data.len() as u16).await?;
                     self.0.write_all(&data).await?;
@@ -70,10 +83,7 @@ pub fn call(b: [u8; 18]) -> io::Result<Vec<u8>> {
     runtime.block_on(async {
         tokio::time::timeout(TIMEOUT, async {
             let mut pipe = loop {
-                match ClientOptions::new()
-                    .security_qos_flags(SECURITY_ANONYMOUS)
-                    .open(name(&id))
-                {
+                match crate::windows_pipe::open_local(&name(&id)) {
                     Ok(p) => break p,
                     Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                         tokio::time::sleep(Duration::from_millis(10)).await

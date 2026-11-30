@@ -25,7 +25,7 @@ public static class StptHistoryPipe {
 "@
         }
         $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $pipeName,
-            [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous,
+            [IO.Pipes.PipeAccessRights]::ReadWrite, [IO.Pipes.PipeOptions]::Asynchronous,
             [Security.Principal.TokenImpersonationLevel]::Anonymous,
             [IO.HandleInheritability]::None)
         $pipe.Connect(2000)
