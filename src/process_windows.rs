@@ -374,7 +374,7 @@ pub fn spawn(
         if !matches!(io, Io::Pipes) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "S4U ConPTY unavailable",
+                "the S4U relay requires pipes to its Account worker",
             ));
         }
         (

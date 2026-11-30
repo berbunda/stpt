@@ -79,6 +79,10 @@ try {
     $log=$server.StandardError.ReadToEndAsync()
     & $TestBinary --exact two_windows_accounts_cannot_attach_to_each_others_retained_sessions --ignored
     $result=$LASTEXITCODE
+    if (!$result) {
+        & $TestBinary --exact two_s4u_accounts_reconnect_to_their_own_conpty_sessions --ignored
+        $result=$LASTEXITCODE
+    }
     $server.Kill()
     $server.WaitForExit()
     if($result){throw "Windows Session regression failed: $($log.Result)"}

@@ -77,6 +77,8 @@ pub(crate) fn command_request(open: &Open, id: SessionId, grace: Duration) -> Ve
     request.extend(
         Open {
             command: open.command.clone(),
+            size: open.size,
+            term: open.term.clone(),
             env: open
                 .env
                 .iter()
@@ -220,7 +222,15 @@ async fn worker(transport: &str, instance: &str) -> io::Result<()> {
         let stdin = child.stdin.take().ok_or_else(invalid)?;
         let stdout = child.stdout.take().ok_or_else(invalid)?;
         let stderr = child.stderr.take().ok_or_else(invalid)?;
-        bridge(input, control, stdin, stdout, stderr, child.wait(), START).await
+        bridge(
+            control,
+            pipe_input(input, stdin),
+            Output::Pipe(stdout),
+            stderr,
+            child.wait(),
+            START,
+        )
+        .await
     } else {
         let (grace, request) = request.split_first_chunk::<16>().ok_or_else(invalid)?;
         let grace = Duration::from_nanos(
@@ -242,12 +252,42 @@ async fn worker(transport: &str, instance: &str) -> io::Result<()> {
             Some(Command::Line(s)) => Program::Shell(s),
             Some(Command::Argv(a)) => Program::Argv(a),
         };
+        if let (Some(size), Some(term)) = (open.size, open.term) {
+            let pty = crate::pty::Pty::open(size)?;
+            let mut child = process::spawn(
+                &me,
+                &program,
+                &open.env,
+                Io::Pty {
+                    slave: pty.slave,
+                    term,
+                },
+            )?;
+            control.write_u8(READY).await?;
+            return bridge(
+                control,
+                pty_input(input, &pty.master),
+                Output::<tokio::io::Empty>::Console(&pty.master),
+                tokio::io::empty(),
+                child.wait(),
+                grace,
+            )
+            .await;
+        }
         let mut child = process::spawn(&me, &program, &open.env, Io::Pipes)?;
         control.write_u8(READY).await?;
         let stdin = child.stdin.take().ok_or_else(invalid)?;
         let stdout = child.stdout.take().ok_or_else(invalid)?;
         let stderr = child.stderr.take().ok_or_else(invalid)?;
-        bridge(input, control, stdin, stdout, stderr, child.wait(), grace).await
+        bridge(
+            control,
+            pipe_input(input, stdin),
+            Output::Pipe(stdout),
+            stderr,
+            child.wait(),
+            grace,
+        )
+        .await
     }
 }
 async fn read_request(input: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
@@ -260,10 +300,9 @@ async fn read_request(input: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8
     Ok(data)
 }
 async fn bridge(
-    mut input: NamedPipeServer,
     control: NamedPipeServer,
-    mut stdin: impl AsyncWrite + Unpin,
-    mut stdout: impl AsyncRead + Unpin,
+    receive: impl Future<Output = io::Result<()>>,
+    mut stdout: Output<'_, impl AsyncRead + Unpin>,
     mut stderr: impl AsyncRead + Unpin,
     exit: impl Future<Output = io::Result<std::process::ExitStatus>>,
     grace: Duration,
@@ -302,15 +341,127 @@ async fn bridge(
         wr.write_u32(status.code().unwrap_or(1) as u32).await?;
         Ok::<(), io::Error>(())
     };
-    let receive = async move {
-        let _ = tokio::io::copy(&mut input, &mut stdin).await;
-        drop(stdin);
-        std::future::pending::<()>().await
-    };
     // Losing the transport drops the supervised child and its kill-on-close Job.
-    tokio::select! { biased; r=rd.read_u8()=>{r?;return Err(invalid())},r=send=>r?,()=receive=>unreachable!()}
+    tokio::select! { biased; r=rd.read_u8()=>{r?;return Err(invalid())},r=send=>r?,r=receive=>return r}
     if timeout(START, rd.read_u8()).await?? != 1 {
         return Err(invalid());
     }
     Ok(())
+}
+
+enum Output<'a, R> {
+    Console(&'a crate::pty::Master),
+    Pipe(R),
+}
+impl<R: AsyncRead + Unpin> Output<'_, R> {
+    async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Console(master) => master.read(buf).await,
+            Self::Pipe(pipe) => pipe.read(buf).await,
+        }
+    }
+}
+async fn pipe_input(
+    mut input: NamedPipeServer,
+    mut stdin: impl AsyncWrite + Unpin,
+) -> io::Result<()> {
+    let _ = tokio::io::copy(&mut input, &mut stdin).await;
+    drop(stdin);
+    std::future::pending().await
+}
+async fn pty_input(mut input: NamedPipeServer, master: &crate::pty::Master) -> io::Result<()> {
+    let mut buffer = [0; CHUNK];
+    loop {
+        let n = input.read_u32().await? as usize;
+        if n == 0 {
+            master.resize(crate::terminal::Size {
+                columns: input.read_u16().await?,
+                rows: input.read_u16().await?,
+                width: 0,
+                height: 0,
+            })?;
+        } else {
+            let data = buffer.get_mut(..n).ok_or_else(invalid)?;
+            input.read_exact(data).await?;
+            master.write_all(data).await?;
+        }
+    }
+}
+
+pub(crate) enum PtyInput {
+    Native(std::sync::Arc<crate::pty::Master>),
+    Relay(RelayInput),
+}
+pub(crate) struct RelayInput {
+    frames: tokio::sync::mpsc::Sender<Frame>,
+    writer: tokio::task::JoinHandle<()>,
+}
+struct Frame {
+    bytes: Vec<u8>,
+    done: Option<tokio::sync::oneshot::Sender<io::Result<()>>>,
+}
+impl PtyInput {
+    pub(crate) fn relay(mut stdin: process::ChildStdin) -> Self {
+        let (frames, mut rx) = tokio::sync::mpsc::channel::<Frame>(16);
+        let writer = tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                let result = async {
+                    stdin.write_all(&frame.bytes).await?;
+                    stdin.flush().await
+                }
+                .await;
+                let failed = result.is_err();
+                if let Some(done) = frame.done {
+                    let _ = done.send(result);
+                }
+                if failed {
+                    break;
+                }
+            }
+        });
+        Self::Relay(RelayInput { frames, writer })
+    }
+    pub(crate) async fn write_all(&self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Native(master) => master.write_all(data).await,
+            Self::Relay(r) => {
+                for piece in data.chunks(CHUNK) {
+                    let mut bytes = (piece.len() as u32).to_be_bytes().to_vec();
+                    bytes.extend_from_slice(piece);
+                    let (done, reply) = tokio::sync::oneshot::channel();
+                    r.frames
+                        .send(Frame {
+                            bytes,
+                            done: Some(done),
+                        })
+                        .await
+                        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    reply.await.map_err(|_| io::ErrorKind::BrokenPipe)??;
+                }
+                Ok(())
+            }
+        }
+    }
+    pub(crate) fn resize(&self, size: crate::terminal::Size) -> io::Result<()> {
+        match self {
+            Self::Native(master) => master.resize(size),
+            Self::Relay(r) => {
+                if size.columns > i16::MAX as u16 || size.rows > i16::MAX as u16 {
+                    return Err(invalid());
+                }
+                let mut bytes = 0u32.to_be_bytes().to_vec();
+                bytes.extend(size.columns.to_be_bytes());
+                bytes.extend(size.rows.to_be_bytes());
+                r.frames
+                    .try_send(Frame { bytes, done: None })
+                    .map_err(|e| io::Error::other(e.to_string()))
+            }
+        }
+    }
+    pub(crate) fn close(&self) {
+        match self {
+            Self::Native(master) => master.close(),
+            Self::Relay(r) => r.writer.abort(),
+        }
+    }
 }

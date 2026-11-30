@@ -343,6 +343,16 @@ fn conpty_input_resize_and_exit_over_authenticated_quic() {
 #[test]
 #[ignore = "requires a Windows Server with two provisioned Session accounts"]
 fn two_windows_accounts_cannot_attach_to_each_others_retained_sessions() {
+    two_account_reconnect(false);
+}
+
+#[test]
+#[ignore = "requires a Windows Server with two provisioned S4U accounts"]
+fn two_s4u_accounts_reconnect_to_their_own_conpty_sessions() {
+    two_account_reconnect(true);
+}
+
+fn two_account_reconnect(pty: bool) {
     let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
     let port = env("STPT_TEST_PORT").parse().unwrap();
     let fingerprint = env("STPT_TEST_FINGERPRINT");
@@ -358,14 +368,21 @@ fn two_windows_accounts_cannot_attach_to_each_others_retained_sessions() {
             for (i,sid) in sids.iter().enumerate() {
                 let peer = login(i).await;
                 let open = terminal::Open {
-                    command: Some(terminal::Command::Line(
-                        "Write-Output ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value); while ($null -ne ($line = [Console]::ReadLine())) { [Console]::WriteLine($line) }".into()
-                    )),
+                    command: (!pty).then(||terminal::Command::Line("Write-Output ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value); while ($null -ne ($line = [Console]::ReadLine())) { [Console]::WriteLine($line) }".into())),
+                    term:pty.then(||"xterm-256color".into()),
+                    size:pty.then_some(terminal::Size{columns:100,rows:30,width:0,height:0}),
                     detach_timeout: Some(60),
                     ..Default::default()
                 };
-                let (_send, mut recv, attached) = peer.open(open).await;
-                read_until(&mut recv, &format!("{sid}\r\n")).await;
+                let (mut send, mut recv, attached) = peer.open(open).await;
+                if pty {
+                    let probe = b"$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; Write-Output ('sid='+$sid+' width='+[Console]::WindowWidth); $saved=Read-Host; Write-Output ('saved='+$saved); $next=Read-Host; Write-Output ('resumed='+$saved+'/'+$next+'/'+[Console]::WindowWidth); exit 23\r";
+                    wire::write_message(&mut send,&terminal::data(wire::TERMINAL_DATA,probe),65535).await.unwrap();
+                    read_until(&mut recv,&format!("sid={sid} width=100")).await;
+                    let data=terminal::data(wire::TERMINAL_DATA,format!("before-{i}\r").as_bytes());
+                    wire::write_message(&mut send,&data,65535).await.unwrap();
+                    read_until(&mut recv,&format!("saved=before-{i}")).await;
+                }else{read_until(&mut recv, &format!("{sid}\r\n")).await;}
                 ids.push(attached.session);
                 peer.close().await;
             }
@@ -379,19 +396,27 @@ fn two_windows_accounts_cannot_attach_to_each_others_retained_sessions() {
                 let own = terminal::Open {session: Some(ids[i]), ..Default::default()};
                 let (mut tx, mut rx, attached) = peer.open(own).await;
                 assert_eq!(attached.session, ids[i]);
+                if pty {
+                    let size=terminal::Size{columns:132,rows:40,width:0,height:0};
+                    wire::write_message(&mut tx,&size.resize_message(),65535).await.unwrap();
+                    let data=terminal::data(wire::TERMINAL_DATA,format!("after-{i}\r").as_bytes());
+                    wire::write_message(&mut tx,&data,65535).await.unwrap();
+                    read_until(&mut rx,&format!("resumed=before-{i}/after-{i}/132")).await;
+                } else {
                 let marker = format!("reattached-{i}");
                 let data = terminal::data(wire::TERMINAL_DATA, format!("{marker}\r\n").as_bytes());
                 wire::write_message(&mut tx,&data,65535).await.unwrap();
                 read_until(&mut rx,&format!("{marker}\r\n")).await;
                 wire::write_message(&mut tx,&terminal::eof(),65535).await.unwrap();
+                }
                 loop {
                     let frame=wire::read_message(&mut rx,65535).await.unwrap().unwrap();
                     if frame.kind == wire::TERMINAL_EXIT {
-                        assert_eq!(terminal::Exit::from_message(&frame).unwrap(),terminal::Exit::Code(0));
+                        assert_eq!(terminal::Exit::from_message(&frame).unwrap(),terminal::Exit::Code(if pty{23}else{0}));
                         break;
                     }
                     // PowerShell can flush its progress stream to stderr during exit.
-                    assert_eq!(frame.kind, wire::TERMINAL_STDERR);
+                    assert_eq!(frame.kind, if pty{wire::TERMINAL_DATA}else{wire::TERMINAL_STDERR});
                     terminal::data_of(&frame).unwrap();
                 }
                 tx.finish().unwrap();

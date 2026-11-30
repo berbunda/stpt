@@ -236,8 +236,11 @@ impl Store {
         let spawn = |io| process::spawn_in(&account, &program, &env, io, namespace.clone());
         #[cfg(not(target_os = "linux"))]
         let spawn = |io| process::spawn(&account, &program, &env, io);
-        let (io, output, child) = match (open.size, &open.term) {
-            (Some(size), Some(term)) => {
+        let native_pty = open.size.zip(open.term.as_ref());
+        #[cfg(windows)]
+        let native_pty = native_pty.filter(|_| !account.s4u);
+        let (io, output, child) = match native_pty {
+            Some((size, term)) => {
                 let Pty { master, slave } =
                     Pty::open(size).map_err(|e| rejected(format!("PTY: {e}")))?;
                 let slave = Io::Pty {
@@ -246,7 +249,11 @@ impl Store {
                 };
                 let child = spawn(slave).map_err(spawn_failed)?;
                 let master = Arc::new(master);
-                (SessionIo::Pty(master.clone()), Output::Pty(master), child)
+                #[cfg(windows)]
+                let input = crate::windows_session::PtyInput::Native(master.clone());
+                #[cfg(unix)]
+                let input = master.clone();
+                (SessionIo::Pty(input), Output::Pty(master), child)
             }
             _ => {
                 let mut child = spawn(Io::Pipes).map_err(spawn_failed)?;
@@ -272,13 +279,30 @@ impl Store {
                     .map_err(|_| rejected("S4U command startup timed out".into()))?
                     .map_err(spawn_failed)?;
                 }
+                #[cfg(windows)]
+                let owner_pty = account.s4u && open.size.is_some() && open.term.is_some();
+                #[cfg(windows)]
+                if owner_pty {
+                    // ConPTY combines both child streams. Relay diagnostics are local.
+                    drop(child.stderr.take());
+                }
                 let output = Output::Pipes {
                     stdout: child.stdout.take(),
                     stderr: child.stderr.take(),
                     err_buf: vec![0; READ_SIZE],
                 };
-                let stdin = tokio::sync::Mutex::new(child.stdin.take());
-                (SessionIo::Pipes(stdin), output, child)
+                let stdin = child.stdin.take();
+                #[cfg(windows)]
+                let input = if owner_pty {
+                    SessionIo::Pty(crate::windows_session::PtyInput::relay(
+                        stdin.ok_or_else(|| rejected("missing relay stdin".into()))?,
+                    ))
+                } else {
+                    SessionIo::Pipes(tokio::sync::Mutex::new(stdin))
+                };
+                #[cfg(unix)]
+                let input = SessionIo::Pipes(tokio::sync::Mutex::new(stdin));
+                (input, output, child)
             }
         };
         let session = Arc::new(Session {
@@ -483,7 +507,10 @@ struct Inner {
 }
 
 enum SessionIo {
+    #[cfg(unix)]
     Pty(Arc<Master>),
+    #[cfg(windows)]
+    Pty(crate::windows_session::PtyInput),
     Pipes(tokio::sync::Mutex<Option<ChildStdin>>),
 }
 
@@ -855,6 +882,7 @@ impl Session {
         {
             if let Err(e) = master.resize(size) {
                 tracing::debug!(error = %e, "PTY resize failed");
+                return;
             }
             inner.size = Some(size);
         }
