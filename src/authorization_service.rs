@@ -39,6 +39,10 @@ fn unavailable() -> Failure {
 }
 
 struct Authority {
+    #[cfg(windows)]
+    served_sid: String,
+    #[cfg(windows)]
+    session_accounts: std::collections::BTreeMap<String, String>,
     policy: Authorizer,
     key: hmac::Key,
     config: PathBuf,
@@ -50,6 +54,10 @@ impl Authority {
         let key = hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
             .map_err(|_| io::Error::other("authorization key generation failed"))?;
         Ok(Self {
+            #[cfg(windows)]
+            served_sid: crate::windows_security::current_sid_text()?,
+            #[cfg(windows)]
+            session_accounts: Default::default(),
             policy,
             key,
             config,
@@ -65,10 +73,30 @@ impl Authority {
             Rights::Unrestricted => u16::MAX,
             Rights::Allow(bits) => bits,
         };
-        let ticket = self.issue(binding, bits, &accepted.account);
+        #[cfg(windows)]
+        let (sid, bits) = match self.session_accounts.get(&accepted.account) {
+            Some(sid) => (
+                sid,
+                bits & ((1 << Right::Create as u8)
+                    | (1 << Right::Attach as u8)
+                    | (1 << Right::List as u8)
+                    | (1 << Right::Manage as u8)),
+            ),
+            None => (&self.served_sid, bits),
+        };
+        #[cfg(windows)]
+        let subject = format!("{}\0{}", accepted.account, sid);
+        #[cfg(not(windows))]
+        let subject = accepted.account;
+        let ticket = self.issue(binding, bits, &subject);
         let mut reply = vec![1];
         reply.extend_from_slice(binding);
         reply.extend(ticket);
+        #[cfg(windows)]
+        {
+            reply.extend_from_slice(sid.as_bytes());
+            reply.push(0);
+        }
         reply.extend_from_slice(accepted.label.as_deref().unwrap_or("").as_bytes());
         reply
     }
@@ -168,6 +196,11 @@ pub(crate) fn run() -> io::Result<()> {
     let dir = args.next().ok_or_else(invalid)?;
     let audit = args.next().ok_or_else(invalid)?;
     let served_account = args.next().ok_or_else(invalid)?;
+    #[cfg(windows)]
+    let served_sid = args
+        .next()
+        .and_then(|v| v.into_string().ok())
+        .ok_or_else(invalid)?;
     let expected_identity = args.next().ok_or_else(invalid)?;
     let path = args.next().map(PathBuf::from);
     let mut out = io::stdout().lock();
@@ -190,6 +223,8 @@ pub(crate) fn run() -> io::Result<()> {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
         }
+        #[cfg(windows)]
+        let mut session_accounts = std::collections::BTreeMap::new();
         let policies = match &path {
             Some(p) => {
                 let config = config::load_server(Some(p))
@@ -223,22 +258,42 @@ pub(crate) fn run() -> io::Result<()> {
                         ));
                     }
                 }
+                #[cfg(windows)]
+                {
+                    session_accounts = config.windows_session_accounts;
+                    for (name, sid) in &session_accounts {
+                        crate::windows_session::check_local_account(name, sid)?;
+                        if served_account.to_str() == Some(name) || sid == &served_sid {
+                            return Err(invalid());
+                        }
+                    }
+                }
                 config.user_ca
             }
             None => Vec::new(),
         };
         let accounts = SystemAccounts::new(audit == "audit");
         #[cfg(windows)]
-        let accounts = accounts.for_transport(served_account.into_string().map_err(|_| invalid())?);
+        let accounts = accounts.for_transport(
+            served_account.into_string().map_err(|_| invalid())?,
+            session_accounts.keys().cloned().collect(),
+        );
         #[cfg(not(windows))]
         let _ = served_account;
         let policy = Authorizer::new(dir.into(), Box::new(accounts));
         policy.replace_ca(policies)?;
-        Authority::new(
+        let service = Authority::new(
             policy,
             path.clone().unwrap_or_else(config::server_path),
             path.is_some(),
-        )
+        )?;
+        #[cfg(windows)]
+        let service = Authority {
+            served_sid,
+            session_accounts,
+            ..service
+        };
+        Ok(service)
     };
     let mut authority = match start() {
         Ok(a) => a,
@@ -344,6 +399,8 @@ impl Service {
             dir.into(),
             if audit { "audit" } else { "plain" }.into(),
             served.into(),
+            #[cfg(windows)]
+            crate::windows_security::current_sid_text()?.into(),
             identity.into(),
         ];
         args.extend(path.map(|p| p.as_os_str().to_owned()));
@@ -498,6 +555,12 @@ impl Service {
             return Err(unavailable());
         }
         let (ticket, label) = fields.split_first_chunk::<34>().ok_or_else(unavailable)?;
+        #[cfg(windows)]
+        let (sid, label) = {
+            let end = label.iter().position(|&b| b == 0).ok_or_else(unavailable)?;
+            let sid = std::str::from_utf8(&label[..end]).map_err(|_| unavailable())?;
+            (sid.to_owned(), &label[end + 1..])
+        };
         let label = if label.is_empty() {
             None
         } else {
@@ -510,6 +573,8 @@ impl Service {
         };
         Ok(Some((
             Grant {
+                #[cfg(windows)]
+                sid,
                 service: self.clone(),
                 ticket: *ticket,
             },
@@ -520,6 +585,8 @@ impl Service {
 
 #[derive(Clone)]
 pub(crate) struct Grant {
+    #[cfg(windows)]
+    pub(crate) sid: String,
     service: Service,
     ticket: Ticket,
 }
@@ -536,6 +603,11 @@ impl Grant {
         request.extend(self.ticket);
         request.push(right as u8);
         request.extend_from_slice(account.as_bytes());
+        #[cfg(windows)]
+        {
+            request.push(0);
+            request.extend_from_slice(self.sid.as_bytes());
+        }
         match self.service.rpc(request).await?.as_slice() {
             [0] => Ok(false),
             [1] => Ok(true),

@@ -28,9 +28,32 @@ pub fn system_environment(_: &[&str]) -> Vec<(String, String)> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
     pub name: String,
+    pub(crate) sid: String,
+    pub(crate) s4u: bool,
     home: PathBuf,
 }
 impl Account {
+    pub(crate) fn session(name: &str, sid: &str) -> io::Result<Option<Self>> {
+        if let Some(local) = Self::lookup(name)? {
+            return Ok((local.sid == sid).then_some(local));
+        }
+        if !crate::windows_session::valid_user_sid(sid)
+            || sid == crate::windows_security::current_sid_text()?
+        {
+            return Ok(None);
+        }
+        // This directory is used only by the transport-side IPC relay.
+        let home = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .ok_or_else(|| io::Error::other("missing SystemRoot"))?;
+        Ok(Some(Self {
+            name: name.into(),
+            sid: sid.into(),
+            s4u: true,
+            home,
+        }))
+    }
+
     pub fn file_worker(&self, peer_limit: u64, max_size: u64) -> io::Result<tokio::process::Child> {
         self.worker_command("__stpt-file-worker")?
             .arg(peer_limit.to_string())
@@ -38,16 +61,21 @@ impl Account {
             .spawn()
     }
     pub(crate) fn worker_command(&self, role: &str) -> io::Result<tokio::process::Command> {
-        if Self::lookup(&self.name)?.as_ref() != Some(self) {
+        if (self.s4u && role != crate::session_output::ROLE)
+            || (!self.s4u && Self::lookup(&self.name)?.as_ref() != Some(self))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Account changed",
             ));
         }
         let mut command = tokio::process::Command::new(std::env::current_exe()?);
+        if !self.s4u {
+            command.arg(role).env_clear();
+        } else {
+            command.args([crate::windows_session::CLIENT, &self.sid, "replay"]);
+        }
         command
-            .arg(role)
-            .env_clear()
             .current_dir(
                 std::env::var_os("SystemRoot")
                     .ok_or_else(|| io::Error::other("SystemRoot unavailable"))?,
@@ -80,6 +108,8 @@ impl Account {
             .ok_or_else(|| io::Error::other("USERPROFILE unavailable"))?;
         Ok(Some(Self {
             name: name.into(),
+            sid: crate::windows_security::current_sid_text()?,
+            s4u: false,
             home,
         }))
     }
@@ -335,10 +365,27 @@ pub fn spawn(
     env: &[(String, String)],
     io: Io,
 ) -> io::Result<Child> {
-    if Account::lookup(&account.name)?.as_ref() != Some(account) {
-        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
-    }
-    let (executable, args) = shell(account, program)?;
+    let (executable, args) = if !account.s4u {
+        if Account::lookup(&account.name)?.as_ref() != Some(account) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        shell(account, program)?
+    } else {
+        if !matches!(io, Io::Pipes) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "S4U ConPTY unavailable",
+            ));
+        }
+        (
+            std::env::current_exe()?,
+            vec![
+                crate::windows_session::CLIENT.into(),
+                account.sid.clone(),
+                "command".into(),
+            ],
+        )
+    };
     let app = wide(executable.as_os_str())?;
     let mut line = command_line(&executable, &args)?;
     let home = wide(account.home.as_os_str())?;
@@ -483,7 +530,7 @@ pub fn spawn(
     }
 }
 pub async fn signal_group(account: &Account, group: Pid, signal: Signal) -> io::Result<()> {
-    if Account::lookup(&account.name)?.as_ref() != Some(account) {
+    if Account::session(&account.name, &account.sid)?.as_ref() != Some(account) {
         return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     if matches!(signal, Signal::SIGTERM | Signal::SIGKILL | Signal::SIGHUP)

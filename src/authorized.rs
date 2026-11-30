@@ -133,12 +133,15 @@ pub trait Accounts: Send + Sync {
 pub struct SystemAccounts {
     #[cfg(windows)]
     transport: Option<String>,
+    #[cfg(windows)]
+    session_names: Vec<String>,
     #[cfg(unix)]
     deny_root: bool,
 }
 impl SystemAccounts {
     #[cfg(windows)]
-    pub fn for_transport(mut self, name: String) -> Self {
+    pub fn for_transport(mut self, name: String, session_names: Vec<String>) -> Self {
+        self.session_names = session_names;
         self.transport = Some(name);
         self
     }
@@ -148,6 +151,8 @@ impl SystemAccounts {
             deny_root: _deny_root,
             #[cfg(windows)]
             transport: None,
+            #[cfg(windows)]
+            session_names: Vec::new(),
         }
     }
 }
@@ -163,7 +168,7 @@ impl Accounts for SystemAccounts {
     fn exists(&self, name: &str) -> bool {
         self.transport.as_ref().map_or_else(
             || matches!(crate::process::Account::lookup(name), Ok(Some(_))),
-            |served| name == served,
+            |served| name == served || self.session_names.iter().any(|n| n == name),
         )
     }
 }

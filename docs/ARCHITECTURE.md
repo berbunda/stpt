@@ -421,4 +421,12 @@ With the configured TLS signing service, the transport retains the QUIC endpoint
 
 ## Session replay and Attachment IDs (RJ001, 0.7.14-0)
 
+Since 0.7.14-1 the Windows transport passes its token SID and served Account name to the authorization process at startup. The authorization process includes both in the Connection grant MAC. Session creation and direct attach check the grant SID against the Session Account. The replay child checks the expected SID against its own process token before accepting output.
+
 A Session starts one child under its OS Account. The child verifies its OS identity at startup, pins the Session ID and owner, stores the bounded replay buffer and terminal modes, and assigns Attachment IDs. On attach it checks the requested ID and authenticated Account before returning any replay. Its private pipes stay with the Session when a Connection closes. The transport reserves Session names and quotas before process creation. It still supervises commands, PTYs, retention deadlines and live Attachments. [Implementation and native checks](RJ001_DESIGN.md#account-owned-session-replay-0714-0)
+
+## Windows S4U Session launch (RJ001, 0.7.15-0)
+
+The authorization process checks each configured local name against its OS SID at startup and binds that SID, the Account name, rights and Connection exporter into the grant. For an additional Account the transport runs two relays, one for replay and one for the command. Each activation runs the fixed S4U action with a fresh instance ID. The worker creates local first-instance pipes restricted to the owner and transport. The relay verifies the pipe owner before sending Session data. The replay child checks its own name and SID before accepting the Session scope. The command starts under the worker's token in a kill-on-close Job. The transport waits for confirmation of process creation before publishing the Session. Closing the control pipe releases the worker's supervision of the process tree. QUIC disconnects leave these IPC connections intact.
+
+The transport retains the Session registry, timers and live Attachment routing. Additional Accounts currently use pipe-based commands. ConPTY, Session-local Job membership and history producer identification still use the transport's native process backend.

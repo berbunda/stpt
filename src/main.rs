@@ -66,7 +66,11 @@ mod tls;
 mod tls_signer;
 mod trust;
 #[cfg(windows)]
+mod windows_pipe;
+#[cfg(windows)]
 mod windows_security;
+#[cfg(windows)]
+mod windows_session;
 mod wire;
 
 #[cfg(test)]
@@ -77,6 +81,15 @@ use std::io::Write;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if let Some(role) = std::env::args().nth(1)
+        && matches!(
+            role.as_str(),
+            windows_session::WORKER | windows_session::CLIENT
+        )
+    {
+        std::process::exit(windows_session::entry(&role));
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(session_output::ROLE)) {
         return if session_output::run().is_ok() {
             ExitCode::SUCCESS

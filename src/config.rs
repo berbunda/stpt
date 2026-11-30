@@ -84,6 +84,10 @@ pub struct ServerConfig {
     pub authorized_keys: Option<PathBuf>,
     /// Dedicated authorization process identity (Linux login or Windows local account SID).
     pub authorization_account: Option<String>,
+    /// Local Windows Accounts with pre-provisioned S4U Session tasks, by token SID.
+    #[cfg(windows)]
+    #[serde(default)]
+    pub windows_session_accounts: std::collections::BTreeMap<String, String>,
     /// Output still sent after the primary process of a Session exited: 0–60 seconds,
     /// fractions allowed (PROTOCOL.md §14.10).
     // Server mode is Unix only for now (gate G2).

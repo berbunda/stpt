@@ -92,7 +92,17 @@ pub(crate) fn run() -> io::Result<()> {
     let own = nix::unistd::User::from_name(&scope.1)?
         .is_some_and(|user| user.uid == nix::unistd::geteuid());
     #[cfg(windows)]
-    let own = Account::current_name()? == scope.1;
+    let own = {
+        let expected = crate::windows_security::current_sid_text()?;
+        let mut sid = vec![0; expected.len()];
+        let mut length = [0; 2];
+        input.read_exact(&mut length)?;
+        if usize::from(u16::from_be_bytes(length)) != sid.len() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        input.read_exact(&mut sid)?;
+        sid == expected.as_bytes() && Account::current_name()? == scope.1
+    };
     if !own {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -206,6 +216,13 @@ impl Service {
             input.write_u64(capacity as u64).await?;
             input.write_u8(u8::from(pty)).await?;
             write_scope(&mut input, id, &account.name).await?;
+            #[cfg(windows)]
+            {
+                input
+                    .write_u16(u16::try_from(account.sid.len()).map_err(|_| invalid())?)
+                    .await?;
+                input.write_all(account.sid.as_bytes()).await?;
+            }
             input.flush().await?;
             if output.read_u8().await? != READY {
                 return Err(invalid());

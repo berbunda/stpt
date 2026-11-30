@@ -382,10 +382,18 @@ fn two_windows_accounts_cannot_attach_to_each_others_retained_sessions() {
                 let marker = format!("reattached-{i}");
                 let data = terminal::data(wire::TERMINAL_DATA, format!("{marker}\r\n").as_bytes());
                 wire::write_message(&mut tx,&data,65535).await.unwrap();
-                read_until(&mut rx,&marker).await;
+                read_until(&mut rx,&format!("{marker}\r\n")).await;
                 wire::write_message(&mut tx,&terminal::eof(),65535).await.unwrap();
-                let exit=wire::read_message(&mut rx,65535).await.unwrap().unwrap();
-                assert_eq!(terminal::Exit::from_message(&exit).unwrap(),terminal::Exit::Code(0));
+                loop {
+                    let frame=wire::read_message(&mut rx,65535).await.unwrap().unwrap();
+                    if frame.kind == wire::TERMINAL_EXIT {
+                        assert_eq!(terminal::Exit::from_message(&frame).unwrap(),terminal::Exit::Code(0));
+                        break;
+                    }
+                    // PowerShell can flush its progress stream to stderr during exit.
+                    assert_eq!(frame.kind, wire::TERMINAL_STDERR);
+                    terminal::data_of(&frame).unwrap();
+                }
                 tx.finish().unwrap();
                 peer.close().await;
             }

@@ -179,6 +179,8 @@ async fn history_scenarios(h: Arc<crate::history::Service>, cli: Option<std::ffi
             store
                 .create(
                     &owner,
+                    #[cfg(windows)]
+                    &crate::windows_security::current_sid_text().unwrap(),
                     key,
                     &Open {
                         command: Some(Command::Line(cmd)),

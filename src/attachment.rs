@@ -199,7 +199,13 @@ async fn attach(
     };
     let Some(id) = open.session else {
         let session = store
-            .create(&channel.account, channel.key.clone(), open)
+            .create(
+                &channel.account,
+                #[cfg(windows)]
+                &channel.rights.sid,
+                channel.key.clone(),
+                open,
+            )
             .await?;
         // The creator receives all output from the start.
         let request = AttachRequest {
@@ -220,9 +226,11 @@ async fn attach(
             "this Connection is attached to the Session already",
         ));
     }
-    let session = store
-        .get(&channel.account, id)
-        .ok_or_else(|| Failure::new(Code::SessionNotFound, "attach: no such Session"))?;
+    let session = store.get(&channel.account, id);
+    #[cfg(windows)]
+    let session = session.filter(|s| s.owner_sid() == channel.rights.sid);
+    let session =
+        session.ok_or_else(|| Failure::new(Code::SessionNotFound, "attach: no such Session"))?;
     let request = AttachRequest {
         replay: match open.resume {
             Some(offset) => Replay::Resume(offset),

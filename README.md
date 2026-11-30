@@ -53,7 +53,7 @@ Every command with `ACCOUNT@HOST` also accepts `--fingerprint SHA256:...` (see S
 
 - The default port is 843 (UDP). IPv6 addresses go in brackets: `alice@[2001:db8::1]:843`.
 - `SESSION` is a Session ID, a unique prefix of it, or a Session name.
-- `stpt server` runs the Server, every other command the Client. Server mode is available on Linux and Windows 11 (ConPTY). Windows currently serves only its own process Account/token; file operations use the same Account/token on local volume drives (G3 resolved).
+- `stpt server` runs the Server, every other command the Client. Server mode is available on Linux and Windows 11 (ConPTY). Windows supports additional local Accounts for pipe-based Sessions through provisioned S4U tasks. File operations use the transport Account on local volume drives (G3 resolved).
 - `stpt help COMMAND` shows the options of a command.
 - Messages go to standard error. `-v` shows more (`-vv`, `-vvv` even more), `-q` errors only. The Server logs to standard error, which systemd keeps in the journal.
 
@@ -96,7 +96,7 @@ A lost connection in `connect` is repaired automatically: the Client notices it 
 - `exec` does not reconnect: it reports the lost connection and exits with 255. Input is not numbered like output, so reconnecting could silently lose part of what a pipe sends to the command.
 
 # Files
-`stpt fs` transfers regular files and manages files on Linux and Windows Servers under the Account's filesystem permissions. It needs no terminal or Session. Linux Server paths are absolute POSIX paths; Windows Server paths are absolute local-volume drive paths. Local paths use the Client's native syntax. Windows serves the same exact current Account/token as its terminal service (see Windows Server below); G3 is resolved in 0.4.1-0.
+`stpt fs` transfers regular files and manages files on Linux and Windows Servers under the Account's filesystem permissions. It needs no terminal or Session. Linux Server paths are absolute POSIX paths; Windows Server paths are absolute local-volume drive paths. Local paths use the Client's native syntax. The Windows file service uses the transport Account/token; G3 is resolved in 0.4.1-0.
 
 ```
 stpt fs push alice@host ./local.bin /home/alice/remote.bin
@@ -197,7 +197,23 @@ The Server starts one authorization service before listening. It checks Account 
 On Linux and Windows, each authenticated Connection has a separate process that parses control requests and Channel openings, decodes incoming Channel frames and encodes outgoing frames. The Server admits up to 128 such workers. If it cannot start an isolated worker, the Connection closes. Linux requires procfs, `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11 or later) and seccomp filter support. The filter supports little-endian x86-64 and AArch64. Windows uses restricted tokens, local named pipes and Job objects. [Server architecture](docs/ARCHITECTURE.md)
 
 # Windows Server
-Windows 11 runs terminal Sessions through ConPTY and commands through built-in Windows PowerShell (`-NoProfile`). The Account is the exact canonical name returned by `[Environment]::UserName` on the Server. It must match the Account in `ACCOUNT@HOST` and its authorized-keys filename. Domain aliases and other Accounts are refused; no password logon, S4U, Account switching or impersonation is performed. Account commands use the Server's current token, including its elevation state. Run it with the token you intend to grant the authorized keys.
+Windows 11 runs terminal Sessions through ConPTY and commands through built-in Windows PowerShell. By default the Server serves the canonical Account name returned by `[Environment]::UserName`. Commands for that Account use the transport token, including its elevation state.
+
+## Additional local Accounts
+
+For pipe-based commands such as `stpt exec`, provision a Task Scheduler S4U task for each additional local Account. Give the user the **Log on as a batch job** right. Install the Server binary and its runtime in a directory writable only by trusted administrators. The task runs the installed binary at limited privilege under the Session owner's SID. Use a fixed action, allow parallel instances and disable the task execution time limit so that Sessions can survive long disconnects.
+
+Name the task `\STPT-Session-<owner SID>`. Its action arguments are `__stpt-session-s4u <transport SID> $(Arg0)`. Task Scheduler substitutes a fresh hexadecimal instance ID. Grant the transport read and execute access to the task. An administrator registers the task with logon type `TASK_LOGON_S4U` and supplies the owner's credential once. The Server configuration contains only names and SIDs. The VM fixture shows the Task Scheduler registration calls. [Windows fixture](tests/session_accounts_windows.ps1)
+
+Put the user's public key in `authorized_keys\ACCOUNT` and add a table to the Server configuration. Replace the example with the canonical name and SID reported by `Get-LocalUser`.
+
+```toml
+[windows_session_accounts]
+alice = 'S-1-5-21-111111111-222222222-333333333-1001'
+```
+
+These Accounts support Session creation, listing, management and reattachment, subject to their authorized-key rights. The Windows transport Account continues to provide ConPTY, file operations and TCP forwarding. S4U Sessions currently use pipes for standard input, output and error.
+
 
 Default Server files are under `%PROGRAMDATA%\stpt`. For a foreground Server without administrator setup, choose a dedicated directory under your own `%LOCALAPPDATA%`, create its `authorized_keys` subdirectory and pass an explicit configuration file. Protect the directory, configuration and authorized keys from writes by other ordinary Accounts. For example, in PowerShell, for a new directory you own:
 

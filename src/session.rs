@@ -174,20 +174,31 @@ impl Store {
     pub async fn create(
         self: &Arc<Self>,
         owner: &str,
+        #[cfg(windows)] expected_sid: &str,
         creator: KeyInfo,
         open: &Open,
     ) -> Result<Arc<Session>, Failure> {
         let rejected = |reason: String| Failure::new(Code::ChannelRejected, reason);
         let name = owner.to_owned();
+        #[cfg(windows)]
+        let sid = expected_sid.to_owned();
         let (account, system) = tokio::task::spawn_blocking(move || {
             let system = process::system_environment(&process::SYSTEM_ENVIRONMENT);
-            (Account::lookup(&name), system)
+            #[cfg(windows)]
+            let account = Account::session(&name, &sid);
+            #[cfg(unix)]
+            let account = Account::lookup(&name);
+            (account, system)
         })
         .await
         .map_err(|e| rejected(e.to_string()))?;
         let account = account
             .map_err(|e| rejected(format!("Account lookup: {e}")))?
             .ok_or_else(|| rejected("the Account no longer exists".into()))?;
+        #[cfg(windows)]
+        if account.sid != expected_sid {
+            return Err(rejected("Session account SID changed".into()));
+        }
 
         let id = SessionId::generate();
         let reservation = self.reserve(owner, &open.name, id)?;
@@ -239,6 +250,28 @@ impl Store {
             }
             _ => {
                 let mut child = spawn(Io::Pipes).map_err(spawn_failed)?;
+                #[cfg(windows)]
+                if account.s4u {
+                    let request =
+                        crate::windows_session::command_request(open, id, self.policy.exit_grace);
+                    timeout(Duration::from_secs(12), async {
+                        let stdin = child.stdin.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?;
+                        stdin.write_u32(request.len() as u32).await?;
+                        stdin.write_all(&request).await?;
+                        stdin.flush().await?;
+                        let stdout = child
+                            .stdout
+                            .as_mut()
+                            .ok_or(std::io::ErrorKind::BrokenPipe)?;
+                        if stdout.read_u8().await? != crate::windows_session::READY {
+                            return Err(std::io::ErrorKind::InvalidData.into());
+                        }
+                        Ok::<(), std::io::Error>(())
+                    })
+                    .await
+                    .map_err(|_| rejected("S4U command startup timed out".into()))?
+                    .map_err(spawn_failed)?;
+                }
                 let output = Output::Pipes {
                     stdout: child.stdout.take(),
                     stderr: child.stderr.take(),
@@ -371,7 +404,7 @@ impl Store {
 }
 
 /// Environment variables taken from the Client (§14.6): the default allowlist.
-fn allowed(name: &str) -> bool {
+pub(crate) fn allowed(name: &str) -> bool {
     name == "LANG" || name.starts_with("LC_")
 }
 
@@ -514,6 +547,10 @@ pub struct AttachmentView {
 }
 
 impl Session {
+    #[cfg(windows)]
+    pub(crate) fn owner_sid(&self) -> &str {
+        &self.account.sid
+    }
     #[cfg(target_os = "linux")]
     pub fn owns_local_process(&self, pid: i32, uid: u32) -> bool {
         pid > 0
