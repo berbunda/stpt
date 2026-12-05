@@ -68,7 +68,23 @@ mod server {
             binary: Option<&Path>,
         ) -> Self {
             let config = server_config(name, extra);
+            #[cfg(target_os = "linux")]
+            if name == "transport-restart-pty" {
+                std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
             let fp = stdout(&stpt(&["server", "--fingerprint", "--config", &config]));
+            #[cfg(target_os = "linux")]
+            if name == "transport-restart-pty"
+                && let Ok(net) = std::env::var("STPT_TEST_TRANSPORT_ACCOUNT")
+            {
+                let net = nix::unistd::User::from_name(&net).unwrap().unwrap();
+                nix::unistd::chown(
+                    &Path::new(&config).with_file_name("server_key"),
+                    Some(net.uid),
+                    Some(net.gid),
+                )
+                .unwrap();
+            }
             let account = account.map(str::to_owned).unwrap_or_else(|| {
                 String::from_utf8(Command::new("id").arg("-un").output().unwrap().stdout)
                     .unwrap()
@@ -80,7 +96,16 @@ mod server {
                 .join(&account);
             std::fs::write(&keys, format!("{TEST_USER_KEY_LINE}\n")).unwrap();
             std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o644)).unwrap();
-            let arguments = ["--listen", "127.0.0.1:0", "--config", &config];
+            let port = if name == "transport-restart-pty" {
+                std::env::var("STPT_TEST_LISTEN_PORT")
+                    .ok()
+                    .map(|p| p.parse::<u16>().unwrap())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let address = format!("127.0.0.1:{port}");
+            let arguments = ["--listen", &address, "--config", &config];
             let server = match binary {
                 Some(binary) => RunningServer::start_binary(binary, &arguments),
                 None => RunningServer::start(&arguments),
@@ -791,6 +816,47 @@ mod server {
         super::quic::runtime().unwrap().block_on(async{tokio::time::timeout(std::time::Duration::from_secs(8),async{let client=Raw::login(&s).await;let fresh=request(2,&target,Value::Array(vec![Value::Uint(0)]),Some(6),1);let(mut send,mut recv,a)=client.open(&fresh).await;assert_eq!(a.kind,p::ACCEPTED);send.finish().unwrap();assert!(matches!(wire::read_message(&mut recv,65535).await,Err(wire::StreamError::Reset(code)) if code==wire::Code::NoError.varint()),"interrupted upload must be Channel-local");assert!(client.connection.close_reason().is_none());let q=Message::new(wire::FILE_REQUEST,vec![(0,Value::Uint(0)),(1,Value::Uint(3)),(2,path(&target))]);let(_,_,m)=client.open(&q).await;assert_eq!(p::status(&m).unwrap(),p::Status::NotFound);client.close().await;}).await.unwrap();});
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root for protected audit storage"]
+    fn mandatory_audit_blocks_exec_until_journal_recovers() {
+        let audit = PathBuf::from("/root").join(format!("stpt-rj001-audit-{}", std::process::id()));
+        std::fs::create_dir(&audit).unwrap();
+        let settings = format!("[audit]\ndirectory='{}'\nmandatory=true", audit.display());
+        let account =
+            std::env::var("STPT_TEST_OWNER").expect("set STPT_TEST_OWNER to a login Account");
+        let user = nix::unistd::User::from_name(&account).unwrap().unwrap();
+        assert!(!user.uid.is_root());
+        let s = Setup::new("rj001-audit", Some(&account), &settings);
+        nix::unistd::chown(&s.data, Some(user.uid), Some(user.gid)).unwrap();
+        let marker = s.data.join("marker");
+        let exec = || {
+            stpt_in(
+                &s.home,
+                &[
+                    "exec",
+                    &s.dest,
+                    "--fingerprint",
+                    &s.fp,
+                    "--no-shell",
+                    "/usr/bin/touch",
+                    text(&marker),
+                ],
+            )
+        };
+        let baseline = exec();
+        assert!(baseline.status.success(), "{}", stderr(&baseline));
+        std::fs::remove_file(&marker).unwrap();
+        let lock = std::fs::File::open(audit.join("events")).unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(exec().status.code(), Some(255));
+        assert!(!marker.try_exists().unwrap());
+        drop(lock);
+        assert!(exec().status.success() && marker.is_file());
+        drop(s);
+        std::fs::remove_dir_all(audit).unwrap();
+    }
+
     #[test]
     #[ignore = "requires root and a separate nobody Account"]
     fn rh001_concurrent_publication_audit() {
@@ -1049,6 +1115,295 @@ mod server {
             }).await.unwrap();
         });
     }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn transport_refuses_root_and_its_supervisors_account() {
+        let own = nix::unistd::User::from_uid(nix::unistd::geteuid())
+            .unwrap()
+            .unwrap()
+            .name;
+        for account in ["root", own.as_str()] {
+            let config = server_config(
+                "transport-identity-denied",
+                &format!("restartable_transport=true\ntransport_account={account:?}"),
+            );
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let log = server_until_listening(&["--config", &config, "--listen", "127.0.0.1:0"])
+                .join("\n");
+            assert!(log.contains("distinct non-root UID"), "{log}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn owner_returns_to_live_pty_after_transport_is_killed() {
+        let owner = std::env::var("STPT_TEST_OWNER").ok();
+        let mut config = "restartable_transport=true".to_owned();
+        if let Ok(net) = std::env::var("STPT_TEST_TRANSPORT_ACCOUNT") {
+            config.push_str(&format!("\ntransport_account={net:?}"));
+        }
+        let s = Setup::new("transport-restart-pty", owner.as_deref(), &config);
+        super::quic::runtime().unwrap().block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(30), restart_and_attach(&s))
+                .await
+                .unwrap()
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn restart_and_attach(s: &Setup) {
+        let client = Raw::login(&s).await;
+        let original_binding = super::auth::exporter(&client.connection).unwrap();
+        let (mut send, mut recv) = client.connection.open_bi().await.unwrap();
+        let size = Value::Map(vec![
+            (Value::Uint(0), Value::Text("xterm".into())),
+            (Value::Uint(1), Value::Uint(80)),
+            (Value::Uint(2), Value::Uint(24)),
+        ]);
+        let script = "stty -echo; trap 'echo signalled:$$' USR1; read saved; echo saved:$saved:$$:$(tty); while ! read next; do :; done; echo resumed:$saved:$next:$$:$(tty)";
+        let open = Message::new(
+            wire::CHANNEL_OPEN,
+            vec![
+                (0, Value::Uint(1)),
+                (1, Value::Null),
+                (2, size),
+                (3, Value::Text(script.into())),
+            ],
+        );
+        wire::write_message(&mut send, &open, 65535).await.unwrap();
+        let attached = wire::read_message(&mut recv, 65535).await.unwrap().unwrap();
+        assert_eq!(attached.kind, wire::TERMINAL_ATTACHED);
+        let id = attached.field(0).unwrap().clone();
+        async fn line(recv: &mut quinn::RecvStream, prefix: &str) -> String {
+            let mut data = Vec::new();
+            loop {
+                let m = wire::read_message(recv, 65535).await.unwrap().unwrap();
+                assert_eq!(m.kind, wire::TERMINAL_DATA);
+                let Some(Value::Bytes(b)) = m.field(0) else {
+                    panic!("missing terminal bytes")
+                };
+                data.extend_from_slice(b);
+                if let Some((_, tail)) = String::from_utf8_lossy(&data).split_once(prefix)
+                    && let Some((value, _)) = tail.split_once('\n')
+                {
+                    return value.trim().into();
+                }
+            }
+        }
+        let input = |text: &str| {
+            Message::new(
+                wire::TERMINAL_DATA,
+                vec![(0, Value::Bytes(text.as_bytes().into()))],
+            )
+        };
+        wire::write_message(&mut send, &input("first\n"), 65535)
+            .await
+            .unwrap();
+        let shell = line(&mut recv, "saved:first:").await;
+        assert!(shell.contains(":/dev/pts/"), "{shell}");
+        let brokers = s.server.worker_pids("Session OS broker ready");
+        assert_eq!(brokers.len(), 1);
+        let broker = brokers[0];
+        let shell_pid = shell.split_once(':').unwrap().0.parse::<u32>().unwrap();
+        let proc_status = |pid| std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let status = proc_status(shell_pid);
+        assert!(
+            status.lines().any(|l| l == format!("PPid:\t{broker}")),
+            "{status}"
+        );
+        let account = s.dest.split_once('@').unwrap().0;
+        let uid = nix::unistd::User::from_name(account)
+            .unwrap()
+            .unwrap()
+            .uid
+            .to_string();
+        assert!(
+            status
+                .lines()
+                .find(|l| l.starts_with("Uid:"))
+                .unwrap()
+                .split_whitespace()
+                .skip(1)
+                .all(|n| n == uid)
+        );
+        let children = s.server.worker_pids("QUIC transport ready");
+        assert_eq!(children.len(), 1);
+        let pid = children[0];
+        let check_transport = |pid| {
+            if let Ok(net) = std::env::var("STPT_TEST_TRANSPORT_ACCOUNT") {
+                let net = nix::unistd::User::from_name(&net).unwrap().unwrap();
+                let status = proc_status(pid);
+                let check = |field: &str, value: &str| {
+                    let actual = status
+                        .lines()
+                        .find_map(|l| l.strip_prefix(field))
+                        .unwrap()
+                        .trim();
+                    assert_eq!(actual, value, "{field} for PID {pid}");
+                };
+                let uid = net.uid.to_string();
+                check("Uid:", &[uid.as_str(); 4].join("\t"));
+                check("Groups:", "");
+                for field in ["CapInh:", "CapPrm:", "CapEff:", "CapAmb:"] {
+                    check(field, "0000000000000000");
+                }
+                check("NoNewPrivs:", "1");
+                assert!(proc_status(broker).lines().any(|l| l == "Uid:\t0\t0\t0\t0"));
+                assert!(!net.uid.is_root());
+                eprintln!(
+                    "Verified transport PID {pid}, UID {uid}, empty groups and zero capabilities; broker PID {broker}, UID 0"
+                );
+            }
+        };
+        let socket_inode = || {
+            let address = format!("0100007F:{:04X}", s.server.port);
+            let udp = std::fs::read_to_string("/proc/net/udp").unwrap();
+            let mut rows = udp
+                .lines()
+                .filter(|l| l.split_whitespace().nth(1) == Some(address.as_str()));
+            let inode = rows
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(9)
+                .unwrap()
+                .to_owned();
+            assert!(rows.next().is_none());
+            inode
+        };
+        let inode = socket_inode();
+        let held = |pid| {
+            std::fs::read_dir(format!("/proc/{pid}/fd"))
+                .unwrap()
+                .flatten()
+                .filter_map(|f| std::fs::read_link(f.path()).ok())
+                .any(|target| target == std::path::PathBuf::from(format!("socket:[{inode}]")))
+        };
+        assert!(held(s.server.pid()));
+        check_transport(pid);
+        assert!(
+            std::fs::read_to_string(format!("/proc/{pid}/status"))
+                .unwrap()
+                .lines()
+                .any(|l| l == format!("PPid:\t{}", s.server.pid()))
+        );
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        )
+        .unwrap();
+        let replacement = loop {
+            let pids = s.server.worker_pids("QUIC transport ready");
+            if pids.len() == 2 {
+                break pids[1];
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        };
+        assert_ne!(pid, replacement);
+        check_transport(replacement);
+        assert_eq!(socket_inode(), inode);
+        assert!(held(s.server.pid()));
+        eprintln!(
+            "Public UDP port {}, kernel socket inode {inode} before and after restart",
+            s.server.port
+        );
+        let owner = Raw::login(&s).await;
+        assert_ne!(
+            super::auth::exporter(&owner.connection).unwrap(),
+            original_binding
+        );
+        let (mut tx, mut rx) = owner.connection.open_bi().await.unwrap();
+        wire::write_message(
+            &mut tx,
+            &Message::new(
+                wire::CHANNEL_OPEN,
+                vec![(0, Value::Uint(1)), (1, id.clone())],
+            ),
+            65535,
+        )
+        .await
+        .unwrap();
+        let a = wire::read_message(&mut rx, 65535).await.unwrap().unwrap();
+        assert_eq!(a.kind, wire::TERMINAL_ATTACHED);
+        assert_eq!(a.field(0), Some(&id));
+        let signal = Message::new(wire::TERMINAL_SIGNAL, vec![(0, Value::Uint(6))]);
+        wire::write_message(&mut tx, &signal, 65535).await.unwrap();
+        assert_eq!(line(&mut rx, "signalled:").await, shell_pid.to_string());
+        wire::write_message(&mut tx, &input("second\n"), 65535)
+            .await
+            .unwrap();
+        assert_eq!(line(&mut rx, "resumed:first:second:").await, shell);
+        eprintln!(
+            "QUIC transport PID {pid} -> {replacement}, broker {broker}, shell UID {uid}, shell PID and PTY {shell}"
+        );
+        owner.close().await;
+    }
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn service_loss_stops_both_sessions_and_releases_listener() {
+        use nix::{
+            sys::signal::{Signal, kill},
+            unistd::Pid,
+        };
+        use std::time::Duration;
+
+        for role in ["Session OS broker ready", "Authorization service ready"] {
+            let s = Setup::new(
+                "service-loss",
+                None,
+                "restartable_transport=true\nlog_level='debug'",
+            );
+            super::quic::runtime().unwrap().block_on(async {
+                tokio::time::timeout(Duration::from_secs(40), async {
+                    let mut live = Vec::new();
+                    for i in 0..2 {
+                        let client = Raw::login(&s).await;
+                        let path = s.data.join(format!("session-{i}.pid"));
+                        let script = format!("echo $$ > '{}'; exec sleep 120", path.display());
+                        let (mut send, mut recv) = client.connection.open_bi().await.unwrap();
+                        let open = Message::new(
+                            wire::CHANNEL_OPEN,
+                            vec![
+                                (0, Value::Uint(1)),
+                                (1, Value::Null),
+                                (3, Value::Text(script)),
+                            ],
+                        );
+                        wire::write_message(&mut send, &open, 65535).await.unwrap();
+                        let attached = wire::read_message(&mut recv, 65535).await.unwrap().unwrap();
+                        assert_eq!(attached.kind, wire::TERMINAL_ATTACHED);
+                        let pid = loop {
+                            if let Some(pid) = std::fs::read_to_string(&path)
+                                .ok()
+                                .and_then(|v| v.trim().parse::<u32>().ok())
+                            {
+                                break pid;
+                            }
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        };
+                        live.push((client, send, recv, pid));
+                    }
+                    let victims = s.server.worker_pids(role);
+                    assert!(!victims.is_empty(), "{role}");
+                    kill(Pid::from_raw(victims[0] as i32), Signal::SIGKILL).unwrap();
+                    assert!(s.server.wait_for_log("lost"), "{role}");
+                    for (client, _, _, pid) in live {
+                        client.connection.closed().await;
+                        while Path::new(&format!("/proc/{pid}")).exists() {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                    }
+                    let addr = format!("127.0.0.1:{}", s.server.port);
+                    let _replacement =
+                        RunningServer::start(&["--listen", &addr, "--config", &s.config]);
+                    Raw::login(&s).await.close().await;
+                })
+                .await
+                .expect(role);
+            });
+        }
+    }
+
     #[test]
     fn root_server_hides_upload_token_from_another_authenticated_account() {
         if !nix::unistd::geteuid().is_root() {

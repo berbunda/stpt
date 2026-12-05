@@ -1,4 +1,18 @@
-# RJ001 draft: Server privilege separation
+# RJ001: Server privilege separation
+
+## Acceptance for 0.7.24-1
+
+RJ001 completed on 2026-12-05 for the documented Ubuntu and Windows 11 configurations. The December 2 review below records the original failures. The subsequent native runs verified shutdown after broker or authority loss with two live Sessions, port reuse by a fresh Server, Linux FUSE cleanup, and Windows listener cleanup with a suspended transport. Both systems also exercised cross-owner isolation and owner reattachment after transport replacement.
+
+| Final check | Observed result |
+|---|---|
+| Windows 11, separate Ed25519 signer | The pinned client authenticated. An independent native process verified its token matched the transport SID (RID 1183), opened the readable Server configuration and received Win32 error 5 opening the private key. The signer ran under RID 1001. After signer exit, a fresh handshake failed while the transport remained alive. |
+| Windows 11, mandatory audit | An authenticated S4U Account wrote a marker. The driver removed it, stopped the pinned audit collector (PID 6972) and repeated the same command against the live Server. The client exited 255 and the marker remained absent. |
+| Ubuntu, mandatory audit | An authenticated ordinary Account created a marker. With the marker removed and the events file exclusively locked, a fresh exec exited 255 and the marker remained absent. Releasing the lock restored successful execution on the same Server. |
+
+Reproduce the Windows checks with `tls_signer_windows.ps1 -Binary ... -TestBinary ...` and `session_accounts_windows.ps1 -Binary ... -TestBinary ... -AuditLoss`. On Ubuntu run the ignored `fs` test `server::mandatory_audit_blocks_exec_until_journal_recovers` as root with `STPT_TEST_OWNER` set to an ordinary login Account.
+
+The signer and restartable transport were exercised in separate configurations. The transport remains trusted with live TLS secrets, plaintext and exporter provenance. Session OS brokers use the supervisor identity. Isolation depends on provisioning distinct OS accounts and protecting the configured key and service files. The Windows Job cleanup evidence covers a suspended transport following the implemented startup protocol. [Runtime architecture](ARCHITECTURE.md)
 
 **Design for review, 2026-11-29.** This proposal applies the PJ001 threat model in `stpt-protocol` commit `c6921d3` to STPT 0.7.7-2. The Server integration section below records the first implemented boundary. All roles run the installed STPT binary in different processes. The Client, wire format and authentication transcript stay compatible with draft-77. [Current implementation](ARCHITECTURE.md)
 
@@ -168,3 +182,144 @@ On 2026-12-01 two provisioned local Accounts opened default interactive PowerShe
 ## S4U Session-local API and history (0.7.17-0)
 
 On 2026-12-01 the Windows 11 fixture started a limited transport and separate elevated audit and history collectors. Each of two S4U Accounts opened two Sessions. A descendant queried its own attachments, and each original command submitted one history entry. Both operations were refused against the other Session of the same SID and against a Session of the other SID. Descendants could not submit history even in their own Job. The history CLI returned exactly the expected record to each owner and refused the other Account. The pipe and ConPTY reconnect tests also passed. The transport still holds the Session registry, retention timers and live Attachment routing.
+
+## Session registry in the authorization service (0.7.18-0)
+
+The authorization service reserves names and Account quota during launch, publishes the Session after startup and serializes detach, takeover, active input selection and expiry. It checks the signed Account, Connection exporter, right and Windows SID for each creation and attach. The creator may use its create grant for the first Attachment. A new Connection needs its own grant. The authority selects live destinations for output and Session-local requests. Its monotonic timer can claim expiry between IPC requests. Transport-side removal and termination use the existing process handles and invalidate history entries.
+
+The transport keeps handles for native processes, PTYs, QUIC Connections and delivery queues. It joins them to IDs from the authority. Authorization IPC runs on a dedicated thread so a registry lookup holding a local handle lock can receive its reply. Registry loss denies admission and the transport terminates Sessions whose authority has gone away. The OS broker and moving command supervision remain open.
+On 2026-12-02 the Ubuntu VM passed the registry regression, 25 terminal Channel tests, authenticated history and the native two-Account retained Session test. The Windows 11 VM passed the three S4U tests for pipes, ConPTY, Session-local access and history on the same version.
+
+## Reattach after public transport process loss (0.7.19-0)
+
+On 2026-12-02 both native VMs exercised the opt-in supervised transport with live Attachments. On Ubuntu, SIGKILL changed the public transport PID from 13501 to 13515. The replacement authenticated a new Connection with a different TLS exporter. The owner attached to the original Session ID and the shell returned its previous input, fresh input, PID 13512 and the original PTY /dev/pts/0. On Windows 11 the fixture force-stopped PID 1280 and observed replacement PID 512. Two distinct S4U users authenticated again. Each received SESSION_NOT_FOUND for the other user's Session, returned to the original PowerShell PID, retrieved its saved variable, resized ConPTY to 132 columns and exited with code 23. The pipe and Session-local history scenarios passed in supervised mode. [Ubuntu regression](../tests/fs.rs) · [Windows regression](../tests/windows_server.rs)
+
+## Native command supervision (0.7.20-0)
+
+Each Session has its own OS broker. The authority approves one launch for the reserved Session and OS Account. Its signature binds a fresh broker challenge to the launch parameters. The broker verifies the signature and resolves the Account before spawning the command. It retains the process reference, handles terminal I/O, selects signal targets within that Session and reports the exit status. The supervisor retains replay routing and retention policy. The per-Session broker relays terminal data over private pipes. The installation-wide bootstrap broker and distinct service identities described above remain implementation work. [OS broker](../src/session/broker.rs)
+
+On Ubuntu the test killed public transport PID 18826, authenticated through replacement PID 18850 and recovered shell 18845 on `/dev/pts/0` under UID 1000. Broker 18841 remained the shell's parent. The shell handled SIGUSR1 after reattach. On Windows 11 the public transport changed from PID 2888 to 9872 while brokers 6372 and 7004 remained alive. Both S4U owners recovered their original PowerShell processes and variables, resized ConPTY and received the expected exit status. Cross-Account attach was denied. [Ubuntu regression](../tests/fs.rs) · [Windows regression](../tests/windows_server.rs)
+
+## Dedicated public transport identity (0.7.21-0)
+
+On Ubuntu the initial and replacement listeners ran as UID 999 with no supplementary groups, zero inherited, permitted, effective and ambient capabilities, and `NoNewPrivs` set. Killing PID 26032 produced listener 26055. After fresh authentication the original shell (PID 26050, UID 1000) handled SIGUSR1 and continued its pending read on /dev/pts/0. Its parent remained broker 26046, UID 0. Startup also rejected root and the supervisor's own account as transport identities. [Ubuntu test](../tests/fs.rs)
+
+On Windows 11 the public listener PID changed from 10976 to 5244 under the same standard-user SID ending in 1073. The OS reported the broker SID ending in 1072 for both surviving brokers (8396 and 11180). Both S4U Session owners authenticated again, recovered their original PowerShell PID and saved variable, resized ConPTY, and exited with code 23. Cross-owner attachment was denied. Privileged listener bootstrap and mount operations remain open in RJ001. [Windows test](../tests/windows_server.rs)
+
+## Broker-owned listener bootstrap (0.7.22-0)
+
+On Ubuntu the privileged-port threshold was 1024. The broker bound UDP port 871 and the supervisor retained kernel socket inode 105399 across transport PIDs 31201 and 31224. Both listeners had UID 999 and zero capabilities. After fresh login the owner returned to shell 31219 (UID 1000) on /dev/pts/0. The SIGUSR1 trap and a pending read both completed on the original shell. [Ubuntu test](../tests/fs.rs)
+
+On Windows 11 the broker obtained port 55149 from the OS. An exclusive bind probe failed immediately after the test killed transport 1396. Replacement 11420 accepted new authenticated connections at that port under the same standard-user SID. Both owners recovered their original ConPTY state and the expected exit code. The fixture also passed the cross-owner and Job membership checks. Resource and mount operations remain open in RJ001. [Windows test](../tests/windows_server.rs)
+
+## Broker-owned FUSE mounts (0.7.23-0)
+
+The Session OS broker retains the private namespace and per-mount cleanup state. The supervisor requests a mount on that Session's inherited channel after Client approval. The request supplies a name encoding and two stream endpoints. The broker derives the UID, command leader and namespace from the running Session and chooses the mount and control directories. It returns the path only after pinning the abort file for that kernel connection. The mount lifetime stream allows cancellation while a filesystem read is blocked. [Mount broker](../src/fuse_mount/broker.rs)
+
+On the Ubuntu VM, two Sessions of the same ordinary Account mounted different Client directories through a separate network Account. For local consent revocation, granting Attachment detach and forced Session termination, the original mount and its control directory disappeared. After each cleanup the neighboring shell read newly written contents over its own existing mount. The test inspected the FUSE worker's parent process and namespace and checked that the supervisor held no descriptor for that namespace. The native suite also exercised refusal, abandoned setup, takeover, connection loss, helper failure, a pending read and Server loss. [Native regression](../tests/terminal.rs)
+
+## Acceptance decision for 0.7.23-0 (2026-12-02)
+
+**RJ001 remains open.** Both native VMs admitted a new authenticated command after unexpected Session OS broker loss. The failure-handling table requires the Server instance to stop admissions at that point.
+
+| Criterion | Ubuntu | Windows 11 |
+|---|---|---|
+| Unexpected broker loss | With a command running, killed Session broker 47034 under supervisor 47013. A fresh client on the same endpoint executed `echo accepted-after-broker-loss` and exited 0. | Killed Session broker 9484 under supervisor 11724. A fresh S4U owner login ran PowerShell, returned the same marker and exited 0. |
+| Authority loss | Existing client disconnected with an internal error. Fresh exec failed. Supervisor was still present one second after the fault. | Existing client exited and fresh exec returned an internal error. Supervisor was still present at observation. Full descendant and handle cleanup and restart under a new instance were not established on either OS. |
+| Interrupted listener handle transfer | Closed the receiving Unix socket before the broker sent the listener. The broker failed with a broken pipe and an immediate bind on the same port succeeded. | Read the start of the Winsock duplication record, then closed the ACK pipe without importing the socket. Broker exited 1. Exclusive bind returned `AddressAlreadyInUse` while the destination process lived and succeeded after it exited. Closing the sender alone did not release this resource. |
+| Connection scope, admission and completion | On both VMs two valid worker channels refused each other's forwarding references and delivered their own payloads. Worker loss preserved the other Connection. A restricted login could not reuse another Connection's signature or rights. Reverse-operation tests cancelled pending admissions and reported an unknown outcome after losing the final response. | Same checks passed with the native Windows executables. |
+| Transport identity, port and interactive reattach | Transport 44893 → 44919 ran as UID 999 with empty groups, zero capabilities and no new privileges. Port 871 retained inode 141232. The owner recovered shell 44915 on `/dev/pts/1` under broker 44909. | Transport 5064 → 4140 under a distinct standard-user SID retained port 60362. Two owners recovered their original ConPTY state and exit status. Cross-owner attach was denied. Session-local and history operations passed the target Job checks. |
+| Account access and signer loss | The running Account command received permission denied on the identity key, protected authorization file and audit journal. In the separate Ed25519 signer fixture the transport could not open the key and a fresh handshake failed after signer loss. | The S4U Session command received access denied on the identity key, authorization file and collector directory. The separate signer fixture authenticated and refused a fresh handshake after signer loss. Its independent transport-token PowerShell ACL helper failed to initialize over SSH (0xC0000142). The signer-loss rerun omitted that helper. |
+| Mandatory audit | A command created a marker. Holding the journal file lock prevented durable acknowledgement, fresh exec exited 255 and the marker stayed absent. Releasing the lock restored successful creation. | A command created a marker. After removing the marker and stopping the fixture's audit collector, a fresh login was refused and the marker stayed absent. |
+| Pending read and mount cleanup | All 11 native FUSE scenarios passed, including a pending read. After consent revocation, granting Attachment loss and Session termination the neighboring Session read new data over its own mount. | Linux FUSE is outside the Windows backend. Reverse-operation cancellation passed on Windows. |
+
+The OS-isolation prototypes on both hosts also denied the confined worker access to foreign endpoints and service processes. Evidence for that worker token does not establish the access rights of every interactive Account process. The supervised transport holds QUIC secrets and sees plaintext. The dedicated network identity and signer are separately configured, and the per-Session brokers run under the supervisor's broker identity. The two configurations were exercised separately. No acceptance claim covers a deployment sharing one unrestricted identity across roles.
+
+Before closure, repeat the broker-loss check with a live neighboring Session and account for every supervised process, mount, socket and Connection through a fresh Server generation. On Windows, repeat interrupted listener transfer with the receiver still alive and verify that cleanup releases the port. Complete the interactive Account-to-sibling-service access check and the independent Windows signer ACL probe in the target deployment.
+
+## Service loss regression (0.7.23-1, 2026-12-03)
+
+On the local Windows host, two authenticated Connections each ran a command with a live descendant under the supervised transport. Killing one Session OS broker closed both Connections and both descendants exited. A new Server accepted an authenticated Connection on the same UDP port. The same test passed when killing the authorization service. The fixture used the current Windows account. [Native test](../tests/windows_server.rs)
+
+The interrupted-transfer regression still fails with WSAEADDRINUSE (10048) while the receiving process lives. Delaying bind until after socket import and acknowledgement released the port on interruption, but normal supervisor startup failed with WSAEINVAL (10022). The production bootstrap still binds before duplication.
+
+## Ubuntu service loss and transport restart (0.7.23-2, 2026-12-04)
+
+Two authenticated Connections each ran a long-lived command under the current Ubuntu account. Killing either one Session OS broker or the authorization service closed both Connections. Both command PIDs disappeared from procfs and a fresh Server accepted an authenticated login on the original port. The service-loss fixture did not create mounts. In a separate transport-restart run the owner reattached to shell PID 27665 on /dev/pts/0, and UDP port 52107 retained socket inode 154586 across the restart. [Linux regressions](../tests/fs.rs)
+
+The retained Session refused an attach from a second authenticated UID and accepted its returning owner. The native FUSE suite passed all eleven lifecycle cases. After local revocation, attachment detach and Session termination, the neighboring mount could still read fresh data. [FUSE regressions](../tests/terminal.rs)
+
+## Windows UDP handoff experiment (2026-12-04)
+
+A two-process Python fixture uses Winsock socket sharing on IPv4 loopback. The broker binds an exclusive reservation socket and exports a separate unbound datagram socket. A competing exclusive bind fails while the broker holds the reservation. On acknowledgement the broker exits, then the recipient binds the imported socket to the advertised port and exchanges UDP datagrams in both directions. On pipe closure before import, the broker exits and the still-running recipient immediately binds a fresh socket to the same port and exchanges datagrams while retaining the unused duplication record. Both cases passed ten consecutive runs on the local Windows host. Run `py -3 tests/listener_transfer_windows.py`. [Prototype](../tests/listener_transfer_windows.py)
+
+This scheme leaves a race between closing the reservation and the recipient's bind. It also requires bind permission in the recipient. The current broker-owned, continuously bound listener requirement remains open.
+
+## Bound Windows listener handoff (2026-12-04)
+
+The broker bound an exclusive IPv4 loopback UDP socket and published its Winsock duplication record in a shared memory slot retained by the recipient. The control pipe carried readiness and acknowledgement. The recipient imported the bound socket before acknowledgement. Competing exclusive binds failed before duplication, after import and after broker exit. A datagram queued before duplication was read after broker exit, followed by a fresh bidirectional exchange. The imported listener required no bind.
+
+Two rollback runs interrupted the protocol after publication and before import: closing the ACK pipe and terminating the broker. After broker exit a competing bind still failed. The living recipient consumed the saved record with fromshare and closed the resulting socket. Its next exclusive bind and UDP exchange succeeded. Each of the three scenarios passed ten consecutive times on local Windows. Run `py -3 tests/listener_bound_windows.py`. [Bound socket prototype](../tests/listener_bound_windows.py)
+
+Rollback requires a responsive recipient and a complete recoverable record. An abrupt exit between successful duplication and publication in shared memory remains an uncovered failure window.
+
+## Windows supervisor bind permission (2026-12-04)
+
+A diagnostic build ran inside the Windows VM Session-account fixture. Before starting the network transport, the actual supervisor process (PID 2836) called the existing exclusive UDP bind helper on the default dual-stack wildcard [::]:843. The fixture matched its OS owner SID to the standard batch account and checked that the network account had a different SID. Competing exclusive binds from separate sockets in that process failed with 10048 on [::]:843 and 10013 on 0.0.0.0:843. Closing and rebinding the dual-stack socket succeeded. The probe closed the public socket before the normal loopback server started. It required only the ordinary fixture permissions and made no firewall changes.
+
+This establishes existing bind authority for this deployment. The probe did not exercise public packet handling or replace the production handoff. A change of listener ownership would still need to preserve transport isolation and verify cleanup on failed transport startup and supervisor exit.
+
+## Direct Windows supervisor bind under transport faults (2026-12-04)
+
+A diagnostic build replaced listener bootstrap with the existing exclusive bind helper in the supervisor. The Windows VM used the Session-account fixture's normal batch supervisor and a distinct standard network account. The application process permissions, transport process DACL, task grants and firewall configuration were unchanged from the fixture. The injected failure occurred immediately after Winsock duplication succeeded for the pinned network PID and before any bytes of its record were written. The startup path returned an error, dropping its control pipe.
+
+- Cold start: supervisor 9240 exited 255 and recipient 8748 exited. An external process acquired an exclusive dual-stack bind on [::]:843 before fixture teardown.
+- Restart: after terminating ready transport 6076, the next recipient 7516 lost the record and exited. Supervisor 7044 retained its listener and replacement transport 4452 reached QUIC readiness under the configured network SID. Competing exclusive binds were refused before the restart and after recovery.
+- Supervisor loss: the test terminated supervisor 7044 with transport 4452 live. Both process handles signalled within the ten-second wait. Before fixture teardown, there were no remaining stpt.exe processes from the fixture image and the external exclusive bind on [::]:843 succeeded, as on cold start.
+
+This tests a responsive recipient that exits when startup IPC ends. The runs did not suspend the recipient or create live user Sessions. The server source retains its current listener-broker path.
+
+## Suspended Windows transport at supervisor loss (2026-12-04)
+
+With the diagnostic direct-bind supervisor, two distinct S4U Accounts each authenticated, opened a ConPTY Session, and confirmed a command on its live shell. The external fixture verified all eight threads of network transport 6556 were suspended before terminating supervisor 8296. Ten seconds later, a fresh exclusive dual-stack bind on [::]:843 failed with WSAEADDRINUSE (10048). Of the tracked processes, only the suspended transport remained. Both PowerShell commands (4616 and 10924), both Session OS brokers (7040 and 4136), the observed console hosts, Session helpers, Connection workers, authorization service and collectors had exited. Resuming the transport allowed it to exit; the same bind then succeeded before fixture teardown. The fixture used its administrator test driver for fault injection; the supervisor, transport and Session roles retained their normal grants.
+
+Direct bind therefore fails a requirement to release the port on supervisor death independently of transport execution. The earlier responsive-transport run does not cover this case.
+
+## Direct Windows bind with a per-transport Job (2026-12-05)
+
+A diagnostic supervisor bound [::]:843 exclusively and created an unnamed, non-inheritable Job with KILL_ON_JOB_CLOSE and an active-process limit of one. It used the existing PROCESS_DUP_HANDLE access to the pinned S4U network process to grant a temporary, non-inheritable JOB_OBJECT_ASSIGN_PROCESS handle to that Job only. The transport assigned itself, closed its handle and acknowledged. Before exporting the socket the supervisor queried the Job's member list and required the single PID to match the pinned transport. The supervisor retained its handle for the generation. The fixture used its normal non-administrator role accounts, process DACLs and task grants.
+
+Two independent native runs opened distinct authenticated ConPTY Sessions for two Accounts each. The external test driver confirmed all seven transport threads were suspended and a competing exclusive bind was refused (10048). On forced supervisor exit (9616 and 6392), the respective suspended transports (10396 and 1160) exited within the ten-second wait, without resume. Both shells, brokers, console hosts and all other tracked processes exited. The external dual-stack exclusive bind succeeded before fixture teardown in each run.
+
+This confirms kernel-driven cleanup after a successful handoff for a subsequently suspended transport. Failure during Job negotiation, before closure of the temporary handle, was outside these runs. Membership verification alone does not establish that an adversarial recipient discarded every copy of its temporary Job handle. The production implementation remains unchanged.
+
+## Windows listener integration (0.7.24-0, 2026-12-05)
+
+The restartable transport implementation now binds the exclusive UDP socket in the Windows supervisor. Direct children enter a single-process Job before socket duplication. For S4U launches the supervisor creates the private activation pipe, the transport checks its owner, and the supervisor verifies Job membership against the kernel-reported client PID. The transport's existing process DACL and the task grants suffice. The supervisor retains the kill-on-close Job through the transport generation. [Runtime architecture](ARCHITECTURE.md)
+
+A separate fault-injection build on the Windows VM disconnected just before delivering the assignment handle and, in another run, after verifying membership but before exporting the socket. Supervisors 5744 and 8404 exited with status 255. Recipients 10380 and 3032 exited, and in both cases a fresh exclusive dual-stack bind on UDP/843 succeeded before fixture teardown. The Ubuntu PTY restart retained port 45721, socket inode 177740 and shell PID 34040; both Linux service-loss scenarios passed.
+
+On the Windows VM the working binary retained UDP/843 across transport replacement; two authenticated owners recovered their original ConPTY shells. The cross-owner and Session-local/history Job checks passed. In a separate crash run all seven threads of transport 2148 were suspended. The supervisor was terminated, both authenticated shells and their brokers exited, and an external exclusive bind succeeded before fixture teardown. The regression pins each shell PID reported by its ConPTY command and verifies its owner SID. [S4U fixture](../tests/session_accounts_windows.ps1) · [Crash observer](../tests/suspended_transport_windows.ps1)
+
+## Ubuntu service loss with active FUSE mounts (0.7.24-1, 2026-12-05)
+
+Two Connections authenticated as the same ordinary Account. Each Session mounted and read a separate Client directory in its private namespace. The public transport used a distinct non-root UID. On 0.7.24-0, killing one Session OS broker left its mount directory and control directory in /tmp after all tracked PIDs disappeared. The worker's main thread could return from the FUSE loop while its broker-lifetime thread was removing the directories.
+
+The two worker exit paths now synchronize through one cleanup operation. Three consecutive runs each killed one Session OS broker and, in a fresh fixture, the authorization service. In every case both clients exited unsuccessfully, both kernel connection entries disappeared from fusectl, and all four directories disappeared. The supervisor exited; both Session brokers, both shells, both FUSE workers, both Connection workers, both output services, the transport and authorization service disappeared from procfs. A new Server accepted an authenticated exec on the same UDP port. [Linux FUSE regression](../tests/terminal.rs)
+
+The existing eleven-case native FUSE lifecycle suite also passed, including revocation with a pending read and fresh reads through the neighboring mount after local revocation, detach and Session termination.
+
+## Windows S4U service loss (0.7.24-1, 2026-12-05)
+
+Two different S4U Accounts opened authenticated ConPTY Sessions and reported their shell PIDs and SIDs. The fixture pinned the supervisor, network transport, authorization service, both shells and the OS broker for each Session. It terminated one broker while the other Session was active. In a fresh Server generation it terminated the authorization service. In each case both Connections closed, the pinned processes exited and an exclusive bind on UDP/843 succeeded. The replacement Server used the original configuration, identity and accounts. A fresh authenticated exec returned the expected marker on the same port after each failure.
+
+Run the dedicated fixture with `-ServiceLoss` and optionally `-ListenPort 843`. Replacement clients share a fixture-local trust store across Server generations. [S4U fixture](../tests/session_accounts_windows.ps1) · [Native regressions](../tests/windows_server.rs)
+
+## Interactive Account access to the authorization service (0.7.24-1, 2026-12-05)
+
+Both fixtures obtained the authorization service PID from the supervisor's startup log and ran the access checks inside an authenticated terminal. The probes also requested the same access to their own process as a positive control.
+
+- Ubuntu PTY, Account UID 1000, authorization PID 48460 (real, effective, saved and filesystem UIDs all 0). The Account could read the service's `/proc/48460/status`. Signal 0 returned `EPERM` and opening `/proc/48460/mem` for reading returned `EACCES`. Run the ignored terminal test `server::interactive_account_cannot_control_authorization_service` as root with `STPT_TEST_OWNER=anubarak` and `STPT_TEST_TRANSPORT_ACCOUNT=nobody`.
+- Windows S4U ConPTY, Account SID `S-1-5-21-2188466187-3022880062-3215040306-1176`, authorization PID 1096 under SID `S-1-5-21-2188466187-3022880062-3215040306-1174`. Separate OpenProcess requests for limited query, memory read, handle duplication and termination each returned Win32 error 5. The fixture held a handle to the service throughout and confirmed it was still running after the probe. Run the existing Windows Session fixture with `-AccountAccess`.
+
+These observations cover the authorization service under the tested identities. The transport Account's access to the signer's private key is a separate acceptance item.

@@ -439,7 +439,7 @@ fn checked_close(f: File) -> Result<(), Error> {
 }
 pub fn remove(path: &Target) -> Result<(), Error> {
     let (_pin, file) = path.entry(DELETE | FILE_READ_ATTRIBUTES)?;
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     if unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
@@ -480,7 +480,7 @@ fn rename_entry(
     let mut status = IO_STATUS_BLOCK::default();
     // SAFETY: aligned variable-length buffer, synchronous native call, live handles.
     let result = unsafe {
-        (*info).Anonymous.ReplaceIfExists = replace;
+        (*info).Anonymous.ReplaceIfExists = u8::from(replace);
         (*info).RootDirectory = parent.as_raw_handle();
         (*info).FileNameLength = (name.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(
@@ -720,7 +720,7 @@ impl LocalPublication {
         ))
     }
     fn remove_stage(&self) -> Result<(), Error> {
-        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
         if unsafe {
             SetFileInformationByHandle(
                 self.file.as_raw_handle(),

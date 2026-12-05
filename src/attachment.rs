@@ -3,8 +3,7 @@
 //! one of its Attachments. The Session outlives the Channel: the Client's FIN is a
 //! detach (§14.10).
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 #[cfg(windows)]
@@ -18,7 +17,7 @@ use crate::authorized::KeyInfo;
 use crate::buffer::Replay;
 use crate::cbor::Value;
 use crate::session::{AttachRequest, AttachmentInfo, Event, Session, Store};
-use crate::terminal::{self, Attached, Exit, Open, SessionId};
+use crate::terminal::{self, Attached, Exit, Open};
 use crate::wire::{
     Code, DEFAULT_MESSAGE_LIMIT, Failure, Message, StreamError, TERMINAL_DATA, TERMINAL_EOF,
     TERMINAL_RESIZE, TERMINAL_SIGNAL,
@@ -42,8 +41,6 @@ pub struct Channel {
     pub account: String,
     pub key: KeyInfo,
     pub connection: quinn::Connection,
-    /// Sessions this Connection is attached to: at most one Channel each (§14.3).
-    pub attached: Arc<Mutex<HashSet<SessionId>>>,
 }
 
 /// How a terminal Channel ends badly.
@@ -133,14 +130,13 @@ pub async fn serve(
             return Ok(());
         }
     };
-    channel.attached.lock().unwrap().insert(session.id);
     let id = attachment.id;
     channel.audit.session = Some(session.id);
     channel.audit.attachment = Some(id);
     channel.audit.event(operation, action, "completed", 0);
     channel.audit.event(operation, "attachment", "attached", 0);
     tracing::info!(
-        remote = %channel.connection.remote_address(),
+        remote = %crate::transport_process::remote(&channel.connection),
         session = %session.id,
         attachment = id,
         offset = attachment.offset,
@@ -157,8 +153,7 @@ pub async fn serve(
         }
     }
     session.detach(id);
-    channel.attached.lock().unwrap().remove(&session.id);
-    let remote = channel.connection.remote_address();
+    let remote = crate::transport_process::remote(&channel.connection);
     match result {
         Ok(end) => {
             tracing::info!(%remote, session = %session.id, attachment = id, %end, "Attachment ended");
@@ -184,6 +179,7 @@ async fn attach(
     open: &Open,
     store: &Arc<Store>,
 ) -> Result<(Arc<Session>, crate::session::Attachment), Failure> {
+    let proof = channel.rights.registry_proof(&channel.connection)?;
     let info = AttachmentInfo {
         codec: channel.codec.clone(),
         audit: channel.audit.clone(),
@@ -204,11 +200,14 @@ async fn attach(
                 #[cfg(windows)]
                 &channel.rights.sid,
                 channel.key.clone(),
+                proof.clone(),
                 open,
             )
             .await?;
         // The creator receives all output from the start.
         let request = AttachRequest {
+            creator: true,
+            proof,
             replay: Replay::Resume(0),
             read_only: false,
             takeover: false,
@@ -220,18 +219,14 @@ async fn attach(
             .await?;
         return Ok((session, attachment));
     };
-    if channel.attached.lock().unwrap().contains(&id) {
-        return Err(Failure::new(
-            Code::ChannelRejected,
-            "this Connection is attached to the Session already",
-        ));
-    }
     let session = store.get(&channel.account, id);
     #[cfg(windows)]
     let session = session.filter(|s| s.owner_sid() == channel.rights.sid);
     let session =
         session.ok_or_else(|| Failure::new(Code::SessionNotFound, "attach: no such Session"))?;
     let request = AttachRequest {
+        creator: false,
+        proof,
         replay: match open.resume {
             Some(offset) => Replay::Resume(offset),
             None => Replay::Fresh(store.policy.fresh_replay),
@@ -248,7 +243,7 @@ async fn attach(
 /// Rejects the Channel: RESET_STREAM and STOP_SENDING with the code (§8.3).
 fn reject(channel: &mut Channel, failure: Failure) {
     tracing::info!(
-        remote = %channel.connection.remote_address(),
+        remote = %crate::transport_process::remote(&channel.connection),
         code = failure.code.name(),
         "terminal Channel rejected"
     );
@@ -436,13 +431,20 @@ async fn input(
             TERMINAL_EOF if eof => return violation("second TERMINAL_EOF"),
             TERMINAL_EOF => {
                 eof = true;
-                session.close_input().await;
+                if session.writable(id) {
+                    session.close_input().await;
+                }
             }
             TERMINAL_RESIZE if !pty => return violation("TERMINAL_RESIZE without a PTY"),
             // §14.8: between the input sent before and after it.
             TERMINAL_RESIZE => session.resize(id, terminal::Size::from_resize(&message)?),
             // §14.9: also after TERMINAL_EOF.
-            TERMINAL_SIGNAL => session.signal(signal_of(&message)?).await,
+            TERMINAL_SIGNAL => {
+                let signal = signal_of(&message)?;
+                if session.writable(id) {
+                    session.signal(signal).await;
+                }
+            }
             kind => {
                 return Err(Failure::violation(format!(
                     "message type {kind} on a terminal Channel from the Client"

@@ -22,6 +22,8 @@ use tokio::{
 };
 
 pub(crate) const ROLE: &str = "__stpt-authorization-service";
+const BROKER_LAUNCH: u8 = 5;
+const REGISTRY: u8 = 4;
 const LOGIN: u8 = 1;
 const CHECK: u8 = 2;
 const RELOAD: u8 = 3;
@@ -39,6 +41,8 @@ fn unavailable() -> Failure {
 }
 
 struct Authority {
+    broker_signer: aws_lc_rs::signature::Ed25519KeyPair,
+    registry: crate::session_registry::Registry,
     #[cfg(windows)]
     served_sid: String,
     #[cfg(windows)]
@@ -54,6 +58,8 @@ impl Authority {
         let key = hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
             .map_err(|_| io::Error::other("authorization key generation failed"))?;
         Ok(Self {
+            broker_signer: crate::session::broker::signer()?,
+            registry: crate::session_registry::Registry::new(crate::session::Policy::DEFAULT),
             #[cfg(windows)]
             served_sid: crate::windows_security::current_sid_text()?,
             #[cfg(windows)]
@@ -114,10 +120,19 @@ impl Authority {
     }
 
     fn permits(&self, binding: &Binding, ticket: &Ticket, right: u8, account: &str) -> bool {
+        Self::verify(&self.key, binding, ticket, right, account)
+    }
+    fn verify(
+        key: &hmac::Key,
+        binding: &Binding,
+        ticket: &Ticket,
+        right: u8,
+        account: &str,
+    ) -> bool {
         let mut signed = binding.to_vec();
         signed.extend_from_slice(&ticket[..2]);
         signed.extend_from_slice(account.as_bytes());
-        hmac::verify(&self.key, &signed, &ticket[2..]).is_ok()
+        hmac::verify(key, &signed, &ticket[2..]).is_ok()
             && Right::from_tag(right).is_some_and(|r| {
                 Rights::Allow(u16::from_be_bytes([ticket[0], ticket[1]])).permits(r)
             })
@@ -142,6 +157,41 @@ impl Authority {
     }
 
     fn dispatch(&mut self, request: &[u8]) -> io::Result<Vec<u8>> {
+        if let Some(fields) = request.strip_prefix(&[BROKER_LAUNCH]) {
+            return Ok(if self.registry.approve_broker(fields) {
+                self.broker_signer.sign(fields).as_ref().to_vec()
+            } else {
+                vec![]
+            });
+        }
+        if let Some(fields) = request.strip_prefix(&[REGISTRY]) {
+            let key = &self.key;
+            return Ok(self.registry.exchange(fields, |proof, owner, right| {
+                let Some((binding, tail)) = proof.split_first_chunk::<32>() else {
+                    return false;
+                };
+                let Some((ticket, sid)) = tail.split_first_chunk::<34>() else {
+                    return false;
+                };
+                #[cfg(windows)]
+                let subject = {
+                    let Ok(sid) = std::str::from_utf8(sid) else {
+                        return false;
+                    };
+                    format!("{owner}\0{sid}")
+                };
+                #[cfg(not(windows))]
+                let subject = {
+                    if !sid.is_empty() {
+                        return false;
+                    }
+                    owner
+                };
+                #[cfg(windows)]
+                let subject = subject.as_str();
+                Self::verify(key, binding, ticket, right as u8, subject)
+            }));
+        }
         if request == [RELOAD] {
             return Ok(self.reload().unwrap_or_else(error_reply));
         }
@@ -305,22 +355,43 @@ pub(crate) fn run() -> io::Result<()> {
     };
     let mut ready = vec![1, authority.policy.offers_ca() as u8];
     ready.extend(std::process::id().to_be_bytes());
+    use aws_lc_rs::signature::KeyPair;
+    ready.extend(authority.broker_signer.public_key().as_ref());
     send(&mut out, &ready)?;
-    let mut input = io::stdin().lock();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        while let Ok(request) = read_request(&mut input) {
+            if tx.send(request).is_err() {
+                break;
+            }
+        }
+    });
+    let mut tick = std::time::Instant::now() + Duration::from_secs(1);
     loop {
-        let mut len = [0; 4];
-        if input.read(&mut len[..1])? == 0 {
-            return Ok(());
+        let now = std::time::Instant::now();
+        if now >= tick {
+            authority.registry.expire(now);
+            tick = now + Duration::from_secs(1);
         }
-        input.read_exact(&mut len[1..])?;
-        let n = u32::from_be_bytes(len) as usize;
-        if !(1..=LIMIT).contains(&n) {
-            return Err(invalid());
+        match rx.recv_timeout(tick.saturating_duration_since(now)) {
+            Ok(request) => send(&mut out, &authority.dispatch(&request)?)?,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
-        let mut request = vec![0; n];
-        input.read_exact(&mut request)?;
-        send(&mut out, &authority.dispatch(&request)?)?;
     }
+}
+
+fn read_request(input: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut len = [0; 4];
+    input.read_exact(&mut len)?;
+    let n = u32::from_be_bytes(len) as usize;
+    if !(1..=LIMIT).contains(&n) {
+        return Err(invalid());
+    }
+    let mut data = vec![0; n];
+    input.read_exact(&mut data)?;
+    Ok(data)
 }
 
 struct Job {
@@ -329,13 +400,15 @@ struct Job {
 }
 #[derive(Clone)]
 pub(crate) struct Service {
+    pub(crate) broker_key: [u8; 32],
+    executor: tokio::runtime::Handle,
     queue: mpsc::Sender<Job>,
     offers_ca: Arc<AtomicBool>,
 }
 
 async fn reply(input: &mut tokio::process::ChildStdout) -> io::Result<Vec<u8>> {
     let n = input.read_u32().await? as usize;
-    if !(1..=1025).contains(&n) {
+    if !(1..=LIMIT).contains(&n) {
         return Err(invalid());
     }
     let mut bytes = vec![0; n];
@@ -344,11 +417,53 @@ async fn reply(input: &mut tokio::process::ChildStdout) -> io::Result<Vec<u8>> {
 }
 
 impl Service {
+    pub(crate) async fn lost(&self) {
+        self.queue.closed().await;
+    }
+
     pub(crate) async fn start(
         dir: &Path,
         path: Option<&Path>,
         account: Option<&str>,
     ) -> io::Result<Self> {
+        let dir = dir.to_owned();
+        let path = path.map(Path::to_owned);
+        let account = account.map(str::to_owned);
+        let (ready, rx) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("stpt-authority-ipc".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = ready.send(Err(e));
+                        return;
+                    }
+                };
+                runtime.block_on(async move {
+                    match Self::connect(&dir, path.as_deref(), account.as_deref()).await {
+                        Ok((service, driver)) => {
+                            let _ = ready.send(Ok(service));
+                            let _ = driver.await;
+                        }
+                        Err(e) => {
+                            let _ = ready.send(Err(e));
+                        }
+                    }
+                });
+            })?;
+        rx.await
+            .map_err(|_| io::Error::other("authorization IPC startup stopped"))?
+    }
+
+    async fn connect(
+        dir: &Path,
+        path: Option<&Path>,
+        account: Option<&str>,
+    ) -> io::Result<(Self, tokio::task::JoinHandle<()>)> {
         #[cfg(target_os = "linux")]
         let image = PathBuf::from("/proc/self/exe");
         #[cfg(not(target_os = "linux"))]
@@ -446,10 +561,12 @@ impl Service {
         let mut input = child.stdout.take().unwrap();
         let mut output = child.stdin.take().unwrap();
         let ready = tokio::time::timeout(DEADLINE, reply(&mut input)).await??;
-        let (offers, pid) = match ready.as_slice() {
-            [1, enabled @ 0..=1, a, b, c, d] => {
-                (*enabled != 0, u32::from_be_bytes([*a, *b, *c, *d]))
-            }
+        let (offers, pid, broker_key) = match ready.as_slice() {
+            [1, enabled @ 0..=1, a, b, c, d, key @ ..] if key.len() == 32 => (
+                *enabled != 0,
+                u32::from_be_bytes([*a, *b, *c, *d]),
+                key.try_into().unwrap(),
+            ),
             [0, reason @ ..] => {
                 return Err(io::Error::other(
                     String::from_utf8_lossy(reason).into_owned(),
@@ -459,7 +576,7 @@ impl Service {
         };
         tracing::debug!(pid, "Authorization service ready");
         let (queue, mut jobs) = mpsc::channel::<Job>(64);
-        tokio::spawn(async move {
+        let driver = tokio::spawn(async move {
             loop {
                 let job = tokio::select! {
                     _ = child.wait() => break,
@@ -480,10 +597,15 @@ impl Service {
                 let _ = job.answer.send(bytes);
             }
         });
-        Ok(Self {
-            queue,
-            offers_ca: Arc::new(AtomicBool::new(offers)),
-        })
+        Ok((
+            Self {
+                broker_key,
+                executor: tokio::runtime::Handle::current(),
+                queue,
+                offers_ca: Arc::new(AtomicBool::new(offers)),
+            },
+            driver,
+        ))
     }
 
     #[cfg(test)]
@@ -491,12 +613,21 @@ impl Service {
         let offers = policy.offers_ca();
         let mut authority = Authority::new(policy, PathBuf::new(), false).unwrap();
         let (queue, mut jobs) = mpsc::channel::<Job>(64);
+        use aws_lc_rs::signature::KeyPair;
+        let broker_key = authority
+            .broker_signer
+            .public_key()
+            .as_ref()
+            .try_into()
+            .unwrap();
         tokio::task::spawn_blocking(move || {
             while let Some(job) = jobs.blocking_recv() {
                 let _ = job.answer.send(authority.dispatch(&job.request).unwrap());
             }
         });
         Self {
+            broker_key,
+            executor: tokio::runtime::Handle::current(),
             queue,
             offers_ca: Arc::new(AtomicBool::new(offers)),
         }
@@ -517,6 +648,35 @@ impl Service {
         })
         .await
         .map_err(|_| unavailable())?
+    }
+
+    pub(crate) fn registry(&self, data: Vec<u8>) -> Result<Vec<u8>, Failure> {
+        let mut request = vec![REGISTRY];
+        request.extend(data);
+        let service = self.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.executor.spawn(async move {
+            let (answer, result) = oneshot::channel();
+            let reply = async {
+                service
+                    .queue
+                    .send(Job { request, answer })
+                    .await
+                    .map_err(|_| unavailable())?;
+                result.await.map_err(|_| unavailable())
+            }
+            .await;
+            let _ = tx.send(reply);
+        });
+        rx.recv().map_err(|_| unavailable())?
+    }
+
+    pub(crate) async fn approve_broker(&self, manifest: &[u8]) -> io::Result<Vec<u8>> {
+        let mut req = vec![BROKER_LAUNCH];
+        req.extend(manifest);
+        self.rpc(req)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))
     }
 
     pub(crate) async fn reload(&self) -> io::Result<bool> {
@@ -593,6 +753,17 @@ pub(crate) struct Grant {
 }
 
 impl Grant {
+    pub(crate) fn registry_proof(
+        &self,
+        connection: &quinn::Connection,
+    ) -> Result<crate::cbor::Value, Failure> {
+        let mut bytes = crate::transport_process::binding(connection)?.to_vec();
+        bytes.extend(self.ticket);
+        #[cfg(windows)]
+        bytes.extend(self.sid.bytes());
+        Ok(crate::cbor::Value::Bytes(bytes))
+    }
+
     pub(crate) async fn permits(
         &self,
         connection: &quinn::Connection,
@@ -600,7 +771,7 @@ impl Grant {
         account: &str,
     ) -> Result<bool, Failure> {
         let mut request = vec![CHECK];
-        request.extend(crate::auth::exporter(connection)?);
+        request.extend(crate::transport_process::binding(connection)?);
         request.extend(self.ticket);
         request.push(right as u8);
         request.extend_from_slice(account.as_bytes());

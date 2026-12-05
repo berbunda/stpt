@@ -1,5 +1,5 @@
 # Run from elevated Windows PowerShell in Windows Sandbox or a disposable Windows VM.
-param([string]$Binary = (Join-Path $PSScriptRoot 'stpt.exe'), [ValidateSet('ed25519','ml-dsa-65')][string]$Algorithm='ed25519')
+param([string]$Binary = (Join-Path $PSScriptRoot 'stpt.exe'), [string]$TestBinary = (Join-Path $PSScriptRoot 'windows_server.exe'), [ValidateSet('ed25519','ml-dsa-65')][string]$Algorithm='ed25519')
 $ErrorActionPreference = 'Stop'
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Elevated PowerShell required'}
@@ -98,22 +98,33 @@ try {
         $details = if ($remainingLog.Wait(3000)) {$remainingLog.Result} else {'(stderr still open)'}
         throw "Account key lookup or login failed (client exit $clientExit). Server log:`n$details"
     }
-    $probe = "$root\probe.ps1"
-    @'
-param($root,$account)
-$ErrorActionPreference='Stop'
-try {[IO.File]::OpenRead("$root\private\server_key").Dispose(); exit 4} catch [UnauthorizedAccessException] {}
-exit 0
-'@ | Set-Content -LiteralPath $probe
-    $check = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$probe,$root,$account) -WorkingDirectory $root -WindowStyle Hidden -Wait -PassThru
-    if ($check.ExitCode -ne 0) {throw "ACL probe failed ($($check.ExitCode))"}
+    # Run an independent read-open check with the same secondary logon as the server.
+    $probe = Join-Path $bin 'key-access.exe'
+    Copy-Item -LiteralPath $TestBinary -Destination $probe
+    $probeStart = [Diagnostics.ProcessStartInfo]::new($probe, '--exact transport_account_key_access --ignored --nocapture')
+    $probeStart.EnvironmentVariables['STPT_TEST_TRANSPORT_SID']=$sid
+    $probeStart.RedirectStandardOutput=$true
+    $probeStart.RedirectStandardError=$true
+    $probeStart.WorkingDirectory=$root
+    $probeStart.UseShellExecute=$false
+    $probeStart.CreateNoWindow=$true
+    $probeStart.Domain=$start.Domain
+    $probeStart.UserName=$name
+    $probeStart.Password=$cred.Password
+    $check=[Diagnostics.Process]::Start($probeStart)
+    if (!$check.WaitForExit(15000) -or $check.ExitCode -ne 0) {throw "ACL probe failed ($($check.ExitCode))"}
+    $result=$check.StandardOutput.ReadToEnd()
+    if (!$result.Contains("transport=$sid key-open=ERROR_ACCESS_DENIED")) {throw 'Missing transport ACL result'}
     $signer.Kill(); $signer.WaitForExit()
     $fresh=Start-Process $exe -ArgumentList @('sessions', "$account@127.0.0.1:$port",'--fingerprint',$fp) -WindowStyle Hidden -PassThru
     if (!$fresh.WaitForExit(20000) -or $fresh.ExitCode -eq 0 -or $server.HasExited) {throw 'unexpected result after signer exit'}
     "PASS $Algorithm, signer SID $signerSid, transport SID $sid; authenticated QUIC, private key denied, fresh handshake refused after signer exit"
 } finally {
-    foreach ($p in @($fresh,$signer)) {if ($p -and !$p.HasExited) {$p.Kill(); $p.WaitForExit()}}
+    foreach ($p in @($fresh,$check,$signer)) {if ($p -and !$p.HasExited) {$p.Kill(); $p.WaitForExit()}}
     if ($server -and !$server.HasExited) {$server.Kill(); $server.WaitForExit()}
     $env:APPDATA = $oldAppData
     if ($user) {Remove-LocalUser -SID $user.SID}
+    if ((Test-Path -LiteralPath $root) -and (Resolve-Path -LiteralPath $root).Path -eq (Join-Path $env:SystemDrive\ $name)) {
+        Remove-Item -Recurse -Force -LiteralPath $root
+    }
 }

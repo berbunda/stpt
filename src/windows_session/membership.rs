@@ -15,7 +15,7 @@ fn name(id: SessionId) -> String {
 }
 pub(crate) struct Pending {
     pipe: NamedPipeServer,
-    pub(super) challenge: SessionId,
+    pub(crate) challenge: SessionId,
 }
 impl Pending {
     pub(crate) fn new(id: SessionId, owner: &str) -> io::Result<Self> {
@@ -58,7 +58,7 @@ impl Membership {
         }
     }
 }
-pub(super) async fn connect(
+pub(crate) async fn connect(
     id: SessionId,
     transport: &str,
     challenge: &[u8; 16],
@@ -67,7 +67,7 @@ pub(super) async fn connect(
     pipe.write_all(challenge).await?;
     Ok(pipe)
 }
-pub(super) async fn supervise<T>(
+pub(crate) async fn supervise<T>(
     mut pipe: NamedPipeClient,
     leader: u32,
     command: impl Future<Output = T>,

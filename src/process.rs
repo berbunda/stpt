@@ -295,6 +295,8 @@ pub fn spawn_in(
         .iter()
         .find(|(k, _)| k == "STPT_LOCAL_FD")
         .and_then(|(_, v)| v.parse::<i32>().ok());
+    #[cfg(target_os = "linux")]
+    let parent = nix::unistd::getpid();
     let uid = account.uid;
     let gid = account.gid;
     let groups = account.groups.clone();
@@ -337,6 +339,15 @@ pub fn spawn_in(
                 nix::unistd::setgroups(&groups)?;
                 nix::unistd::setgid(gid)?;
                 nix::unistd::setuid(uid)?;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // Credential switches clear PDEATHSIG. Arm it after dropping privileges
+                // and check the parent to cover broker death during startup.
+                nix::sys::prctl::set_pdeathsig(Signal::SIGKILL)?;
+                if nix::unistd::getppid() != parent {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
             }
             if nix::unistd::chdir(home.as_c_str()).is_err() {
                 nix::unistd::write(

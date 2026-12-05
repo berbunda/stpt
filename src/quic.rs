@@ -84,12 +84,24 @@ pub fn runtime() -> Result<tokio::runtime::Runtime, Error> {
 
 /// Server Endpoint on `addr`; `[::]` also accepts IPv4 (dual-stack). Needs the runtime.
 pub fn listen(addr: SocketAddr, key: &ServerKey) -> Result<Endpoint, Error> {
+    listen_on(
+        addr,
+        bind(addr).map_err(|source| Error::Bind { addr, source })?,
+        key,
+    )
+}
+
+pub(crate) fn listen_on(
+    addr: SocketAddr,
+    socket: UdpSocket,
+    key: &ServerKey,
+) -> Result<Endpoint, Error> {
     let tls = QuicServerConfig::try_from(tls::server_config(key)).expect("suites usable for QUIC");
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(tls));
     config.transport_config(Arc::new(transport(1)));
     // §6.1: a Server MUST NOT disable active migration.
     config.migration(true);
-    endpoint(addr, Some(config))
+    endpoint_on(addr, Some(config), socket)
 }
 
 /// Completes the handshake of an incoming Connection.
@@ -165,7 +177,7 @@ async fn connect_tls(
 }
 
 /// Transport parameters; `bidi_streams` is the initial stream limit for the peer.
-fn transport(bidi_streams: u32) -> TransportConfig {
+pub(crate) fn transport(bidi_streams: u32) -> TransportConfig {
     let mut transport = TransportConfig::default();
     // §7.1: bidirectional streams only.
     transport.max_concurrent_uni_streams(VarInt::from_u32(0));
@@ -181,17 +193,48 @@ fn transport(bidi_streams: u32) -> TransportConfig {
 }
 
 fn endpoint(addr: SocketAddr, server: Option<quinn::ServerConfig>) -> Result<Endpoint, Error> {
+    let socket = bind(addr).map_err(|source| Error::Bind { addr, source })?;
+    endpoint_on(addr, server, socket)
+}
+fn endpoint_on(
+    addr: SocketAddr,
+    server: Option<quinn::ServerConfig>,
+    socket: UdpSocket,
+) -> Result<Endpoint, Error> {
     let error = |source| Error::Bind { addr, source };
     let mut config = EndpointConfig::default();
     config.supported_versions(vec![QUIC_V1]);
-    let socket = bind(addr).map_err(error)?;
     Endpoint::new(config, server, socket, Arc::new(quinn::TokioRuntime)).map_err(error)
 }
 
 /// UDP socket on `addr`. An unspecified IPv6 address is dual-stack explicitly, so it
 /// does not depend on the system default (Linux `net.ipv6.bindv6only`, Windows).
 fn bind(addr: SocketAddr) -> io::Result<UdpSocket> {
+    bind_udp(addr, false)
+}
+
+pub(crate) fn bind_udp(addr: SocketAddr, _exclusive: bool) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    #[cfg(windows)]
+    if _exclusive {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            SO_EXCLUSIVEADDRUSE, SOL_SOCKET, WSAGetLastError, setsockopt,
+        };
+        let enabled = 1i32.to_ne_bytes();
+        if unsafe {
+            setsockopt(
+                socket.as_raw_socket() as _,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                enabled.as_ptr(),
+                enabled.len() as i32,
+            )
+        } != 0
+        {
+            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+        }
+    }
     if addr.is_ipv6() && addr.ip().is_unspecified() {
         socket.set_only_v6(false)?;
     }

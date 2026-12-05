@@ -85,7 +85,9 @@ Tier RH acceptance scenarios, platform evidence and coverage limits are in [RH_R
   - 0.7.7-0 adds live user CA/CRL and grant reload plus offline `stpt cert check`.
 
 # 10	Tier RJ — Hardening
-- [ ] RJ001  Server privilege separation ← PJ001 ➕ 2026-10-13 ([design draft](RJ001_DESIGN.md))
+- [x] RJ001  Server privilege separation ← PJ001 ➕ 2026-10-13 ✅ 2026-12-05 ([native acceptance and scope](RJ001_DESIGN.md#acceptance-for-0724-1))
+  - 0.7.24-0 binds the Windows listener in the supervisor and contains each restartable transport in a kill-on-close Job.
+  - 0.7.24-1 completes Linux FUSE worker cleanup on broker loss.
 - [ ] RJ002  fuzzing of CBOR and protocol parsing ➕ 2026-10-13
 - [ ] RJ003  Client escape-sequence protection ← PJ003 ➕ 2026-10-13
 - [ ] RJ004  sandboxing (seccomp, landlock) ➕ 2026-10-13

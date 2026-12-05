@@ -171,6 +171,16 @@ SHA256:mskzIR8pKPbyewk8I+WgXjvBQaQbFA9RwVO8MvQ0apc
 ```
 </details>
 
+# Keeping a terminal through a transport restart
+
+Set `restartable_transport = true` at the top level of `server.toml` before starting the Server. The default is `false`. In this mode the log entry `QUIC transport ready` identifies the public listener process by PID. On Windows the supervisor binds the configured UDP address exclusively. On Unix a listener OS broker performs the bind. The Server retains that socket and gives each replacement transport a descriptor for it. The port stays reserved even when the configured port is zero and the OS chooses the number. The owner can authenticate again and attach to the same Session ID while retention permits. The shell, PTY, and retained output stay with the running Server instance. Stopping the parent `stpt server` ends that instance and its Sessions.
+
+Set the top-level `transport_account` to run the public listener under a dedicated OS identity on every launch. The Server and its Session brokers keep the launching identity. Provision the network account with read access to the Server configuration and access to its TLS identity (a local key or the configured signer). Protect the executable, configuration, policy and their parent directories against writes by the network account. Omitting `transport_account` retains the launching identity for the public transport.
+
+- **Linux.** Set `transport_account = "stpt-net"` to a provisioned system user with a non-root primary group. The supervisor needs permission to change UID and GID and clear supplementary groups. For a privileged UDP port, give the launching service permission to bind it. The network account receives the bound socket and needs no bind capability. With local signing, provision the network user's key with mode 0600.
+- **Windows 11.** Set `transport_account` to the SID of a dedicated local standard user with batch logon rights. Register a least-privilege S4U task named `\STPT-Network-<network SID>`. Its single executable action runs the installed Server image with arguments `__stpt-transport-s4u <supervisor SID> $(Arg0) "<absolute server.toml path>"`. Grant the supervisor read and execute rights on this task. Grant Session task activation rights to the broker identity. The test fixture includes the task registration and ACLs. [Windows fixture](tests/session_accounts_windows.ps1)
+
+
 # TLS signing service
 
 On Linux and Windows, provision two OS accounts and set an absolute `identity_key` path in the administrator-controlled Server configuration. Give only the signing service and trusted administrators access to the key and its parent directory. Run the transport as an unprivileged account. Add this table after the top-level settings, substituting local user SIDs for the two login names on Windows.
@@ -455,7 +465,7 @@ Select the absolute directory in the Client's second terminal and enter the disp
 
 The Linux Server backend requires root, usable `/dev/fuse`, `fusectl` and permission to create and enter private mount namespaces. The Linux Client uses `openat2` for confined access. If these requirements cannot be met the request fails. Windows retains individual read/create requests.
 
-If the Server's FUSE worker exits during a read, the pending read fails and the Client closes the grant. An open file descriptor cannot keep the mount readable. See the [Tier RF scenario review](docs/RF_REVIEW.md).
+Each Linux Session's OS broker owns its mount namespace and releases the affected mount on revocation, granting Attachment loss or Session termination. Other Sessions keep their mounts. If the Server's FUSE worker exits during a read, the pending read fails and the Client closes the grant. An open file descriptor cannot keep the mount readable. See the [Tier RF scenario review](docs/RF_REVIEW.md).
 
 
 ## TCP port forwarding (0.5.0-1)

@@ -54,6 +54,9 @@ pub struct ClientConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    #[serde(default)]
+    pub restartable_transport: bool,
+    pub transport_account: Option<String>,
     pub certificate_chain: Option<PathBuf>,
     #[serde(default)]
     pub user_ca: Vec<crate::authorized::CaPolicy>,
@@ -168,7 +171,7 @@ pub fn load_server(explicit: Option<&Path>) -> Result<(ServerConfig, Option<Path
         if c.tls_signer.is_some() {
             return true;
         }
-        c.certificate_chain.is_some() || !c.user_ca.is_empty()
+        c.transport_account.is_some() || c.certificate_chain.is_some() || !c.user_ca.is_empty()
     })
 }
 pub fn load_ca_policy(path: &Path) -> Result<Vec<crate::authorized::CaPolicy>, Error> {

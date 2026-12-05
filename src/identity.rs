@@ -147,7 +147,6 @@ impl std::error::Error for KeyFileError {}
 
 impl ServerKey {
     /// Generates a new Ed25519 key pair, held in memory only.
-    #[cfg(test)]
     pub fn generate() -> Self {
         Self::from_pkcs8(generate_pkcs8()).expect("generated Ed25519 key is valid")
     }

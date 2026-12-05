@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use quinn::{Connection, Endpoint, Incoming, VarInt};
+use quinn::{Connection, Endpoint, Incoming};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
@@ -97,17 +97,19 @@ pub fn run(
     );
     config::log_source(path.as_deref());
 
-    #[cfg(any(windows, target_os = "linux"))]
-    let key = match &config.tls_signer {
-        Some(signer) => {
-            crate::tls_signer::transport_key(signer, &config).map_err(Error::Certificate)?
-        }
-        None => server_key(&config)?,
+    let supervised = config.restartable_transport;
+    if config.transport_account.is_some() && !supervised {
+        return Err(Error::Certificate(std::io::Error::other(
+            "transport_account requires restartable_transport",
+        )));
+    }
+    let key = if supervised && !print_fingerprint {
+        None
+    } else {
+        Some(transport_key(&config)?)
     };
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let key = server_key(&config)?;
     if print_fingerprint {
-        println!("{}", key.public_key().fingerprint());
+        println!("{}", key.as_ref().unwrap().public_key().fingerprint());
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -164,8 +166,12 @@ pub fn run(
                 .max_file_channels
                 .unwrap_or(crate::files::DEFAULT_SERVER_CAP),
             deadlines: Deadlines::DEFAULT,
+            store: Store::with_registry(
+                policy,
+                history,
+                crate::session_registry::Client::Remote(authorizer.clone()),
+            ),
             authorizer,
-            store: Store::with_history(policy, history),
         });
         let expiry = {
             let store = shared.file_resume.clone();
@@ -176,17 +182,28 @@ pub fn run(
                 }
             })
         };
-        let endpoint = quic::listen(listen, &key)?;
-        let local = endpoint.local_addr().map_err(|source| quic::Error::Bind {
-            addr: listen,
-            source,
-        })?;
-        let stop = stop_signal().map_err(Error::Signals)?;
+        let signal = stop_signal().map_err(Error::Signals)?;
+        let mut broker_lost = shared.store.broker_lost.subscribe();
+        let mut authority_lost = false;
+        let stop = async {
+            tokio::select! {
+                _ = broker_lost.wait_for(|lost| *lost) => "Session OS broker lost",
+                () = shared.authorizer.lost() => {
+                    tracing::error!("authorization service lost");
+                    authority_lost = true;
+                    "authorization service lost"
+                }
+                signal = signal => signal,
+            }
+        };
         let reload = tokio::spawn(reload_certificates(shared.clone()));
-        tracing::info!(listen = %local, "listening");
-        tokio::select! {
-            () = serve(endpoint.clone(), shared.clone()) => {}
-            signal = stop => shut_down(&endpoint, signal).await,
+        if supervised{
+            crate::transport_process::supervise(listen,path.as_deref(),config.transport_account.as_deref(),shared.clone(),stop).await.map_err(Error::Certificate)?;
+        }else{
+            let endpoint=quic::listen(listen,key.as_ref().unwrap())?;
+            let local=endpoint.local_addr().map_err(|source|quic::Error::Bind{addr:listen,source})?;
+            tracing::info!(listen=%local,"listening");
+            tokio::select!{()=serve(endpoint.clone(),shared.clone())=>{}, signal=stop=>shut_down(&endpoint,signal).await}
         }
         {
             reload.abort();
@@ -204,7 +221,11 @@ pub fn run(
                 "file workers did not finish shutdown cleanup; private staging may remain"
             );
         }
-        Ok(ExitCode::SUCCESS)
+        Ok(if authority_lost || *shared.store.broker_lost.borrow() {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        })
     });
     drop(recorder);
     crate::audit::stop();
@@ -281,7 +302,7 @@ async fn serve(endpoint: Endpoint, shared: Arc<Shared>) {
 /// Authenticated Connection. Every rejection is logged with its exact reason; the
 /// Client gets the code only.
 async fn connection(incoming: Incoming, shared: Arc<Shared>) {
-    let mut audit = crate::audit::Context {
+    let audit = crate::audit::Context {
         connection: Some(crate::audit::reference()),
         ..Default::default()
     };
@@ -308,6 +329,14 @@ async fn connection(incoming: Incoming, shared: Arc<Shared>) {
         }
     };
     tracing::debug!(%remote, "TLS handshake completed");
+    established(connection, shared, audit).await;
+}
+
+pub(crate) async fn established(
+    connection: Connection,
+    shared: Arc<Shared>,
+    mut audit: crate::audit::Context,
+) {
     let Err(end) = serve_connection(&connection, &shared, &mut audit).await;
     let reason = match &end {
         End::Lost(quinn::ConnectionError::TimedOut) => Code::Timeout as u64,
@@ -318,13 +347,13 @@ async fn connection(incoming: Incoming, shared: Arc<Shared>) {
     match end {
         // The current address: the Connection may have migrated since the handshake.
         End::Lost(_) => {
-            let remote = connection.remote_address();
+            let remote = crate::transport_process::remote(&connection);
             tracing::info!(%remote, "Connection closed");
         }
         End::Close(failure) => {
             connection.close(failure.code.varint(), b"");
             tracing::info!(
-                remote = %connection.remote_address(),
+                remote = %crate::transport_process::remote(&connection),
                 code = failure.code.name(),
                 "Connection closed by the Server"
             );
@@ -439,7 +468,7 @@ async fn serve_connection(
         })?;
     let established = Instant::now();
     audit.event(hello_operation, "connection", "established", 0);
-    tracing::info!(remote = %connection.remote_address(),version = format_args!("{:#x}",answer.version),"Connection established");
+    tracing::info!(remote = %crate::transport_process::remote(connection),version = format_args!("{:#x}",answer.version),"Connection established");
     let control = Control {
         connection,
         send: &mut send,
@@ -466,7 +495,7 @@ async fn serve_connection(
         .await?;
     wire::write_message(&mut send, &auth::result_message(true), peer_limit).await?;
     tracing::info!(
-        remote = %connection.remote_address(),
+        remote = %crate::transport_process::remote(connection),
         account = ?account,
         key = %auth::ed25519_spki(&key.key).fingerprint(),
         label = ?key.label,
@@ -475,8 +504,7 @@ async fn serve_connection(
     // §8.2, §14.5: Channels become available.
     let forwarding_streams =
         crate::forwarding::selected(&answer.capabilities).map_or(0, |s| (s.rules + s.flows) as u32);
-    connection
-        .set_max_concurrent_bi_streams(VarInt::from_u32(1 + MAX_CHANNELS + forwarding_streams));
+    crate::transport_process::credit(connection, 1 + MAX_CHANNELS + forwarding_streams);
     let codec = crate::channel_data::Codec {
         #[cfg(any(target_os = "linux", windows))]
         worker: Some(parser.clone()),
@@ -524,7 +552,6 @@ async fn serve_connection(
         key,
         peer_limit,
         store: shared.store.clone(),
-        attached: Default::default(),
     };
     tokio::spawn(accept_channels(connection.clone(), context));
 
@@ -620,7 +647,7 @@ async fn serve_connection(
                 .await;
             continue;
         }
-        tracing::debug!(remote = %connection.remote_address(), kind = message.kind, id, "request");
+        tracing::debug!(remote = %crate::transport_process::remote(connection), kind = message.kind, id, "request");
         let results = results.clone();
         let context = context.clone();
         tokio::spawn(async move {
@@ -657,8 +684,8 @@ async fn authenticate(
     audit: &mut crate::audit::Context,
 ) -> Result<(KeyInfo, String, Grant), End> {
     let deadlines = shared.deadlines;
-    let remote = control.connection.remote_address();
-    let exporter = auth::exporter(control.connection)?;
+    let remote = crate::transport_process::remote(control.connection);
+    let exporter = crate::transport_process::binding(control.connection)?;
     let mut failures = 0;
     loop {
         let message = timeout_at(deadline, control_message(control.recv, State::Established))
@@ -751,8 +778,6 @@ struct ChannelContext {
     key: KeyInfo,
     peer_limit: u64,
     store: Arc<Store>,
-    /// Sessions the Connection is attached to (§14.3).
-    attached: Arc<std::sync::Mutex<std::collections::HashSet<crate::terminal::SessionId>>>,
 }
 
 /// Streams the Client opens on an Authenticated Connection: each must start with
@@ -777,7 +802,7 @@ async fn open_channel(
     context: ChannelContext,
 ) {
     use crate::channel_open::Opening;
-    let remote = connection.remote_address();
+    let remote = crate::transport_process::remote(&connection);
     let opening = tokio::time::timeout(crate::forwarding::OPEN, async {
         #[cfg(any(target_os = "linux", windows))]
         let opening = context
@@ -911,7 +936,6 @@ async fn open_channel(
                     account: context.account,
                     key: context.key,
                     connection: connection.clone(),
-                    attached: context.attached,
                 };
                 match crate::attachment::serve(channel, open, &context.store).await {
                     Ok(()) => return,
@@ -969,6 +993,14 @@ fn control_failure(error: StreamError) -> Failure {
 }
 
 /// Loads the Server Identity key, creating it at the first start (§9.1).
+pub(crate) fn transport_key(config: &ServerConfig) -> Result<ServerKey, Error> {
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(signer) = &config.tls_signer {
+        return crate::tls_signer::transport_key(signer, config).map_err(Error::Certificate);
+    }
+    server_key(config)
+}
+
 pub(crate) fn server_key(config: &ServerConfig) -> Result<ServerKey, Error> {
     let path = config
         .identity_key

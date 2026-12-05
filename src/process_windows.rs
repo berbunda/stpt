@@ -120,9 +120,6 @@ impl Pid {
     pub fn from_raw(n: i32) -> Self {
         Self(n as u32)
     }
-    pub fn as_raw(self) -> i32 {
-        self.0 as i32
-    }
 }
 #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

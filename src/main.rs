@@ -37,6 +37,7 @@ mod fuse_mount;
 mod hello;
 mod history;
 mod identity;
+mod listener_broker;
 mod listing;
 mod logging;
 mod modes;
@@ -60,10 +61,12 @@ mod server;
 mod session;
 mod session_local;
 mod session_output;
+mod session_registry;
 mod terminal;
 mod tls;
 #[cfg(any(windows, target_os = "linux"))]
 mod tls_signer;
+mod transport_process;
 mod trust;
 #[cfg(windows)]
 mod windows_pipe;
@@ -81,6 +84,39 @@ use std::io::Write;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__stpt-fuse-probe")) {
+        return if fuse_mount::probe() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    #[cfg(unix)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(listener_broker::ROLE)) {
+        return match listener_broker::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("stpt listener broker: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(transport_process::TASK_ROLE))
+    {
+        return match transport_process::task_entry() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("stpt transport: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(session::broker::ROLE)) {
+        return session::broker::entry();
+    }
     #[cfg(windows)]
     if let Some(role) = std::env::args().nth(1)
         && matches!(
@@ -89,6 +125,16 @@ fn main() -> ExitCode {
         )
     {
         std::process::exit(windows_session::entry(&role));
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(transport_process::ROLE))
+    {
+        return match transport_process::child() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("stpt transport: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(session_output::ROLE)) {
         return if session_output::run().is_ok() {

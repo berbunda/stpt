@@ -32,6 +32,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use wire::Message;
+
+#[test]
+#[ignore = "launched under the transport Account by tls_signer_windows.ps1"]
+fn transport_account_key_access() {
+    let sid = windows_security::current_sid_text().unwrap();
+    assert_eq!(sid, std::env::var("STPT_TEST_TRANSPORT_SID").unwrap());
+    drop(std::fs::File::open("server.toml").unwrap());
+    let error = std::fs::File::open("private/server_key").unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(5));
+    println!("transport={sid} key-open=ERROR_ACCESS_DENIED");
+}
+
 struct Setup {
     server: RunningServer,
     home: PathBuf,
@@ -343,16 +355,85 @@ fn conpty_input_resize_and_exit_over_authenticated_quic() {
 #[test]
 #[ignore = "requires a Windows Server with two provisioned Session accounts"]
 fn two_windows_accounts_cannot_attach_to_each_others_retained_sessions() {
-    two_account_reconnect(false);
+    two_account_reconnect(false, None);
 }
 
 #[test]
 #[ignore = "requires a Windows Server with two provisioned S4U accounts"]
 fn two_s4u_accounts_reconnect_to_their_own_conpty_sessions() {
-    two_account_reconnect(true);
+    two_account_reconnect(true, None);
 }
 
-fn two_account_reconnect(pty: bool) {
+#[test]
+#[ignore = "terminates the dedicated S4U fixture supervisor"]
+fn supervisor_loss_with_two_sessions_and_suspended_transport() {
+    two_account_reconnect(true, Some("supervisor"));
+}
+
+#[test]
+#[ignore = "terminates one Session broker in a dedicated S4U fixture"]
+fn s4u_session_broker_loss() {
+    two_account_reconnect(true, Some("broker"));
+}
+
+#[test]
+#[ignore = "terminates the authorization service in a dedicated S4U fixture"]
+fn s4u_authorization_service_loss() {
+    two_account_reconnect(true, Some("authorization"));
+}
+
+#[test]
+#[ignore = "requires session_accounts_windows.ps1 -AccountAccess"]
+fn s4u_account_service_access() {
+    let env = |name| std::env::var(name).unwrap();
+    let port = env("STPT_TEST_PORT").parse().unwrap();
+    let pid: u32 = env("STPT_TEST_AUTH_PID").parse().unwrap();
+    let expected_sid = env("STPT_TEST_OWNER_SID");
+    let script = format!(
+        "$target={pid}\n{}",
+        include_str!("account_process_windows.ps1")
+    );
+    quic::runtime().unwrap().block_on(async {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let client = Raw::login_as(
+                port,
+                &env("STPT_TEST_FINGERPRINT"),
+                &env("STPT_TEST_OWNER"),
+                Path::new(&env("STPT_TEST_OWNER_KEY")),
+            )
+            .await;
+            let (_send, mut recv, _) = client
+                .open(terminal::Open {
+                    command: Some(terminal::Command::Line(script)),
+                    term: Some("xterm".into()),
+                    size: Some(terminal::Size {
+                        columns: 160,
+                        rows: 30,
+                        width: 0,
+                        height: 0,
+                    }),
+                    ..Default::default()
+                })
+                .await;
+            let bytes = read_until(&mut recv, "access-probe-finished").await;
+            let output = String::from_utf8_lossy(&bytes);
+            for right in [4096, 16, 64, 1] {
+                let prefix = format!("sid={expected_sid} pid={pid} right={right} win32=");
+                let (_, tail) = output
+                    .split_once(&prefix)
+                    .unwrap_or_else(|| panic!("{output}"));
+                let code = tail.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+                eprintln!("{prefix}{code}");
+                assert!(code == "5" || (right == 4096 && code == "0"), "{output}");
+            }
+            client.close().await;
+        })
+        .await
+        .unwrap()
+    });
+}
+
+fn two_account_reconnect(pty: bool, fault: Option<&str>) {
     let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
     let port = env("STPT_TEST_PORT").parse().unwrap();
     let fingerprint = env("STPT_TEST_FINGERPRINT");
@@ -363,8 +444,10 @@ fn two_account_reconnect(pty: bool) {
     let login =
         async |i: usize| Raw::login_as(port, &fingerprint, &users[i], Path::new(&keys[i])).await;
     quic::runtime().unwrap().block_on(async {
-        tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::time::timeout(Duration::from_secs(120), async {
             let mut ids = Vec::new();
+            let mut shells = Vec::new();
+            let mut live=Vec::new();
             for (i,sid) in sids.iter().enumerate() {
                 let peer = login(i).await;
                 let open = terminal::Open {
@@ -376,15 +459,87 @@ fn two_account_reconnect(pty: bool) {
                 };
                 let (mut send, mut recv, attached) = peer.open(open).await;
                 if pty {
-                    let probe = b"$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; Write-Output ('sid='+$sid+' width='+[Console]::WindowWidth); $saved=Read-Host; Write-Output ('saved='+$saved); $next=Read-Host; Write-Output ('resumed='+$saved+'/'+$next+'/'+[Console]::WindowWidth); exit 23\r";
+                    let probe = b"$oldPid=$PID; $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; Write-Output ('shellPID='+$PID+' sid='+$sid+' width='+[Console]::WindowWidth); $saved=Read-Host; Write-Output ('saved='+$saved); $next=Read-Host; Write-Output ('resumed='+$saved+'/'+$next+'/'+[Console]::WindowWidth+'/'+($oldPid -eq $PID)); exit 23\r";
                     wire::write_message(&mut send,&terminal::data(wire::TERMINAL_DATA,probe),65535).await.unwrap();
-                    read_until(&mut recv,&format!("sid={sid} width=100")).await;
+                    let output=read_until(&mut recv,&format!("sid={sid} width=100")).await;
+                    let output=String::from_utf8_lossy(&output);
+                    let shell: u32=output.rsplit_once("shellPID=").unwrap().1.split_whitespace().next().unwrap().parse().unwrap();
+                    shells.push(shell);
                     let data=terminal::data(wire::TERMINAL_DATA,format!("before-{i}\r").as_bytes());
                     wire::write_message(&mut send,&data,65535).await.unwrap();
                     read_until(&mut recv,&format!("saved=before-{i}")).await;
                 }else{read_until(&mut recv, &format!("{sid}\r\n")).await;}
                 ids.push(attached.session);
-                peer.close().await;
+                if pty && std::env::var_os("STPT_TEST_SUPERVISOR_PID").is_some(){live.push((peer,send,recv));}else{peer.close().await;}
+            }
+            if let Some(role) = fault {
+                assert_ne!(ids[0], ids[1]);
+                assert_eq!(live.len(), 2);
+                let result = std::process::Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", include_str!("suspended_transport_windows.ps1")])
+                    .env("STPT_TEST_FAULT", role)
+                    .env("STPT_CRASH_SHELLS", format!("{} {}", shells[0], shells[1]))
+                    .env("STPT_CRASH_SESSIONS", format!("{} {}", ids[0], ids[1]))
+                    .output().unwrap();
+                assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+                eprintln!("{}", String::from_utf8_lossy(&result.stdout));
+                for (peer, _, _) in live {
+                    peer.connection.closed().await;
+                }
+                return;
+            }
+            if !live.is_empty(){
+                let script=r#"
+$ErrorActionPreference='Stop'
+$parent=[int]$env:STPT_TEST_SUPERVISOR_PID
+function Transport {
+    Get-CimInstance Win32_Process -Filter "Name='stpt.exe'" |
+        Where-Object { $_.ExecutablePath -eq $env:STPT_TEST_BINARY -and $_.CommandLine -match '__stpt-transport-s4u ' } |
+        ForEach-Object {
+            $sid=(Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid).Sid
+            if($sid -ne $env:STPT_TEST_NETWORK_SID -or $sid -eq $env:STPT_TEST_BROKER_SID){throw "unexpected public transport SID $sid"}
+            $_
+        }
+}
+function Brokers {
+    Get-CimInstance Win32_Process -Filter "ParentProcessId=$parent AND Name='stpt.exe'" |
+        Where-Object { $_.CommandLine -match '__stpt-session-os-broker(?: |"|$)' } |
+        ForEach-Object {
+            $sid=(Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid).Sid
+            if($sid -ne $env:STPT_TEST_BROKER_SID){throw "unexpected broker SID $sid"}
+            $_.ProcessId
+        } | Sort-Object
+}
+$brokers=@(Brokers)
+if($brokers.Count -ne 2){throw "expected two live Session OS brokers, found $brokers"}
+$old=@(Transport)
+if($old.Count -ne 1){throw 'expected one QUIC transport child'}
+Stop-Process -Id $old[0].ProcessId -Force
+$probe=[Net.Sockets.UdpClient]::new()
+try {
+    $probe.Client.ExclusiveAddressUse=$true
+    $probe.Client.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,[int]$env:STPT_TEST_PORT))
+    throw "Public UDP port was released after transport exit"
+} catch [Net.Sockets.SocketException] {
+    if($_.Exception.SocketErrorCode -notin 'AddressAlreadyInUse','AccessDenied'){throw}
+} finally {$probe.Dispose()}
+$clock=[Diagnostics.Stopwatch]::StartNew()
+do{
+    $new=@(Transport)
+    if($new.Count -eq 1 -and $new[0].ProcessId -ne $old[0].ProcessId){
+        if(Compare-Object $brokers @(Brokers)){throw "Session brokers changed across transport restart"}
+        Write-Output "Session OS broker PIDs $brokers, SID $env:STPT_TEST_BROKER_SID; network SID $env:STPT_TEST_NETWORK_SID"
+        Write-Output "Retained UDP port $env:STPT_TEST_PORT, QUIC transport PID $($old[0].ProcessId) -> $($new[0].ProcessId)"
+        exit 0
+    }
+    Start-Sleep -Milliseconds 100
+}while($clock.Elapsed.TotalSeconds -lt 10)
+exit 1
+"#;
+                let result=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",script]).output().unwrap();
+                assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+                eprintln!("{}",String::from_utf8_lossy(&result.stdout));
+                drop(live);
             }
             assert_ne!(ids[0], ids[1]);
             for i in 0..2 {
@@ -401,7 +556,7 @@ fn two_account_reconnect(pty: bool) {
                     wire::write_message(&mut tx,&size.resize_message(),65535).await.unwrap();
                     let data=terminal::data(wire::TERMINAL_DATA,format!("after-{i}\r").as_bytes());
                     wire::write_message(&mut tx,&data,65535).await.unwrap();
-                    read_until(&mut rx,&format!("resumed=before-{i}/after-{i}/132")).await;
+                    read_until(&mut rx,&format!("resumed=before-{i}/after-{i}/132/True")).await;
                 } else {
                 let marker = format!("reattached-{i}");
                 let data = terminal::data(wire::TERMINAL_DATA, format!("{marker}\r\n").as_bytes());
@@ -627,6 +782,101 @@ fn conpty_explicit_interrupt_stops_foreground_command() {
         }).await.unwrap();
     });
 }
+#[test]
+fn supervisor_exit_releases_the_transport_and_exclusive_listener() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::*};
+
+    let s = Setup::with_config("win-supervisor-loss", "restartable_transport=true");
+    assert!(s.server.wait_for_log("QUIC transport ready"));
+    let pids = s.server.worker_pids("QUIC transport ready");
+    assert_eq!(pids.len(), 1);
+    let handle = |pid, rights| {
+        let raw = unsafe { OpenProcess(rights, 0, pid) };
+        assert!(!raw.is_null());
+        unsafe { OwnedHandle::from_raw_handle(raw) }
+    };
+    let transport = handle(pids[0], PROCESS_SYNCHRONIZE);
+    let supervisor = handle(s.server.pid(), PROCESS_TERMINATE);
+    let addr = ([127, 0, 0, 1], s.server.port).into();
+    assert!(quic::bind_udp(addr, true).is_err());
+    assert_ne!(
+        unsafe { TerminateProcess(supervisor.as_raw_handle(), 1) },
+        0
+    );
+    assert_eq!(
+        unsafe { WaitForSingleObject(transport.as_raw_handle(), 10000) },
+        WAIT_OBJECT_0
+    );
+    quic::bind_udp(addr, true).unwrap();
+}
+
+#[test]
+fn service_loss_stops_both_sessions_and_releases_listener() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::*};
+    for role in ["Session OS broker ready", "Authorization service ready"] {
+        let s = Setup::with_config(
+            "win-service-loss",
+            "restartable_transport=true\nlog_level='debug'",
+        );
+        let exe = s.probe();
+        quic::runtime().unwrap().block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let mut live = Vec::new();
+                for index in 0..2 {
+                    let client = Raw::login(&s).await;
+                    let file = s.home.join(format!("child-{index}.pid"));
+                    let (send, mut recv, _) = client
+                        .open(terminal::Open {
+                            command: Some(terminal::Command::Argv(vec![
+                                exe.display().to_string(),
+                                "tree".into(),
+                                file.display().to_string(),
+                            ])),
+                            ..Default::default()
+                        })
+                        .await;
+                    read_until(&mut recv, "tree-ready").await;
+                    let pid = std::fs::read_to_string(file).unwrap().parse().unwrap();
+                    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+                    assert!(!raw.is_null());
+                    live.push((client, send, recv, unsafe {
+                        OwnedHandle::from_raw_handle(raw)
+                    }));
+                }
+                let pid = s.server.worker_pids(role)[0];
+                let raw = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+                assert!(!raw.is_null());
+                let victim = unsafe { OwnedHandle::from_raw_handle(raw) };
+                assert_ne!(unsafe { TerminateProcess(victim.as_raw_handle(), 1) }, 0);
+                assert!(s.server.wait_for_log("lost"));
+                let supervisor = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, s.server.pid()) };
+                if !supervisor.is_null() {
+                    let supervisor = unsafe { OwnedHandle::from_raw_handle(supervisor) };
+                    assert_eq!(
+                        unsafe { WaitForSingleObject(supervisor.as_raw_handle(), 10000) },
+                        WAIT_OBJECT_0
+                    );
+                }
+                for (client, _, _, child) in live {
+                    assert_eq!(
+                        unsafe { WaitForSingleObject(child.as_raw_handle(), 3000) },
+                        WAIT_OBJECT_0
+                    );
+                    client.connection.closed().await;
+                }
+                let addr = format!("127.0.0.1:{}", s.server.port);
+                let _replacement =
+                    RunningServer::start(&["--listen", &addr, "--config", &s.config]);
+                Raw::login(&s).await.close().await;
+            })
+            .await
+            .unwrap()
+        });
+    }
+}
+
 #[test]
 fn server_process_exit_closes_job_and_kills_session_tree() {
     let s = Setup::new("win-shutdown-job");

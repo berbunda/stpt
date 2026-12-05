@@ -1,5 +1,5 @@
 use super::*;
-use crate::fuse_mount::Target;
+use crate::fuse_mount::broker::Client as Target;
 use std::collections::BTreeSet;
 
 pub fn dispatch(
@@ -132,35 +132,29 @@ pub fn dispatch(
                     return Err(invalid());
                 }
                 live()?;
-                let mut worker = target.spawn(kind).map_err(local)?;
-                let mut output = worker.child.stdout.take().ok_or_else(interrupted)?;
-                before_end(
+                let worker = before_end(
                     &mut c.rx,
                     deadline(info.progress, async {
-                        if output.read_u8().await.map_err(local)? != 1 {
-                            return Err(local("FUSE initialization failed"));
-                        }
-                        Ok(())
+                        target.open(kind).await.map_err(local)
                     }),
                 )
                 .await?;
-                worker.arm().map_err(local)?;
                 if let Some(op) = &c.audit {
                     op.stage("mounted", 0);
                 }
-                Ok((worker, output, kind))
+                Ok((worker, kind))
             }
             .await;
             if r.is_err() {
                 c.outcome(&r)
             }
-            r.map(|(worker, output, kind)| (c, worker, output, kind))
+            r.map(|(worker, kind)| (c, worker, kind))
         };
         let result = tokio::select! {biased;
             _=detached.changed()=>Err(interrupted()),_=ended.changed()=>Err(interrupted()),
             _=&mut abandoned=>Err(interrupted()),r=setup=>r,
         };
-        let (mut c, mut worker, output, kind) = match result {
+        let (mut c, mut worker, kind) = match result {
             Ok(v) => v,
             Err(e) => {
                 let message = e.to_string();
@@ -195,15 +189,11 @@ pub fn dispatch(
             return;
         }
         drop(life_tx);
-        let input = worker
-            .child
-            .stdin
-            .take()
-            .expect("FUSE worker has piped stdin");
+        let (output, input) = worker.data.into_split();
         let stopped = c.tx.stopped();
         let result = tokio::select! {biased;
             _=detached.changed()=>Err(interrupted()),_=ended.changed()=>Err(interrupted()),
-            _=worker.child.wait()=>Err(local("FUSE worker exited")),
+            _=worker.lease.read_u8()=>Err(local("FUSE worker exited")),
             _=stopped=>Err(interrupted()),r=pump(&mut c,input,output,kind,live)=>r,
         };
         c.outcome(&result);
@@ -260,8 +250,8 @@ fn validate(call: &Message, reply: &Message, kind: u64) -> R<()> {
 }
 async fn pump(
     c: &mut Channel,
-    mut input: tokio::process::ChildStdin,
-    mut output: tokio::process::ChildStdout,
+    mut input: tokio::net::unix::OwnedWriteHalf,
+    mut output: tokio::net::unix::OwnedReadHalf,
     kind: u64,
     live: impl Fn() -> R<()>,
 ) -> R<()> {
@@ -294,7 +284,7 @@ mod tests {
     #[tokio::test]
     async fn detach_wins_when_mount_ready_crosses_setup_cancellation() {
         timeout(Duration::from_secs(4), async {
-            use std::{fs::File, sync::Arc};
+            use std::sync::Arc;
             let q = crate::files::tests::Pair::start().await;
             q.client.set_max_concurrent_bi_streams(1u32.into());
             let slots = Arc::new(tokio::sync::Semaphore::new(1));
@@ -316,7 +306,7 @@ mod tests {
             let (detach, detached) = watch::channel(None);
             let (_session, ended) = watch::channel(false);
             // No mount syscall can succeed even if a regression reaches setup.
-            let target = Target::new(Arc::new(File::open("/dev/null").unwrap()), 1, 0);
+            let (target, _unused) = crate::fuse_mount::broker::pair().unwrap();
             let session_local::Reply::Transfer(pair) = dispatch(
                 SessionId([9; 16]),
                 1,

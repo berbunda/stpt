@@ -191,12 +191,7 @@ impl Master {
         Ok(n)
     }
     pub async fn write_all(&self, data: &[u8]) -> io::Result<()> {
-        let size = 16384;
-        #[cfg(test)]
-        let size = size.min(crate::audit::recording::review_write_size(data).max(1));
-        #[cfg(test)]
-        let split = size == 1 && data == b"xy";
-        for data in data.chunks(size) {
+        for data in data.chunks(16384) {
             let (tx, rx) = oneshot::channel();
             self.input
                 .send(Input {
@@ -207,14 +202,6 @@ impl Master {
                 .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
             rx.await
                 .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))??;
-            #[cfg(test)]
-            if split && data == b"x" {
-                crate::audit::recording::SHORT_WRITE
-                    .get()
-                    .unwrap()
-                    .notified()
-                    .await;
-            }
         }
         Ok(())
     }

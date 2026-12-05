@@ -32,6 +32,7 @@ mod server {
         home: PathBuf,
         dest: String,
         fingerprint: String,
+        config: String,
     }
 
     impl Setup {
@@ -39,11 +40,33 @@ mod server {
             Self::for_user(name, &account())
         }
         fn for_user(name: &str, user: &str) -> Self {
-            let config = server_config(name, "");
+            Self::with_network_account(name, user, None)
+        }
+        fn with_network_account(name: &str, user: &str, network: Option<&str>) -> Self {
+            let settings = network
+                .map(|name| {
+                    format!(
+                        "restartable_transport=true\ntransport_account={name:?}\nlog_level='debug'"
+                    )
+                })
+                .unwrap_or_default();
+            let config = server_config(name, &settings);
+            if network.is_some() {
+                std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
             let fingerprint = stdout(&stpt_in(
                 &dir(&format!("{name}-fp")),
                 &["server", "--fingerprint", "--config", &config],
             ));
+            if let Some(name) = network {
+                let net = nix::unistd::User::from_name(name).unwrap().unwrap();
+                nix::unistd::chown(
+                    &Path::new(&config).with_file_name("server_key"),
+                    Some(net.uid),
+                    Some(net.gid),
+                )
+                .unwrap();
+            }
             let file = Path::new(&config)
                 .with_file_name("authorized_keys")
                 .join(user);
@@ -57,6 +80,7 @@ mod server {
                 server,
                 home,
                 fingerprint,
+                config,
             }
         }
 
@@ -84,6 +108,68 @@ mod server {
             child.stdin.take().unwrap().write_all(input).unwrap();
             child.wait_with_output().unwrap()
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root and distinct owner and transport accounts"]
+    fn interactive_account_cannot_control_authorization_service() {
+        use nix::unistd::User;
+        let owner = std::env::var("STPT_TEST_OWNER").unwrap();
+        let network = std::env::var("STPT_TEST_TRANSPORT_ACCOUNT").unwrap();
+        let uid = User::from_name(&owner).unwrap().unwrap().uid;
+        let net = User::from_name(&network).unwrap().unwrap().uid;
+        assert!(!uid.is_root() && !net.is_root() && uid != net);
+        let s = Setup::with_network_account("account-service-access", &owner, Some(&network));
+        let pids = s.server.worker_pids("Authorization service ready");
+        assert_eq!(pids.len(), 1);
+        let pid = pids[0];
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        assert!(status.lines().any(|line| line == "Uid:\t0\t0\t0\t0"));
+        let mut shell = Interactive::start(&s, &s.args("connect", &[]));
+        let test = std::env::current_exe().unwrap();
+        let command = format!(
+            "RJ001_AUTH_PID={pid} '{}' --exact server::account_process_probe --ignored --nocapture; exit $?\n",
+            test.display()
+        );
+        shell.type_text(&command);
+        let expected = format!(
+            "account={} authorization={pid} status=visible signal=EPERM mem=EACCES",
+            uid.as_raw()
+        );
+        shell.wait_for(&expected, 20);
+        assert!(shell.child.wait().unwrap().success());
+        assert_eq!(
+            std::fs::read_link(format!("/proc/{pid}/exe")).unwrap(),
+            std::fs::canonicalize(env!("CARGO_BIN_EXE_stpt")).unwrap()
+        );
+        eprintln!("{expected}; service UID 0");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "probe launched by interactive_account_cannot_control_authorization_service"]
+    fn account_process_probe() {
+        use nix::{
+            errno::Errno,
+            sys::signal::kill,
+            unistd::{Pid, geteuid},
+        };
+        let pid: i32 = std::env::var("RJ001_AUTH_PID").unwrap().parse().unwrap();
+        assert!(
+            pid > 0 && !geteuid().is_root() && std::io::IsTerminal::is_terminal(&std::io::stdin())
+        );
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        assert!(status.lines().any(|line| line == "Uid:\t0\t0\t0\t0"));
+        kill(Pid::this(), None).unwrap();
+        drop(std::fs::File::open("/proc/self/mem").unwrap());
+        assert_eq!(kill(Pid::from_raw(pid), None), Err(Errno::EPERM));
+        let error = std::fs::File::open(format!("/proc/{pid}/mem")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(nix::libc::EACCES));
+        println!(
+            "account={} authorization={pid} status=visible signal=EPERM mem=EACCES",
+            geteuid()
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -218,25 +304,274 @@ mod server {
         }
     }
     #[cfg(target_os = "linux")]
+    fn fuse_worker(path: &str) -> Option<i32> {
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .find_map(|entry| {
+                let pid = entry.file_name().to_str()?.parse().ok()?;
+                let cmd = std::fs::read(entry.path().join("cmdline")).ok()?;
+                let mut args = cmd.split(|b| *b == 0).skip(1);
+                (args.next() == Some(b"__stpt-fuse") && args.next() == Some(path.as_bytes()))
+                    .then_some(pid)
+            })
+    }
+
+    #[cfg(target_os = "linux")]
+    struct Neighbor {
+        consent: Interactive,
+        client: std::process::Child,
+        source: PathBuf,
+        trigger: PathBuf,
+        pid: u32,
+        path: String,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Neighbor {
+        fn mount(s: &Setup, ipc: &Path, label: &str) -> Self {
+            let exe = env!("CARGO_BIN_EXE_stpt");
+            let source = s.home.join(format!("{label}-tree"));
+            std::fs::create_dir(&source).unwrap();
+            std::fs::write(source.join("sample"), b"neighbor-before").unwrap();
+            let marker = ipc.join(format!("{label}-ready"));
+            let trigger = ipc.join(format!("{label}-read"));
+            let mut consent = Interactive::start(s, &["consent"]);
+            consent.wait_for("consent-", 10);
+            let pairing = consent
+                .output
+                .lock()
+                .unwrap()
+                .lines()
+                .find(|line| line.starts_with('/') && line.contains("/consent-"))
+                .unwrap()
+                .trim()
+                .to_owned();
+            let line = format!(
+                r#"set -e
+p=$('{exe}' session mount)
+test "$(cat "$p/sample")" = neighbor-before
+echo "$$ $p" > '{}'
+for i in $(seq 1 800); do
+    if test -e '{}'; then cat "$p/sample"; exit; fi
+    sleep .05
+done
+exit 1"#,
+                marker.display(),
+                trigger.display()
+            );
+            let mut client = Command::new(exe)
+                .args(s.args("exec", &["--no-shell", "/bin/sh", "-c", &line]))
+                .env("HOME", &s.home)
+                .env("XDG_CONFIG_HOME", &s.home)
+                .env("STPT_CONSENT_FILE", pairing)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            consent.wait_for("press Enter to refuse", 10);
+            consent.type_text(&format!("{}\n", source.display()));
+            consent.wait_for("to approve:", 10);
+            let answer = consent
+                .output
+                .lock()
+                .unwrap()
+                .rsplit_once("Type ")
+                .unwrap()
+                .1
+                .split(" to approve")
+                .next()
+                .unwrap()
+                .to_owned();
+            consent.type_text(&format!("{answer}\n"));
+            let start = Instant::now();
+            let location = loop {
+                if let Ok(text) = std::fs::read_to_string(&marker)
+                    && text.ends_with('\n')
+                {
+                    break text;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(10)
+                        && client.try_wait().unwrap().is_none(),
+                    "neighbor mount failed"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            };
+            let (pid, path) = location.trim().split_once(' ').unwrap();
+            Self {
+                consent,
+                client,
+                source,
+                trigger,
+                pid: pid.parse().unwrap(),
+                path: path.into(),
+            }
+        }
+
+        fn verify(mut self, end: &str, removed: &str) {
+            let mounts = std::fs::read_to_string(format!("/proc/{}/mountinfo", self.pid)).unwrap();
+            assert!(
+                mounts
+                    .lines()
+                    .any(|l| l.split_whitespace().nth(4) == Some(&self.path)
+                        && l.contains(" - fuse"))
+            );
+            assert!(!mounts.contains(removed));
+            std::fs::write(self.source.join("sample"), b"neighbor-after").unwrap();
+            std::fs::write(&self.trigger, b"read").unwrap();
+            let out = self.client.wait_with_output().unwrap();
+            assert!(out.status.success(), "{}", stderr(&out));
+            assert_eq!(out.stdout, b"neighbor-after");
+            eprintln!(
+                "{end}: target {removed} removed; neighbor PID {} read fresh data through {}",
+                self.pid, self.path
+            );
+            self.consent.wait_for("Request closed.", 10);
+            self.consent.type_text("\x03");
+            self.consent.child.wait().unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root, /dev/fuse and distinct owner and transport accounts"]
+    fn service_loss_releases_two_live_fuse_mounts() {
+        use nix::sys::signal::{Signal, kill};
+        use nix::unistd::{Pid, User};
+
+        let owner = std::env::var("STPT_FUSE_TEST_ACCOUNT").unwrap();
+        let network = std::env::var("STPT_TEST_TRANSPORT_ACCOUNT").unwrap();
+        let owner_uid = User::from_name(&owner).unwrap().unwrap().uid;
+        let net_uid = User::from_name(&network).unwrap().unwrap().uid;
+        assert!(!owner_uid.is_root() && !net_uid.is_root() && owner_uid != net_uid);
+        for (name, role) in [
+            ("broker", "Session OS broker ready"),
+            ("authorization", "Authorization service ready"),
+        ] {
+            let mut s =
+                Setup::with_network_account(&format!("fuse-loss-{name}"), &owner, Some(&network));
+            let ipc = dir(&format!("fuse-loss-{name}-ipc"));
+            nix::unistd::chown(&ipc, Some(owner_uid), None).unwrap();
+            let mut mounts = [
+                Neighbor::mount(&s, &ipc, "first"),
+                Neighbor::mount(&s, &ipc, "second"),
+            ];
+            assert_ne!(mounts[0].path, mounts[1].path);
+            let brokers = s.server.worker_pids("Session OS broker ready");
+            assert_eq!(brokers.len(), 2);
+            let mut tracked = brokers.clone();
+            for service in [
+                "Authorization service ready",
+                "QUIC transport ready",
+                "Connection worker ready",
+                "Session output service ready",
+            ] {
+                let pids = s.server.worker_pids(service);
+                assert!(!pids.is_empty(), "missing {service}");
+                tracked.extend(pids);
+            }
+            // Keep a view of fusectl so kernel connection removal can be checked
+            // even on hosts that only mount fusectl inside the Session namespace.
+            use std::os::fd::AsRawFd;
+            let controls = std::fs::File::open(format!(
+                "/proc/{}/root{}-control",
+                mounts[0].pid, mounts[0].path
+            ))
+            .unwrap();
+            let mut resources = Vec::new();
+            for mount in &mounts {
+                let info =
+                    std::fs::read_to_string(format!("/proc/{}/mountinfo", mount.pid)).unwrap();
+                let row = info
+                    .lines()
+                    .find(|line| {
+                        line.split_whitespace().nth(4) == Some(&mount.path)
+                            && line.contains(" - fuse")
+                    })
+                    .unwrap();
+                let minor: u32 = row
+                    .split_whitespace()
+                    .nth(2)
+                    .unwrap()
+                    .strip_prefix("0:")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let connection = format!("/proc/self/fd/{}/{minor}", controls.as_raw_fd());
+                assert!(Path::new(&connection).join("abort").exists());
+                resources.extend([
+                    mount.path.clone(),
+                    format!("{}-control", mount.path),
+                    connection,
+                ]);
+                tracked.push(mount.pid);
+                tracked.push(fuse_worker(&mount.path).unwrap() as u32);
+            }
+            let victim = s.server.worker_pids(role)[0];
+            kill(Pid::from_raw(victim as i32), Signal::SIGKILL).unwrap();
+            assert!(s.server.wait_for_log("lost"));
+            let start = Instant::now();
+            loop {
+                let live: Vec<_> = tracked
+                    .iter()
+                    .filter(|pid| Path::new(&format!("/proc/{pid}")).exists())
+                    .collect();
+                let paths: Vec<_> = resources.iter().filter(|p| Path::new(p).exists()).collect();
+                if live.is_empty() && paths.is_empty() && s.server.has_exited() {
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(15),
+                    "{name}: remaining PIDs {live:?}, paths {paths:?}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let address = format!("127.0.0.1:{}", s.server.port);
+            let _replacement = RunningServer::start(&["--listen", &address, "--config", &s.config]);
+            let output = s.exec(&["--no-shell", "/bin/echo", "replacement-ready"]);
+            assert!(output.status.success(), "{}", stderr(&output));
+            assert_eq!(stdout(&output), "replacement-ready");
+            for mount in &mut mounts {
+                mount.consent.wait_for("Request closed.", 85);
+                let start = Instant::now();
+                let status = loop {
+                    if let Some(status) = mount.client.try_wait().unwrap() {
+                        break status;
+                    }
+                    assert!(
+                        start.elapsed() < Duration::from_secs(10),
+                        "client remained connected"
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                };
+                assert!(!status.success());
+                mount.consent.type_text("\x03");
+                mount.consent.child.wait().unwrap();
+            }
+            eprintln!(
+                "{name}: both mounts, controls and kernel connections removed, {} tracked PIDs gone, replacement authenticated on {address}",
+                tracked.len()
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn fuse_lifetime(end: &str) {
-        let mut s = if end == "account" {
-            Setup::for_user(
-                "linux-fuse-account",
-                &std::env::var("STPT_FUSE_TEST_ACCOUNT").unwrap(),
-            )
-        } else {
-            Setup::new(&format!("linux-fuse-{end}"))
-        };
+        let paired = matches!(end, "local" | "detach" | "session");
+        let account = std::env::var("STPT_FUSE_TEST_ACCOUNT")
+            .ok()
+            .filter(|_| end == "account" || paired);
+        let name = format!("linux-fuse-{end}");
+        let network = std::env::var("STPT_TEST_TRANSPORT_ACCOUNT").ok();
+        let owner = account.clone().unwrap_or_else(self::account);
+        let mut s = Setup::with_network_account(&name, &owner, network.as_deref());
         let ipc = dir(&format!("linux-fuse-ipc-{end}"));
-        if end == "account" {
+        if let Some(user) = account {
             nix::unistd::chown(
                 &ipc,
-                Some(
-                    nix::unistd::User::from_name(&std::env::var("STPT_FUSE_TEST_ACCOUNT").unwrap())
-                        .unwrap()
-                        .unwrap()
-                        .uid,
-                ),
+                Some(nix::unistd::User::from_name(&user).unwrap().unwrap().uid),
                 None,
             )
             .unwrap();
@@ -399,6 +734,30 @@ touch '{}'
         let pid = parts.next().unwrap();
         let sid = parts.next().unwrap();
         let path = parts.next().unwrap();
+        let worker = fuse_worker(path).unwrap();
+        let status = std::fs::read_to_string(format!("/proc/{worker}/status")).unwrap();
+        let parent = status
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:"))
+            .unwrap()
+            .trim();
+        let cmd = std::fs::read(format!("/proc/{parent}/cmdline")).unwrap();
+        assert_eq!(
+            cmd.split(|b| *b == 0).nth(1),
+            Some(b"__stpt-session-os-broker".as_slice())
+        );
+        let namespace = std::fs::read_link(format!("/proc/{pid}/ns/mnt")).unwrap();
+        assert_eq!(
+            std::fs::read_link(format!("/proc/{worker}/ns/mnt")).unwrap(),
+            namespace
+        );
+        assert!(
+            std::fs::read_dir(format!("/proc/{}/fd", s.server.pid()))
+                .unwrap()
+                .flatten()
+                .filter_map(|f| std::fs::read_link(f.path()).ok())
+                .all(|target| target != namespace)
+        );
         let mountinfo = std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).unwrap();
         let mount = mountinfo
             .lines()
@@ -454,6 +813,14 @@ touch '{}'
                 );
                 std::thread::sleep(Duration::from_millis(25));
             }
+        }
+        let neighbor = paired.then(|| Neighbor::mount(&s, &ipc, "neighbor"));
+        if let Some(other) = &neighbor {
+            assert_ne!(other.path, path);
+            assert_ne!(
+                std::fs::read_link(format!("/proc/{pid}/ns/mnt")).unwrap(),
+                std::fs::read_link(format!("/proc/{}/ns/mnt", other.pid)).unwrap()
+            );
         }
         let mut takeover = None;
         match end {
@@ -520,19 +887,7 @@ touch '{}'
                     // descriptor is waiting for the suspended Client worker.
                     broker.type_text("\n");
                 } else {
-                    let helper = std::fs::read_dir("/proc")
-                        .unwrap()
-                        .flatten()
-                        .find_map(|entry| {
-                            let id = entry.file_name().to_str()?.parse::<i32>().ok()?;
-                            let cmd = std::fs::read(entry.path().join("cmdline")).ok()?;
-                            let mut args = cmd.split(|b| *b == 0);
-                            args.next();
-                            (args.next() == Some(b"__stpt-fuse")
-                                && args.next() == Some(path.as_bytes()))
-                            .then_some(id)
-                        })
-                        .unwrap();
+                    let helper = fuse_worker(path).unwrap();
                     nix::sys::signal::kill(
                         nix::unistd::Pid::from_raw(helper),
                         nix::sys::signal::Signal::SIGKILL,
@@ -549,12 +904,16 @@ touch '{}'
             .unwrap_or_default()
             .contains(path)
             || Path::new(path).exists()
+            || Path::new(&format!("{path}-control")).exists()
         {
             assert!(
                 start.elapsed() < Duration::from_secs(if end == "connection" { 85 } else { 8 }),
                 "busy mount still attached ({end})"
             );
             std::thread::sleep(Duration::from_millis(20));
+        }
+        if let Some(neighbor) = neighbor {
+            neighbor.verify(end, path);
         }
         std::fs::write(resume, b"").unwrap();
         if end == "server" && child.try_wait().unwrap().is_none() {
@@ -566,7 +925,14 @@ touch '{}'
             assert!(stdout(&result).contains("abcdef"));
             assert!(stdout(&result).contains("sample"));
         }
-        if end != "session" {
+        if matches!(end, "server" | "session") {
+            assert!(
+                std::fs::read_to_string(format!("/proc/{pid}/status")).map_or(true, |s| s
+                    .lines()
+                    .any(|l| l.starts_with("State:") && l.contains("Z (zombie)"))),
+                "command still running after {end}"
+            );
+        } else {
             let start = Instant::now();
             while !done.exists() {
                 assert!(
@@ -828,6 +1194,19 @@ touch '{}'
         child: std::process::Child,
         stdin: std::process::ChildStdin,
         output: Arc<Mutex<String>>,
+    }
+
+    impl Drop for Interactive {
+        fn drop(&mut self) {
+            if let Ok(None) = self.child.try_wait() {
+                // script(1) forwards TERM to its terminal child on fixture failure.
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(self.child.id() as i32),
+                    nix::sys::signal::Signal::SIGTERM,
+                );
+                let _ = self.child.wait();
+            }
+        }
     }
 
     impl Interactive {

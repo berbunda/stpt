@@ -7,6 +7,7 @@
 //! go; the Session outlives them. Retention Policy and termination requests end
 //! Sessions.
 
+pub(crate) mod broker;
 use std::collections::BTreeMap;
 use std::future::pending;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -26,9 +27,11 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::authorized::KeyInfo;
 use crate::buffer::{Piece, Replay};
+use crate::cbor::Value;
 use crate::process::{self, Account, Io, Program};
 use crate::pty::{Master, Pty};
 use crate::session_output::Service as OutputService;
+use crate::session_registry as registry;
 use crate::terminal::{Command, Exit, Open, SessionId, Size};
 use crate::wire::{Code, Failure, TERMINAL_DATA, TERMINAL_STDERR};
 
@@ -77,7 +80,7 @@ const REAPER_TICK: Duration = Duration::from_secs(1);
 
 /// Longest detach timeout applied, in seconds (100 years): the deadline computed from
 /// a value of the Client must stay within the range of the clocks (§15.8).
-const MAX_DETACH_TIMEOUT: u64 = 100 * 365 * 24 * 60 * 60;
+pub(crate) const MAX_DETACH_TIMEOUT: u64 = 100 * 365 * 24 * 60 * 60;
 
 /// How long the PTY keeps the other size during a redraw, so the programs see it.
 const REDRAW_PAUSE: Duration = Duration::from_millis(100);
@@ -88,27 +91,38 @@ const AFTER_KILL: Duration = Duration::from_secs(1);
 
 /// All Sessions of the Server, ordered by ID (§15.10).
 pub struct Store {
+    pub(crate) broker_lost: watch::Sender<bool>,
     pub history: Option<Arc<crate::history::Service>>,
     sessions: Mutex<BTreeMap<SessionId, Arc<Session>>>,
-    creating: Mutex<BTreeMap<SessionId, (String, Option<String>)>>,
+    registry: registry::Client,
     pub policy: Policy,
 }
 
 // Keep the name and Account quota reserved across asynchronous process startup.
 struct Reservation<'a> {
     store: &'a Store,
+    committed: bool,
     id: SessionId,
 }
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        self.store.creating.lock().unwrap().remove(&self.id);
+        if !self.committed {
+            let _ = self
+                .store
+                .registry
+                .call(registry::REMOVE, Some(self.id), vec![]);
+        }
     }
 }
 impl Reservation<'_> {
-    fn commit(self, session: Arc<Session>) {
-        let mut pending = self.store.creating.lock().unwrap();
-        self.store.lock().insert(self.id, session);
-        pending.remove(&self.id);
+    fn commit(mut self, session: Arc<Session>) -> Result<(), Failure> {
+        let mut handles = self.store.lock();
+        self.store
+            .registry
+            .call(registry::COMMIT, Some(self.id), vec![])?;
+        handles.insert(self.id, session);
+        self.committed = true;
+        Ok(())
     }
 }
 
@@ -118,55 +132,31 @@ impl Store {
         Self::with_history(policy, None)
     }
     /// A new store; applies Retention Policy in a task of the current runtime.
+    #[cfg(test)]
     pub fn with_history(
         policy: Policy,
         history: Option<Arc<crate::history::Service>>,
     ) -> Arc<Self> {
+        Self::with_registry(
+            policy,
+            history,
+            registry::Client::Local(Arc::new(Mutex::new(registry::Registry::new(policy)))),
+        )
+    }
+    pub fn with_registry(
+        policy: Policy,
+        history: Option<Arc<crate::history::Service>>,
+        registry: registry::Client,
+    ) -> Arc<Self> {
         let store = Arc::new(Self {
+            broker_lost: watch::channel(false).0,
             history,
             sessions: Mutex::new(BTreeMap::new()),
-            creating: Mutex::new(BTreeMap::new()),
+            registry,
             policy,
         });
-        tokio::spawn(store.clone().reaper());
+        tokio::spawn(Self::reaper(Arc::downgrade(&store)));
         store
-    }
-
-    fn reserve(
-        &self,
-        owner: &str,
-        name: &Option<String>,
-        id: SessionId,
-    ) -> Result<Reservation<'_>, Failure> {
-        let mut pending = self.creating.lock().unwrap();
-        let active = self.lock();
-        let names = active
-            .values()
-            .filter(|s| s.owner == owner)
-            .map(|s| &s.name)
-            .chain(
-                pending
-                    .values()
-                    .filter(|(account, _)| account == owner)
-                    .map(|(_, n)| n),
-            );
-        let count = names.clone().count();
-        if count >= self.policy.sessions_per_account {
-            return Err(Failure::new(
-                Code::LimitExceeded,
-                format!("{count} Sessions of the Account"),
-            ));
-        }
-        if let Some(name) = name
-            && names.into_iter().any(|n| n.as_ref() == Some(name))
-        {
-            return Err(Failure::new(
-                Code::SessionNameInUse,
-                format!("Session name {name:?} in use"),
-            ));
-        }
-        pending.insert(id, (owner.to_owned(), name.clone()));
-        Ok(Reservation { store: self, id })
     }
 
     /// Creates a Session for `owner` and starts its program (§15.5). A failure
@@ -176,19 +166,22 @@ impl Store {
         owner: &str,
         #[cfg(windows)] expected_sid: &str,
         creator: KeyInfo,
+        proof: Value,
         open: &Open,
     ) -> Result<Arc<Session>, Failure> {
         let rejected = |reason: String| Failure::new(Code::ChannelRejected, reason);
         let name = owner.to_owned();
         #[cfg(windows)]
         let sid = expected_sid.to_owned();
-        let (account, system) = tokio::task::spawn_blocking(move || {
-            let system = process::system_environment(&process::SYSTEM_ENVIRONMENT);
+        let account = tokio::task::spawn_blocking(move || {
             #[cfg(windows)]
-            let account = Account::session(&name, &sid);
+            {
+                Account::session(&name, &sid)
+            }
             #[cfg(unix)]
-            let account = Account::lookup(&name);
-            (account, system)
+            {
+                Account::lookup(&name)
+            }
         })
         .await
         .map_err(|e| rejected(e.to_string()))?;
@@ -201,16 +194,22 @@ impl Store {
         }
 
         let id = SessionId::generate();
-        let reservation = self.reserve(owner, &open.name, id)?;
-        let program = match &open.command {
-            None => Program::LoginShell,
-            Some(Command::Line(line)) => Program::Shell(line.clone()),
-            Some(Command::Argv(argv)) => Program::Argv(argv.clone()),
+        self.registry.call(
+            registry::RESERVE,
+            Some(id),
+            vec![
+                Value::Text(owner.into()),
+                open.name.clone().map_or(Value::Null, Value::Text),
+                open.detach_timeout.map_or(Value::Null, Value::Uint),
+                proof,
+            ],
+        )?;
+        let reservation = Reservation {
+            store: self,
+            id,
+            committed: false,
         };
-        // Later variables win: the Client's locale over the system's (as AcceptEnv).
-        let mut env = system;
-        env.extend(open.env.iter().filter(|(name, _)| allowed(name)).cloned());
-        env.push(("STPT_SESSION".to_owned(), id.to_string()));
+        let mut env = Vec::new();
 
         let retained = OutputService::start(
             &account,
@@ -238,97 +237,16 @@ impl Store {
             account.s4u.then_some(account.sid.as_str()),
         )
         .map_err(|e| rejected(format!("Session endpoint: {e}")))?;
-        let spawn_failed = |e| rejected(format!("starting the program: {e}"));
-        #[cfg(target_os = "linux")]
-        let namespace = crate::fuse_mount::available()
-            .then(crate::fuse_mount::namespace)
-            .and_then(Result::ok);
-        #[cfg(target_os = "linux")]
-        let spawn = |io| process::spawn_in(&account, &program, &env, io, namespace.clone());
-        #[cfg(not(target_os = "linux"))]
-        let spawn = |io| process::spawn(&account, &program, &env, io);
-        let native_pty = open.size.zip(open.term.as_ref());
-        #[cfg(windows)]
-        let native_pty = native_pty.filter(|_| !account.s4u);
-        #[cfg(windows)]
-        let mut membership = None;
-        let (io, output, child) = match native_pty {
-            Some((size, term)) => {
-                let Pty { master, slave } =
-                    Pty::open(size).map_err(|e| rejected(format!("PTY: {e}")))?;
-                let slave = Io::Pty {
-                    slave,
-                    term: term.clone(),
-                };
-                let child = spawn(slave).map_err(spawn_failed)?;
-                let master = Arc::new(master);
-                #[cfg(windows)]
-                let input = crate::windows_session::PtyInput::Native(master.clone());
-                #[cfg(unix)]
-                let input = master.clone();
-                (SessionIo::Pty(input), Output::Pty(master), child)
-            }
-            _ => {
-                let mut child = spawn(Io::Pipes).map_err(spawn_failed)?;
-                #[cfg(windows)]
-                if account.s4u {
-                    let verifier =
-                        crate::windows_session::membership::Pending::new(id, &account.sid)
-                            .map_err(spawn_failed)?;
-                    let request = crate::windows_session::command_request(
-                        open,
-                        id,
-                        self.policy.exit_grace,
-                        &verifier,
-                        history_endpoint.is_some(),
-                    );
-                    membership = Some(
-                        timeout(Duration::from_secs(12), async {
-                            let stdin =
-                                child.stdin.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?;
-                            stdin.write_u32(request.len() as u32).await?;
-                            stdin.write_all(&request).await?;
-                            stdin.flush().await?;
-                            let stdout = child
-                                .stdout
-                                .as_mut()
-                                .ok_or(std::io::ErrorKind::BrokenPipe)?;
-                            if stdout.read_u8().await? != crate::windows_session::READY {
-                                return Err(std::io::ErrorKind::InvalidData.into());
-                            }
-                            verifier.accept().await
-                        })
-                        .await
-                        .map_err(|_| rejected("S4U command startup timed out".into()))?
-                        .map_err(spawn_failed)?,
-                    );
-                }
-                #[cfg(windows)]
-                let owner_pty = account.s4u && open.size.is_some() && open.term.is_some();
-                #[cfg(windows)]
-                if owner_pty {
-                    // ConPTY combines both child streams. Relay diagnostics are local.
-                    drop(child.stderr.take());
-                }
-                let output = Output::Pipes {
-                    stdout: child.stdout.take(),
-                    stderr: child.stderr.take(),
-                    err_buf: vec![0; READ_SIZE],
-                };
-                let stdin = child.stdin.take();
-                #[cfg(windows)]
-                let input = if owner_pty {
-                    SessionIo::Pty(crate::windows_session::PtyInput::relay(
-                        stdin.ok_or_else(|| rejected("missing relay stdin".into()))?,
-                    ))
-                } else {
-                    SessionIo::Pipes(tokio::sync::Mutex::new(stdin))
-                };
-                #[cfg(unix)]
-                let input = SessionIo::Pipes(tokio::sync::Mutex::new(stdin));
-                (input, output, child)
-            }
-        };
+        let launched = broker::launch(
+            &account,
+            id,
+            open,
+            &env,
+            self.policy.exit_grace,
+            &self.registry,
+        )
+        .await
+        .map_err(|e| rejected(format!("starting the program: {e}")))?;
         let session = Arc::new(Session {
             id,
             owner: owner.to_owned(),
@@ -336,32 +254,26 @@ impl Store {
             created: SystemTime::now(),
             creator,
             command: open.command.as_ref().map(display),
-            #[cfg(target_os = "linux")]
-            namespace,
-            leader: child.id().map(|pid| Pid::from_raw(pid as i32)),
+            #[cfg(unix)]
+            leader: Some(Pid::from_raw(launched.leader as i32)),
             #[cfg(windows)]
-            membership,
+            membership: launched.membership,
             account,
-            io,
-            detach_timeout: open
-                .detach_timeout
-                .map(|seconds| Duration::from_secs(seconds.min(MAX_DETACH_TIMEOUT))),
+            io: launched.control,
+            registry: self.registry.clone(),
             policy: self.policy,
             inner: Mutex::new(Inner {
                 state: State::Running,
 
                 slots: Vec::new(),
-                active: None,
                 size: open.size,
-                idle_since: Some(Instant::now()),
-                exited_at: None,
             }),
             retained: tokio::sync::Mutex::new(retained),
             reverse_end: watch::channel(false).0,
             first_attach: tokio::sync::Notify::new(),
             terminated: watch::channel(false).0,
         });
-        reservation.commit(session.clone());
+        reservation.commit(session.clone())?;
         crate::audit::Context {
             session: Some(id),
             actor: Some(Arc::new((
@@ -389,7 +301,7 @@ impl Store {
         tokio::spawn(
             session
                 .clone()
-                .run(self.clone(), child, output, local, history_endpoint),
+                .run(self.clone(), launched.events, local, history_endpoint),
         );
         Ok(session)
     }
@@ -397,17 +309,32 @@ impl Store {
     /// The Session `id` if `owner` owns it; a foreign Session is handled exactly as
     /// an unknown one (§15.2).
     pub fn get(&self, owner: &str, id: SessionId) -> Option<Arc<Session>> {
-        self.lock().get(&id).filter(|s| s.owner == owner).cloned()
+        let handles = self.lock();
+        self.owns(owner, id)
+            .then(|| handles.get(&id).cloned())
+            .flatten()
     }
 
     /// The Sessions of `owner`, ordered by ID.
     pub fn list(&self, owner: &str) -> Vec<Arc<Session>> {
         let sessions = self.lock();
-        sessions
-            .values()
-            .filter(|s| s.owner == owner)
-            .cloned()
+        let Ok(Value::Array(ids)) =
+            self.registry
+                .call(registry::LIST, None, vec![Value::Text(owner.into())])
+        else {
+            return vec![];
+        };
+        ids.iter()
+            .filter_map(registry::session_id)
+            .filter_map(|id| sessions.get(&id).cloned())
             .collect()
+    }
+    fn owns(&self, owner: &str, id: SessionId) -> bool {
+        matches!(
+            self.registry
+                .call(registry::OWNED, Some(id), vec![Value::Text(owner.into())]),
+            Ok(Value::Bool(true))
+        )
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<SessionId, Arc<Session>>> {
@@ -416,10 +343,11 @@ impl Store {
 
     pub fn with_owner<T>(&self, owner: &str, id: SessionId, f: impl FnOnce(bool) -> T) -> T {
         let sessions = self.lock();
-        f(sessions.get(&id).is_some_and(|s| s.owner == owner))
+        f(sessions.contains_key(&id) && self.owns(owner, id))
     }
     fn remove(&self, id: SessionId) {
         let mut sessions = self.lock();
+        let _ = self.registry.call(registry::REMOVE, Some(id), vec![]);
         sessions.remove(&id);
         if let Some(h) = &self.history {
             h.remove(id);
@@ -427,27 +355,35 @@ impl Store {
     }
 
     /// Applies Retention Policy and detach timeouts (§15.8).
-    async fn reaper(self: Arc<Self>) {
+    async fn reaper(registry: std::sync::Weak<Self>) {
         let mut tick = tokio::time::interval(REAPER_TICK);
         loop {
             tick.tick().await;
-            let sessions: Vec<Arc<Session>> = self.lock().values().cloned().collect();
-            let now = Instant::now();
+            let Some(store) = registry.upgrade() else {
+                return;
+            };
+            let sessions: Vec<Arc<Session>> = store.lock().values().cloned().collect();
+
             for session in sessions {
-                let due = {
-                    let inner = session.lock();
-                    session.deadline(&inner).is_some_and(|d| d <= now)
-                };
-                if due {
-                    crate::audit::Context {
-                        session: Some(session.id),
-                        ..Default::default()
+                let previous = {
+                    let mut inner = session.lock();
+                    if !matches!(inner.state, State::Running | State::Exited(_))
+                        || matches!(
+                            session.registry_call(registry::EXPIRE, vec![]),
+                            Ok(Value::Bool(false))
+                        )
+                    {
+                        continue;
                     }
-                    .event(0, "session", "expired", 0);
-                    tracing::info!(session = %session.id, "Retention Policy ends the Session");
-                    let (session, store) = (session.clone(), self.clone());
-                    tokio::spawn(async move { session.terminate(&store, false).await });
+                    session.begin_termination(&mut inner)
+                };
+                crate::audit::Context {
+                    session: Some(session.id),
+                    ..Default::default()
                 }
+                .event(0, "session", "expired", 0);
+                tracing::info!(session = %session.id, "Retention Policy ends the Session");
+                session.complete_termination(&store, previous, false).await;
             }
         }
     }
@@ -523,21 +459,8 @@ struct Slot {
 struct Inner {
     state: State,
     slots: Vec<Slot>,
-    /// The Attachment whose size applies (§15.9).
-    active: Option<u64>,
     /// The size of the PTY.
     size: Option<Size>,
-    /// Since when the Session has no Attachment.
-    idle_since: Option<Instant>,
-    exited_at: Option<Instant>,
-}
-
-enum SessionIo {
-    #[cfg(unix)]
-    Pty(Arc<Master>),
-    #[cfg(windows)]
-    Pty(crate::windows_session::PtyInput),
-    Pipes(tokio::sync::Mutex<Option<ChildStdin>>),
 }
 
 pub struct Session {
@@ -550,14 +473,13 @@ pub struct Session {
     pub command: Option<String>,
     /// The primary process: leader of the Session's process group and, with a PTY,
     /// of its terminal session.
-    #[cfg(target_os = "linux")]
-    namespace: Option<Arc<std::fs::File>>,
+    #[cfg(unix)]
     leader: Option<Pid>,
     #[cfg(windows)]
-    membership: Option<crate::windows_session::membership::Membership>,
+    membership: crate::windows_session::membership::Membership,
     account: Account,
-    io: SessionIo,
-    detach_timeout: Option<Duration>,
+    io: broker::Control,
+    registry: registry::Client,
     policy: Policy,
     inner: Mutex<Inner>,
     retained: tokio::sync::Mutex<OutputService>,
@@ -586,6 +508,8 @@ pub struct Attachment {
 
 /// How an Attachment wants to attach (§14.6, §15.9, §15.11).
 pub struct AttachRequest {
+    pub proof: Value,
+    pub creator: bool,
     pub replay: Replay,
     pub read_only: bool,
     pub takeover: bool,
@@ -616,12 +540,7 @@ impl Session {
     }
     #[cfg(windows)]
     pub async fn owns_local_pid(&self, pid: u32, leader_only: bool) -> bool {
-        if let Some(check) = &self.membership {
-            return check.allows(pid, leader_only).await;
-        }
-        self.leader.is_some_and(|leader| {
-            (!leader_only || leader.as_raw() as u32 == pid) && process::in_session_job(leader, pid)
-        })
+        self.membership.allows(pid, leader_only).await
     }
     #[cfg(not(windows))]
     pub(crate) fn history_pid(&self) -> Option<u32> {
@@ -654,9 +573,9 @@ impl Session {
         if inner.state != State::Running {
             return Err("Session is not running".into());
         }
-        let live = inner
-            .slots
-            .iter()
+        let routes = self.routed(&inner);
+        let live = routes
+            .into_iter()
             .filter(|s| s.info.connection.close_reason().is_none());
         if matches!(action, crate::session_local::Action::Attachments) {
             use std::fmt::Write;
@@ -668,10 +587,22 @@ impl Session {
         }
         // Pin the actual Connection under the registry lock. A subsequent check
         // concerns only this tuple, even if a second Client has since attached.
-        let (id, (info, end)) = crate::session_local::select(
-            live.map(|s| (s.id, (s.info.clone(), s.end.subscribe()))),
-            action.target(),
-        )?;
+        let live_ids = Value::Array(live.map(|slot| Value::Uint(slot.id)).collect());
+        let target = action.target().map_or(Value::Null, Value::Uint);
+        let id = match self
+            .registry_call(registry::SELECT, vec![target, live_ids])
+            .map_err(|e| e.to_string())?
+        {
+            Value::Uint(id) => id,
+            Value::Text(reason) => return Err(reason),
+            _ => return Err("invalid Attachment selection".into()),
+        };
+        let slot = inner
+            .slots
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or("selected Attachment ended")?;
+        let (info, end) = (slot.info.clone(), slot.end.subscribe());
         drop(inner);
         let connection = &info.connection;
         let registry = self.lock();
@@ -699,13 +630,11 @@ impl Session {
         if matches!(action, crate::session_local::Action::Mount { .. }) {
             #[cfg(target_os = "linux")]
             if info.mount {
-                let target = crate::fuse_mount::Target::new(
-                    self.namespace
-                        .clone()
-                        .ok_or("Session lacks a private mount namespace")?,
-                    self.leader.ok_or("Session leader ended")?.as_raw(),
-                    self.account.uid.as_raw(),
-                );
+                let target = self
+                    .io
+                    .mounts
+                    .clone()
+                    .ok_or("Session lacks a private mount namespace")?;
                 return crate::reverse::mount_server::dispatch(
                     self.id,
                     id,
@@ -729,7 +658,7 @@ impl Session {
         )
     }
     pub fn pty(&self) -> bool {
-        matches!(self.io, SessionIo::Pty(_))
+        self.io.pty
     }
 
     pub fn state(&self) -> State {
@@ -738,11 +667,15 @@ impl Session {
 
     pub fn attachments(&self) -> Vec<AttachmentView> {
         let inner = self.lock();
-        let views = inner.slots.iter().map(|slot| AttachmentView {
+        let active = self
+            .registry_call(registry::ACTIVE, vec![])
+            .ok()
+            .and_then(|v| v.as_uint());
+        let views = self.routed(&inner).into_iter().map(|slot| AttachmentView {
             id: slot.id,
             info: slot.info.clone(),
             read_only: slot.read_only,
-            active: inner.active == Some(slot.id),
+            active: active == Some(slot.id),
         });
         views.collect()
     }
@@ -750,35 +683,36 @@ impl Session {
     /// When Retention Policy or the detach timeout removes the Session, as Unix
     /// time (§15.10).
     pub fn removal(&self) -> Option<SystemTime> {
-        let inner = self.lock();
-        let deadline = self.deadline(&inner)?;
-        Some(SystemTime::now() + deadline.saturating_duration_since(Instant::now()))
+        let ms = self
+            .registry_call(registry::REMAINING, vec![])
+            .ok()?
+            .as_uint()?;
+        SystemTime::now().checked_add(Duration::from_millis(ms))
     }
-
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().expect("session lock")
     }
-
-    /// When the Session is ended for lack of an Attachment, if it is (§15.8).
-    fn deadline(&self, inner: &Inner) -> Option<Instant> {
-        if !inner.slots.is_empty() {
-            return None;
-        }
-        let detached = inner
-            .idle_since
-            .zip(self.detach_timeout)
-            .map(|(i, t)| i + t);
-        match inner.state {
-            State::Running => detached,
-            State::Exited(_) => {
-                let retained = inner.exited_at.map(|e| e + self.policy.exited_retention);
-                match (detached, retained) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                }
-            }
-            State::Terminating | State::Terminated => None,
-        }
+    fn registry_call(&self, op: u64, args: Vec<Value>) -> Result<Value, Failure> {
+        self.registry.call(op, Some(self.id), args)
+    }
+    fn routed<'a>(&self, inner: &'a Inner) -> Vec<&'a Slot> {
+        let Ok(Value::Array(ids)) = self.registry_call(registry::ROUTES, vec![]) else {
+            return vec![];
+        };
+        ids.iter()
+            .filter_map(Value::as_uint)
+            .filter_map(|id| inner.slots.iter().find(|s| s.id == id))
+            .collect()
+    }
+    fn targets(&self, inner: &Inner) -> Vec<(u64, mpsc::Sender<Event>)> {
+        self.routed(inner)
+            .into_iter()
+            .map(|s| (s.id, s.events.clone()))
+            .collect()
+    }
+    pub fn writable(&self, id: u64) -> bool {
+        self.registry_call(registry::WRITABLE, vec![Value::Uint(id)])
+            .is_ok()
     }
 
     /// Adds an Attachment (§15.9): checks state and limits, ends the others for a
@@ -813,17 +747,21 @@ impl Session {
         if !matches!(inner.state, State::Running | State::Exited(_)) {
             return Err(Failure::new(Code::SessionNotFound, "Session is ending"));
         }
+        self.registry_call(
+            registry::ATTACH,
+            vec![
+                Value::Text(account.into()),
+                Value::Uint(snapshot.attachment),
+                Value::Bool(request.read_only),
+                Value::Bool(request.takeover),
+                request.proof,
+                Value::Bool(request.creator),
+            ],
+        )?;
         if request.takeover {
             for slot in inner.slots.drain(..) {
                 let _ = slot.end.send(Some(Code::NoError));
             }
-            inner.active = None;
-        }
-        if inner.slots.len() >= self.policy.attachments_per_session {
-            return Err(Failure::new(
-                Code::LimitExceeded,
-                format!("{} Attachments", inner.slots.len()),
-            ));
         }
         let lost = match request.replay {
             Replay::Fresh(_) => true,
@@ -840,12 +778,10 @@ impl Session {
             size: request.size,
             info: request.info,
         });
-        inner.idle_since = None;
-        if !request.read_only {
-            inner.active = Some(id);
-            if let Some(size) = request.size {
-                self.apply_size(&mut inner, size);
-            }
+        if !request.read_only
+            && let Some(size) = request.size
+        {
+            self.apply_size(&mut inner, size);
         }
         let exited = match inner.state {
             State::Exited(exit) => Some(exit),
@@ -872,7 +808,7 @@ impl Session {
         if let Some(position) = inner.slots.iter().position(|s| s.id == id) {
             inner.slots.remove(position);
         }
-        self.after_removal(&mut inner, id);
+        let _ = self.registry_call(registry::DETACH, vec![Value::Uint(id)]);
     }
 
     /// Ends Attachment `id` as a detach by the Server with `code` (§14.10); false if
@@ -884,7 +820,7 @@ impl Session {
         };
         let slot = inner.slots.remove(position);
         let _ = slot.end.send(Some(code));
-        self.after_removal(&mut inner, id);
+        let _ = self.registry_call(registry::DETACH, vec![Value::Uint(id)]);
         true
     }
 
@@ -894,26 +830,12 @@ impl Session {
         for slot in inner.slots.drain(..) {
             let _ = slot.end.send(Some(Code::NoError));
         }
-        inner.active = None;
-        if inner.idle_since.is_none() {
-            inner.idle_since = Some(Instant::now());
-        }
-    }
-
-    fn after_removal(&self, inner: &mut Inner, id: u64) {
-        if inner.active == Some(id) {
-            inner.active = None;
-        }
-        if inner.slots.is_empty() && inner.idle_since.is_none() {
-            inner.idle_since = Some(Instant::now());
-        }
+        let _ = self.registry_call(registry::CLEAR, vec![]);
     }
 
     fn apply_size(&self, inner: &mut Inner, size: Size) {
-        if let SessionIo::Pty(master) = &self.io
-            && inner.size != Some(size)
-        {
-            if let Err(e) = master.resize(size) {
+        if self.io.pty && inner.size != Some(size) {
+            if let Err(e) = self.io.resize(size) {
                 tracing::debug!(error = %e, "PTY resize failed");
                 return;
             }
@@ -922,42 +844,29 @@ impl Session {
     }
 
     /// Makes Attachment `id` the active one: its size applies (§15.9).
-    fn activate(&self, inner: &mut Inner, id: u64) {
-        if inner.active == Some(id) {
-            return;
+    fn activate(&self, inner: &mut Inner, id: u64) -> bool {
+        if self
+            .registry_call(registry::ACTIVATE, vec![Value::Uint(id)])
+            .is_err()
+        {
+            return false;
         }
-        inner.active = Some(id);
         if let Some(size) = inner.slots.iter().find(|s| s.id == id).and_then(|s| s.size) {
             self.apply_size(inner, size);
         }
+        true
     }
 
     /// Input from Attachment `id`; it becomes the active one.
     pub async fn input(&self, id: u64, data: &[u8]) {
-        self.activate(&mut self.lock(), id);
-        match &self.io {
-            SessionIo::Pty(master) => {
-                if let Err(e) = master.write_all(data).await {
-                    tracing::debug!(error = %e, "PTY input dropped");
-                }
-            }
-            SessionIo::Pipes(stdin) => {
-                let mut stdin = stdin.lock().await;
-                // A program that closed its input no longer gets any.
-                if let Some(pipe) = stdin.as_mut()
-                    && pipe.write_all(data).await.is_err()
-                {
-                    *stdin = None;
-                }
-            }
+        if !self.activate(&mut self.lock(), id) {
+            return;
         }
+        let _ = self.io.write(data).await;
     }
 
-    /// TERMINAL_EOF from any Attachment ends the input of the command (§15.9).
     pub async fn close_input(&self) {
-        if let SessionIo::Pipes(stdin) = &self.io {
-            *stdin.lock().await = None;
-        }
+        let _ = self.io.eof().await;
     }
 
     /// The new size of Attachment `id`, which becomes the active one (§14.8, §15.9).
@@ -966,54 +875,20 @@ impl Session {
         if let Some(slot) = inner.slots.iter_mut().find(|s| s.id == id) {
             slot.size = Some(size);
         }
-        inner.active = Some(id);
-        self.apply_size(&mut inner, size);
+        self.activate(&mut inner, id);
     }
 
     /// Sends a signal with the permissions of the Account: with a PTY to its
     /// foreground process group, else to the group of the command (§14.9).
-    #[cfg(windows)]
     pub async fn signal(&self, signal: Signal) {
-        if signal == Signal::SIGINT {
-            if let SessionIo::Pty(master) = &self.io {
-                let _ = master.write_all(&[3]).await;
-            }
-        } else if let Some(leader) = self.leader {
-            self.deliver_signal(leader, signal).await;
-        }
-    }
-    #[cfg(unix)]
-    pub async fn signal(&self, signal: Signal) {
-        let group = match &self.io {
-            SessionIo::Pty(master) => match master.foreground_group() {
-                Ok(group) => group,
-                Err(e) => {
-                    tracing::debug!(error = %e, "no foreground process group");
-                    return;
-                }
-            },
-            SessionIo::Pipes(_) => match self.leader {
-                Some(leader) => leader,
-                None => return,
-            },
-        };
-        self.deliver_signal(group, signal).await;
-    }
-
-    async fn deliver_signal(&self, group: Pid, signal: Signal) {
-        match process::signal_group(&self.account, group, signal).await {
-            Ok(()) => tracing::debug!(?signal, group = group.as_raw(), "signal delivered"),
-            Err(e) => {
-                tracing::debug!(?signal, group = group.as_raw(), error = %e, "signal not delivered")
-            }
-        }
+        self.io.signal(signal, false).await;
     }
 
     /// Makes full-screen programs redraw the screen for a new Client (§15.11): the
     /// PTY is one row smaller for a moment, as most redraw completely only when the
     /// size really changes; each change sends SIGWINCH to the foreground group.
     pub async fn redraw(&self) {
-        let SessionIo::Pty(master) = &self.io else {
+        if !self.io.pty {
             return;
         };
         let Some(size) = self.lock().size else {
@@ -1024,7 +899,7 @@ impl Session {
         } else {
             size.rows + 1
         };
-        if let Err(e) = master.resize(Size { rows, ..size }) {
+        if let Err(e) = self.io.resize(Size { rows, ..size }) {
             tracing::debug!(error = %e, "PTY resize failed");
             return;
         }
@@ -1032,7 +907,7 @@ impl Session {
         // Unless an Attachment set another size meanwhile.
         let inner = self.lock();
         if inner.size == Some(size)
-            && let Err(e) = master.resize(size)
+            && let Err(e) = self.io.resize(size)
         {
             tracing::debug!(error = %e, "PTY resize failed");
         }
@@ -1055,24 +930,36 @@ impl Session {
     /// at once with `force`).
     pub async fn terminate(self: &Arc<Self>, store: &Arc<Store>, force: bool) {
         let mut terminated = self.terminated.subscribe();
-        let previous = {
-            let mut inner = self.lock();
-            let previous = inner.state;
-            match previous {
-                State::Running => {
-                    inner.state = State::Terminating;
-                    self.reverse_end.send_replace(true);
-                }
-                State::Exited(_) => {
-                    inner.state = State::Terminated;
-                    for slot in inner.slots.drain(..) {
-                        let _ = slot.end.send(Some(Code::NoError));
-                    }
-                }
-                State::Terminating | State::Terminated => {}
+        let previous = self.begin_termination(&mut self.lock());
+        self.complete_termination(store, previous, force).await;
+        let _ = terminated.wait_for(|t| *t).await;
+    }
+
+    fn begin_termination(&self, inner: &mut Inner) -> State {
+        let previous = inner.state;
+        let _ = self.registry_call(registry::END, vec![]);
+        match previous {
+            State::Running => {
+                inner.state = State::Terminating;
+                self.reverse_end.send_replace(true);
             }
-            previous
-        };
+            State::Exited(_) => {
+                inner.state = State::Terminated;
+                for slot in inner.slots.drain(..) {
+                    let _ = slot.end.send(Some(Code::NoError));
+                }
+            }
+            State::Terminating | State::Terminated => {}
+        }
+        previous
+    }
+
+    async fn complete_termination(
+        self: &Arc<Self>,
+        store: &Arc<Store>,
+        previous: State,
+        force: bool,
+    ) {
         match previous {
             State::Exited(_) => self.finish(store, "removed"),
             State::Running => {
@@ -1082,7 +969,6 @@ impl Session {
             State::Terminating if force => self.signal_all(Signal::SIGKILL).await,
             State::Terminating | State::Terminated => {}
         }
-        let _ = terminated.wait_for(|t| *t).await;
     }
 
     async fn escalate(self: Arc<Self>, store: Arc<Store>, force: bool) {
@@ -1113,19 +999,7 @@ impl Session {
     /// Signals every process group of the Session: with a PTY all groups of its
     /// terminal session, else the group of the command.
     async fn signal_all(&self, signal: Signal) {
-        let Some(leader) = self.leader else {
-            return;
-        };
-        let groups = if self.pty() {
-            tokio::task::spawn_blocking(move || process::groups_in_session(leader))
-                .await
-                .unwrap_or_default()
-        } else {
-            vec![leader]
-        };
-        for group in groups {
-            self.deliver_signal(group, signal).await;
-        }
+        self.io.signal(signal, true).await;
     }
 
     /// The Session is Terminated: it leaves the store, and with its last reference
@@ -1146,8 +1020,7 @@ impl Session {
     async fn run(
         self: Arc<Self>,
         store: Arc<Store>,
-        mut child: Child,
-        mut output: Output,
+        mut events: broker::Events,
         local: crate::session_local::Endpoint,
         history_endpoint: Option<crate::history::Endpoint>,
     ) {
@@ -1158,7 +1031,7 @@ impl Session {
                 }
                 std::future::pending::<()>().await
             };
-            let pump = self.pump(&mut output, &mut child);
+            let pump = self.pump(&mut events);
             tokio::pin!(pump);
             let service = async {
                 self.first_attach.notified().await;
@@ -1170,13 +1043,21 @@ impl Session {
             // Pin the producer identity before the pump can reap its process.
             tokio::select! {biased; ()=reporter=>unreachable!(), exit=&mut pump=>exit, ()=service=>unreachable!()}
         };
+        let exit = match exit {
+            Ok(exit) => exit,
+            Err(error) => {
+                tracing::error!(session = %self.id, %error, "Session OS broker lost");
+                store.broker_lost.send_replace(true);
+                return;
+            }
+        };
         let (targets, terminated) = {
             let mut inner = self.lock();
             self.reverse_end.send_replace(true);
             let terminated = match inner.state {
                 State::Running => {
                     inner.state = State::Exited(exit);
-                    inner.exited_at = Some(Instant::now());
+                    let _ = self.registry_call(registry::EXIT, vec![]);
                     false
                 }
                 State::Terminating => {
@@ -1186,7 +1067,7 @@ impl Session {
                 // Removed already: nobody is told any more.
                 State::Exited(_) | State::Terminated => return,
             };
-            (targets(&inner), terminated)
+            (self.targets(&inner), terminated)
         };
         crate::audit::Context {
             session: Some(self.id),
@@ -1202,50 +1083,15 @@ impl Session {
 
     /// Sends output until its end, or until the grace period after the program
     /// exited has passed (§14.10).
-    async fn pump(&self, output: &mut Output, child: &mut Child) -> Exit {
-        let mut buf = vec![0; READ_SIZE];
-        let mut status = None;
-        let mut deadline = None;
+    async fn pump(&self, events: &mut broker::Events) -> std::io::Result<Exit> {
         loop {
-            let grace_over = async {
-                match deadline {
-                    Some(deadline) => sleep_until(deadline).await,
-                    None => pending().await,
-                }
-            };
-            tokio::select! {
-                next = output.next(&mut buf) => match next {
-                    Ok(Some(piece)) => if let Err(error) = self.publish(piece).await {
-                        tracing::warn!(%error, "Session output service lost");
+            match events.next().await? {
+                Event::Output(piece) => {
+                    if self.publish(piece).await.is_err() {
                         self.signal_all(Signal::SIGKILL).await;
-                        break;
-                    },
-                    Ok(None) => break,
-                    Err(e) => {
-                        tracing::debug!(error = %e, "reading output");
-                        break;
                     }
-                },
-                exited = child.wait(), if status.is_none() => {
-                    status = Some(exited);
-                    deadline = Some(Instant::now() + self.policy.exit_grace);
                 }
-                () = grace_over => break,
-            }
-        }
-        let status = match status {
-            Some(status) => status,
-            None => child.wait().await,
-        };
-        #[cfg(windows)]
-        if let SessionIo::Pty(master) = &self.io {
-            master.close();
-        }
-        match status {
-            Ok(status) => Exit::from_status(status),
-            Err(e) => {
-                tracing::warn!(session = %self.id, error = %e, "waiting for the program");
-                Exit::Code(u32::MAX)
+                Event::Exit(exit) => return Ok(exit),
             }
         }
     }
@@ -1256,7 +1102,7 @@ impl Session {
             let retained = self.retained.lock().await;
             retained.push(piece.clone()).await?;
             crate::audit::recording::output(&self.owner, self.id, self.pty(), &piece);
-            targets(&self.lock())
+            self.targets(&self.lock())
         };
         self.deliver(targets, Event::Output(piece)).await;
         Ok(())
@@ -1274,74 +1120,18 @@ impl Session {
     }
 }
 
-fn targets(inner: &Inner) -> Vec<(u64, mpsc::Sender<Event>)> {
-    inner
-        .slots
-        .iter()
-        .map(|slot| (slot.id, slot.events.clone()))
-        .collect()
-}
-
-/// Output of the program: the PTY master, or standard output and error.
-enum Output {
-    Pty(Arc<Master>),
-    Pipes {
-        stdout: Option<ChildStdout>,
-        stderr: Option<ChildStderr>,
-        err_buf: Vec<u8>,
-    },
-}
-
-impl Output {
-    /// The next piece of output; `None` at the end of all output. Cancel safe:
-    /// nothing is read unless it is returned.
-    async fn next(&mut self, buf: &mut [u8]) -> std::io::Result<Option<Piece>> {
-        match self {
-            Self::Pty(master) => match master.read(buf).await? {
-                0 => Ok(None),
-                n => Ok(Some((TERMINAL_DATA, buf[..n].into()))),
-            },
-            Self::Pipes {
-                stdout,
-                stderr,
-                err_buf,
-            } => loop {
-                let (kind, n) = tokio::select! {
-                    n = read(stdout, buf), if stdout.is_some() => (TERMINAL_DATA, n?),
-                    n = read(stderr, err_buf), if stderr.is_some() => (TERMINAL_STDERR, n?),
-                    else => return Ok(None),
-                };
-                if n == 0 {
-                    match kind {
-                        TERMINAL_DATA => *stdout = None,
-                        _ => *stderr = None,
-                    }
-                    continue;
-                }
-                let data = if kind == TERMINAL_DATA {
-                    &buf[..n]
-                } else {
-                    &err_buf[..n]
-                };
-                return Ok(Some((kind, data.into())));
-            },
-        }
-    }
-}
-
-async fn read(
-    pipe: &mut Option<impl tokio::io::AsyncRead + Unpin>,
-    buf: &mut [u8],
-) -> std::io::Result<usize> {
-    match pipe {
-        Some(pipe) => pipe.read(buf).await,
-        None => pending().await,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn reaper_releases_registry_after_server_shutdown() {
+        let store = Store::start(Policy::DEFAULT);
+        let registry = Arc::downgrade(&store);
+        tokio::task::yield_now().await;
+        drop(store);
+        assert!(registry.upgrade().is_none());
+    }
 
     #[test]
     fn command_display_is_cut_at_a_character_boundary() {

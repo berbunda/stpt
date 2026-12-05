@@ -140,6 +140,11 @@ impl RunningServer {
         self.child.kill().unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn has_exited(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_some()
+    }
+
     /// Starts `stpt server` with `args` and waits until it listens.
     pub fn start(args: &[&str]) -> Self {
         Self::start_binary(Path::new(env!("CARGO_BIN_EXE_stpt")), args)

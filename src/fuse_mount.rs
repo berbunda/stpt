@@ -1,4 +1,4 @@
-//! Linux FUSE worker. The Server starts a separate, killable instance in the
+//! Linux FUSE worker. The OS broker starts a separate, killable instance in the
 //! Session mount namespace. No kernel data/attribute cache spans requests.
 use crate::{
     cbor::Value,
@@ -26,24 +26,54 @@ use std::{
 };
 use tokio::process::{Child, Command};
 
+pub mod broker;
+
 pub fn available() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
-        nix::unistd::geteuid().is_root()
-            && OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/fuse")
-                .is_ok()
-            && isolated_namespace(true).is_ok()
+        if !nix::unistd::geteuid().is_root() {
+            return false;
+        }
+        let mut cmd = std::process::Command::new("/proc/self/exe");
+        #[cfg(not(test))]
+        cmd.arg("__stpt-fuse-probe");
+        #[cfg(test)]
+        cmd.args([
+            "--exact",
+            "fuse_mount::probe_entry",
+            "--ignored",
+            "--nocapture",
+        ]);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
     })
 }
-pub fn namespace() -> io::Result<Arc<File>> {
+
+pub fn probe() -> bool {
+    nix::unistd::geteuid().is_root()
+        && OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/fuse")
+            .is_ok()
+        && isolated_namespace(true).is_ok()
+}
+#[cfg(test)]
+#[test]
+#[ignore = "FUSE capability probe subprocess"]
+fn probe_entry() {
+    std::process::exit(if probe() { 0 } else { 1 })
+}
+
+fn namespace() -> io::Result<Arc<File>> {
     isolated_namespace(false)
 }
 fn isolated_namespace(probe: bool) -> io::Result<Arc<File>> {
-    // Pin the new namespace while the creating thread is still in it. Both the
-    // Session child and its workers receive this same descriptor from the Server.
+    // Pin the new namespace while the creating thread is still in it. The broker uses it
+    // to place the command and its FUSE workers in the same private namespace.
     std::thread::Builder::new()
         .name("stpt-session-namespace".into())
         .spawn(move || {
@@ -95,7 +125,7 @@ impl Target {
             uid,
         }
     }
-    pub fn spawn(&self, kind: u64) -> io::Result<Worker> {
+    fn spawn(&self, kind: u64, data: std::os::unix::net::UnixStream) -> io::Result<Worker> {
         let path = format!("/tmp/stpt-mount-{}", crate::terminal::SessionId::generate());
         let (guard_read, guard_write) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)?;
         let mut cmd = Command::new("/proc/self/exe");
@@ -108,9 +138,9 @@ impl Target {
             &guard_read.as_raw_fd().to_string(),
         ])
         .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(data.try_clone()?)))
+        .stdout(Stdio::from(std::os::fd::OwnedFd::from(data)))
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
         let ns = self.namespace.clone();
         let parent = std::process::id();
@@ -153,12 +183,12 @@ impl Target {
         })
     }
 }
-pub struct Worker {
+struct Worker {
     _lifetime: std::os::fd::OwnedFd,
     abort: Option<File>,
-    pub child: Child,
+    child: Child,
     namespace: Arc<File>,
-    pub path: String,
+    path: String,
 }
 impl Worker {
     // Hold the abort control for this exact kernel connection even after lazy unmount.
@@ -183,17 +213,20 @@ impl Worker {
         ))?);
         Ok(())
     }
-}
-impl Drop for Worker {
-    fn drop(&mut self) {
-        if let Some(f) = self.abort.as_mut() {
+    fn stop(&mut self) {
+        if let Some(mut f) = self.abort.take() {
             let _ = f.write_all(b"1");
         }
         let _ = self.child.start_kill();
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
         let ns = self.namespace.clone();
         let path = self.path.clone();
         // A dedicated thread can enter this namespace without changing any executor thread.
-        let _ = std::thread::Builder::new()
+        let cleanup = std::thread::Builder::new()
             .name("stpt-unmount".into())
             .spawn(move || {
                 if unsafe {
@@ -203,6 +236,9 @@ impl Drop for Worker {
                     cleanup(&path);
                 }
             });
+        if let Ok(thread) = cleanup {
+            let _ = thread.join();
+        }
     }
 }
 fn cleanup(path: &str) {
@@ -356,9 +392,9 @@ impl Filesystem for View {
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
         let _ = config.set_max_readahead(0);
         let _ = config.set_max_background(1);
-        io::stdout()
+        io::stderr()
             .write_all(&[1])
-            .and_then(|_| io::stdout().flush())
+            .and_then(|_| io::stderr().flush())
     }
     fn lookup(&self, r: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let result = (|| {
@@ -565,7 +601,10 @@ pub fn helper() -> io::Result<()> {
     }
     use std::os::fd::FromRawFd;
     let mut guard = unsafe { File::from_raw_fd(copy) };
-    let cleanup_path = path.to_str().ok_or(io::ErrorKind::InvalidInput)?.to_owned();
+    let mount_path = path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+    let cleanup_path = mount_path.to_owned();
+    let cleaned = Arc::new(std::sync::Once::new());
+    let guard_cleanup = Arc::clone(&cleaned);
     std::thread::Builder::new()
         .name("stpt-server-lifetime".into())
         .spawn(move || {
@@ -575,7 +614,7 @@ pub fn helper() -> io::Result<()> {
                     _ => break,
                 }
             }
-            cleanup(&cleanup_path);
+            guard_cleanup.call_once(|| cleanup(&cleanup_path));
             std::process::exit(0);
         })?;
     // A private fusectl mount also works when the host exposes sysfs read-only.
@@ -614,5 +653,9 @@ pub fn helper() -> io::Result<()> {
     // and OS session in View::allows. One loop preserves the serial pipe RPC.
     config.acl = SessionACL::All;
     config.n_threads = Some(1);
-    fuser::mount(fs, &path, &config)
+    let result = fuser::mount(fs, &path, &config);
+    // Detaching wakes the FUSE loop. Keep main alive until the lifetime thread
+    // has also removed both directories, or finish cleanup here if it returned first.
+    cleaned.call_once(|| cleanup(mount_path));
+    result
 }

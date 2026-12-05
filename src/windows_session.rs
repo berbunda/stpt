@@ -76,13 +76,13 @@ pub(crate) fn command_request(
     open: &Open,
     id: SessionId,
     grace: Duration,
-    verifier: &membership::Pending,
-    history: bool,
+    challenge: SessionId,
+    history_pid: u32,
 ) -> Vec<u8> {
     let mut request = grace.as_nanos().to_be_bytes().to_vec();
     request.extend(id.0);
-    request.extend(verifier.challenge.0);
-    request.extend(if history { std::process::id() } else { 0 }.to_be_bytes());
+    request.extend(challenge.0);
+    request.extend(history_pid.to_be_bytes());
     request.extend(
         Open {
             command: open.command.clone(),

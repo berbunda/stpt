@@ -181,7 +181,7 @@ async fn history_scenarios(h: Arc<crate::history::Service>, cli: Option<std::ffi
                     &owner,
                     #[cfg(windows)]
                     &crate::windows_security::current_sid_text().unwrap(),
-                    key,
+                    key,crate::cbor::Value::Bytes(vec![]),
                     &Open {
                         command: Some(Command::Line(cmd)),
                         ..Default::default()

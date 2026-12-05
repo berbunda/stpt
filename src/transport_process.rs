@@ -1,0 +1,579 @@
+//! Restartable public QUIC endpoint. Application streams cross inherited pipes
+//! using a private Quinn endpoint so the Session service retains its stream API.
+mod link;
+#[cfg(windows)]
+mod windows;
+use crate::{
+    auth, config,
+    identity::{PublicKey, ServerKey},
+    quic, server, tls,
+    wire::{Code, Failure},
+};
+use quinn::{
+    Connection, Endpoint, RecvStream, SendStream,
+    crypto::rustls::{QuicClientConfig, QuicServerConfig},
+};
+use std::{
+    collections::HashMap,
+    io,
+    net::SocketAddr,
+    path::Path,
+    process::Stdio,
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::watch,
+};
+#[cfg(windows)]
+pub(crate) use windows::{TASK_ROLE, task_entry};
+
+pub(crate) const ROLE: &str = "__stpt-transport";
+const STARTUP: Duration = Duration::from_secs(15);
+struct Peer {
+    binding: [u8; 32],
+    address: SocketAddr,
+    credit: watch::Sender<u32>,
+}
+static PEERS: LazyLock<Mutex<HashMap<usize, Peer>>> = LazyLock::new(Default::default);
+
+pub(crate) fn remote(c: &Connection) -> SocketAddr {
+    PEERS
+        .lock()
+        .unwrap()
+        .get(&c.stable_id())
+        .map_or_else(|| c.remote_address(), |p| p.address)
+}
+pub(crate) fn binding(c: &Connection) -> Result<[u8; 32], Failure> {
+    if let Some(p) = PEERS.lock().unwrap().get(&c.stable_id()) {
+        return Ok(p.binding);
+    }
+    auth::exporter(c)
+}
+pub(crate) fn credit(c: &Connection, n: u32) {
+    c.set_max_concurrent_bi_streams(n.into());
+    if let Some(p) = PEERS.lock().unwrap().get(&c.stable_id()) {
+        p.credit.send_replace(n);
+    }
+}
+fn err(e: impl std::fmt::Display) -> io::Error {
+    io::Error::other(e.to_string())
+}
+fn private_endpoint(socket: Arc<link::Link>, identity: Option<&ServerKey>) -> io::Result<Endpoint> {
+    let conf = identity.map(|key| {
+        let tls = QuicServerConfig::try_from(tls::server_config(key)).expect("QUIC TLS");
+        let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(tls));
+        let mut transport = quic::transport(1);
+        transport.max_concurrent_uni_streams(1u32.into());
+        cfg.transport_config(Arc::new(transport));
+        cfg
+    });
+    Endpoint::new_with_abstract_socket(
+        Default::default(),
+        conf,
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+}
+async fn write_address(send: &mut SendStream, addr: SocketAddr) -> io::Result<()> {
+    let text = addr.to_string();
+    send.write_u8(text.len() as u8).await?;
+    send.write_all(text.as_bytes()).await.map_err(err)
+}
+async fn read_address(recv: &mut RecvStream) -> io::Result<SocketAddr> {
+    let n = recv.read_u8().await? as usize;
+    let mut buf = [0; 64];
+    if n > buf.len() {
+        return Err(err("invalid transport address"));
+    }
+    recv.read_exact(&mut buf[..n]).await.map_err(err)?;
+    std::str::from_utf8(&buf[..n])
+        .map_err(err)?
+        .parse()
+        .map_err(err)
+}
+
+async fn core(incoming: quinn::Incoming, shared: Arc<server::Shared>) -> io::Result<()> {
+    let c = incoming.await.map_err(err)?;
+    let mut updates = tokio::time::timeout(STARTUP, c.accept_uni())
+        .await?
+        .map_err(err)?;
+    let (exporter, addr) = match tokio::time::timeout(STARTUP, async {
+        match updates.read_u8().await? {
+            0 => {
+                let code = if updates.read_u8().await? == 1 {
+                    Code::Timeout
+                } else {
+                    Code::ProtocolViolation
+                };
+                let remote = read_address(&mut updates).await?;
+                crate::audit::Context {
+                    connection: Some(crate::audit::reference()),
+                    ..Default::default()
+                }
+                .event(0, "handshake", "failed", code as u64);
+                tracing::info!(%remote,"TLS handshake failed");
+                Ok(None)
+            }
+            1 => {
+                let mut exporter = [0; 32];
+                updates.read_exact(&mut exporter).await.map_err(err)?;
+                Ok(Some((exporter, read_address(&mut updates).await?)))
+            }
+            _ => Err(err("invalid transport registration")),
+        }
+    })
+    .await??
+    {
+        Some(registration) => registration,
+        None => return Ok(()),
+    };
+    let (credit, mut changes) = watch::channel(1u32);
+    let id = c.stable_id();
+    PEERS.lock().unwrap().insert(
+        id,
+        Peer {
+            binding: exporter,
+            address: addr,
+            credit,
+        },
+    );
+    let addresses = async {
+        while let Ok(addr) = read_address(&mut updates).await {
+            if let Some(p) = PEERS.lock().unwrap().get_mut(&id) {
+                p.address = addr;
+            }
+        }
+    };
+    let stream_limits = async {
+        let mut send = c.open_uni().await.map_err(err)?;
+        while changes.changed().await.is_ok() {
+            let n = *changes.borrow_and_update();
+            send.write_u32(n).await?;
+        }
+        Ok::<(), io::Error>(())
+    };
+    let audit = crate::audit::Context {
+        connection: Some(crate::audit::reference()),
+        ..Default::default()
+    };
+    let established = server::established(c.clone(), shared, audit);
+    tokio::pin!(established);
+    let metadata_closed = tokio::select! {
+        _=addresses=>true,
+        _=stream_limits=>true,
+        _=&mut established=>false
+    };
+    if metadata_closed {
+        if c.close_reason().is_none() {
+            c.close(Code::InternalError.varint(), b"");
+        }
+        established.await;
+    }
+    PEERS.lock().unwrap().remove(&id);
+    Ok(())
+}
+
+pub(crate) async fn supervise(
+    listen: SocketAddr,
+    path: Option<&Path>,
+    account: Option<&str>,
+    shared: Arc<server::Shared>,
+    stop: impl Future<Output = &'static str>,
+) -> io::Result<()> {
+    #[cfg(windows)]
+    let listener = quic::bind_udp(listen, true)?;
+    #[cfg(unix)]
+    let listener = crate::listener_broker::open(listen).await?;
+    let listen = listener.local_addr()?;
+    let key = ServerKey::generate();
+    tokio::pin!(stop);
+    let mut started = false;
+    loop {
+        let launched = tokio::select! {_= &mut stop=>return Ok(()),result=start_child(&listener,path,account,&key)=>result};
+        let PublicTransport {
+            #[cfg(windows)]
+                job: _job,
+            mut child,
+            socket,
+            ended,
+            pid,
+        } = match launched {
+            Ok(child) => child,
+            Err(error) if started => {
+                tracing::warn!(%error,"transport restart failed");
+                tokio::select! {_= &mut stop=>return Ok(()),_=tokio::time::sleep(Duration::from_secs(1))=>{}}
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        started = true;
+        let core_endpoint = private_endpoint(socket, Some(&key))?;
+        tracing::info!(listen=%listen,"listening");
+        tracing::info!(pid, "QUIC transport ready");
+        let accept = async {
+            while let Some(incoming) = core_endpoint.accept().await {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    let _ = core(incoming, shared).await;
+                });
+            }
+        };
+        let stopping = tokio::select! {_= &mut stop=>true,_=ended=>false,_=accept=>false};
+        core_endpoint.close(
+            if stopping {
+                Code::ServerShutdown
+            } else {
+                Code::InternalError
+            }
+            .varint(),
+            b"",
+        );
+        if stopping {
+            let _ = tokio::time::timeout(Duration::from_secs(1), core_endpoint.wait_idle()).await;
+        }
+        if let Some(child) = &mut child {
+            let _ = child.start_kill();
+            child.wait().await?;
+        }
+        if stopping {
+            return Ok(());
+        }
+        tracing::warn!("QUIC transport exited; restarting");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+struct PublicTransport {
+    #[cfg(windows)]
+    job: Arc<crate::process::Job>,
+    child: Option<tokio::process::Child>,
+    socket: Arc<link::Link>,
+    ended: tokio::sync::oneshot::Receiver<()>,
+    pid: u32,
+}
+
+async fn start_child(
+    listener: &std::net::UdpSocket,
+    path: Option<&Path>,
+    account: Option<&str>,
+    key: &ServerKey,
+) -> io::Result<PublicTransport> {
+    let listen = listener.local_addr()?;
+    #[cfg(windows)]
+    if let Some(sid) = account {
+        return tokio::time::timeout(
+            STARTUP,
+            windows::start(
+                listener,
+                sid,
+                key,
+                path.ok_or_else(|| err("missing transport config"))?,
+            ),
+        )
+        .await?;
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    if account.is_some() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    #[cfg(target_os = "linux")]
+    let image = std::path::PathBuf::from("/proc/self/exe");
+    #[cfg(not(target_os = "linux"))]
+    let image = std::env::current_exe()?;
+    let mut cmd = tokio::process::Command::new(image);
+    #[cfg(target_os = "linux")]
+    if let Some(name) = account {
+        use nix::{libc, unistd};
+        let u = unistd::User::from_name(name)?.ok_or_else(|| err("unknown transport_account"))?;
+        if u.uid.is_root() || u.uid == unistd::geteuid() || u.gid.as_raw() == 0 {
+            return Err(err(
+                "transport_account requires a distinct non-root UID and non-root GID",
+            ));
+        }
+        cmd.env_clear().stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                ) != 0
+                    || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || libc::setgroups(0, std::ptr::null()) != 0
+                    || libc::setresgid(u.gid.as_raw(), u.gid.as_raw(), u.gid.as_raw()) != 0
+                    || libc::setresuid(u.uid.as_raw(), u.uid.as_raw(), u.uid.as_raw()) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = listener.as_raw_fd();
+        cmd.env("STPT_LISTENER_FD", fd.to_string());
+        // pre_exec runs in the forked child after the descriptor allowlist above.
+        unsafe {
+            cmd.pre_exec(move || {
+                if nix::libc::fcntl(fd, nix::libc::F_SETFD, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    cmd.arg(ROLE)
+        .arg(listen.to_string())
+        .arg(key.public_key().to_base64())
+        .args(path);
+    #[cfg(windows)]
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    if account.is_none() {
+        cmd.stderr(Stdio::inherit());
+    }
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    #[cfg(windows)]
+    let job = {
+        let job = windows::contain_child(&child)?;
+        let info = crate::listener_broker::export(
+            listener,
+            child.id().ok_or_else(|| err("missing child PID"))?,
+        )?;
+        child.stdin.as_mut().unwrap().write_all(&info).await?;
+        job
+    };
+    let mut input = child.stdout.take().unwrap();
+    let port = tokio::time::timeout(STARTUP, input.read_u16()).await??;
+    if port == 0 || (listen.port() != 0 && listen.port() != port) {
+        return Err(err("invalid transport port"));
+    }
+    let pid = child
+        .id()
+        .ok_or_else(|| err("transport exited during startup"))?;
+    let (socket, ended) = link::Link::start(input, child.stdin.take().unwrap(), true);
+    Ok(PublicTransport {
+        #[cfg(windows)]
+        job,
+        child: Some(child),
+        pid,
+        socket,
+        ended,
+    })
+}
+
+pub(crate) fn child() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(2);
+    let listen = args
+        .next()
+        .and_then(|s| s.to_str()?.parse().ok())
+        .ok_or_else(|| err("missing listen address"))?;
+    let pin = args
+        .next()
+        .and_then(|s| PublicKey::from_base64(s.to_str()?))
+        .ok_or_else(|| err("missing private endpoint key"))?;
+    let path = args.next().map(std::path::PathBuf::from);
+    quic::runtime().map_err(err)?.block_on(public_endpoint(
+        listen,
+        pin,
+        path.as_deref(),
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+    ))
+}
+
+async fn public_endpoint(
+    listen: SocketAddr,
+    pin: PublicKey,
+    path: Option<&Path>,
+    input: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+    mut output: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
+) -> io::Result<()> {
+    let (socket, input) = crate::listener_broker::receive(input).await?;
+    if socket.local_addr()? != listen {
+        return Err(err("unexpected inherited UDP address"));
+    }
+    let (config, _) = config::load_server(path).map_err(err)?;
+    if let Some(account) = &config.transport_account {
+        #[cfg(target_os = "linux")]
+        {
+            use nix::unistd::{User, geteuid, getuid};
+            let uid = User::from_name(account)?
+                .ok_or_else(|| err("unknown transport_account"))?
+                .uid;
+            if uid.is_root()
+                || uid != getuid()
+                || uid != geteuid()
+                || !nix::sys::prctl::get_no_new_privs()?
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let status = std::fs::read_to_string("/proc/self/status")?;
+            for field in ["CapInh:", "CapPrm:", "CapEff:", "CapAmb:"] {
+                if status
+                    .lines()
+                    .find_map(|line| line.strip_prefix(field))
+                    .is_none_or(|v| v.trim() != "0000000000000000")
+                {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+            }
+        }
+        #[cfg(windows)]
+        windows::check_account(account)?;
+    }
+    let key = server::transport_key(&config).map_err(err)?;
+    let endpoint = quic::listen_on(listen, socket, &key).map_err(err)?;
+    output.write_u16(endpoint.local_addr()?.port()).await?;
+    output.flush().await?;
+    let (socket, ended) = link::Link::start(input, output, false);
+    let mut private = private_endpoint(socket, None)?;
+    let check = tls::ServerKeyCheck::new(tls::Expected {
+        stored: Some(pin),
+        fingerprint: None,
+    });
+    let crypto = QuicClientConfig::try_from(tls::client_config(check, false)).map_err(err)?;
+    let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut transport = quic::transport(128);
+    transport.max_concurrent_uni_streams(1u32.into());
+    cfg.transport_config(Arc::new(transport));
+    private.set_default_client_config(cfg);
+    let accept = async {
+        while let Some(incoming) = endpoint.accept().await {
+            let private = private.clone();
+            tokio::spawn(async move {
+                if let Err(error) = bridge(incoming, private).await {
+                    tracing::debug!(%error,"transport relay ended");
+                }
+            });
+        }
+    };
+    tokio::select! {_=ended=>{},_=accept=>{}}
+    Ok(())
+}
+
+async fn bridge(incoming: quinn::Incoming, private: Endpoint) -> io::Result<()> {
+    let remote = incoming.remote_address();
+    let handshake = incoming.await;
+    let inner = private
+        .connect(link::address(true), "localhost")
+        .map_err(err)?
+        .await
+        .map_err(err)?;
+    let mut metadata = inner.open_uni().await.map_err(err)?;
+    let outer = match handshake {
+        Ok(c) => c,
+        Err(e) => {
+            metadata.write_u8(0).await?;
+            metadata
+                .write_u8(u8::from(matches!(e, quinn::ConnectionError::TimedOut)))
+                .await?;
+            write_address(&mut metadata, remote).await?;
+            metadata.finish().map_err(err)?;
+            let _ = tokio::time::timeout(STARTUP, inner.closed()).await;
+            return Ok(());
+        }
+    };
+    metadata.write_u8(1).await?;
+    metadata
+        .write_all(&auth::exporter(&outer).map_err(err)?)
+        .await
+        .map_err(err)?;
+    let mut last = outer.remote_address();
+    write_address(&mut metadata, last).await?;
+    let stream_limits = async {
+        let mut credit = inner.accept_uni().await.map_err(err)?;
+        while let Ok(n) = credit.read_u32().await {
+            outer.set_max_concurrent_bi_streams(n.into());
+        }
+        Ok::<(), io::Error>(())
+    };
+    let addresses = async {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tick.tick().await;
+            let addr = outer.remote_address();
+            if addr != last {
+                if write_address(&mut metadata, addr).await.is_err() {
+                    return;
+                }
+                last = addr;
+            }
+        }
+    };
+    tokio::select! {
+        _=outer.closed()=>{},
+        _=inner.closed()=>{},
+        _=addresses=>{},
+        _=stream_limits=>{},
+        _=streams(&outer,&inner)=>{},
+        _=streams(&inner,&outer)=>{},
+    }
+    match (outer.close_reason(), inner.close_reason()) {
+        (Some(e), _) => propagate(&inner, e),
+        (_, Some(e)) => propagate(&outer, e),
+        _ => {
+            outer.close(Code::InternalError.varint(), b"");
+            inner.close(Code::InternalError.varint(), b"");
+        }
+    }
+    Ok(())
+}
+fn propagate(c: &Connection, reason: quinn::ConnectionError) {
+    match reason {
+        quinn::ConnectionError::ApplicationClosed(end) => c.close(end.error_code, &end.reason),
+        _ => c.close(Code::InternalError.varint(), b""),
+    }
+}
+async fn streams(from: &Connection, to: &Connection) -> quinn::ConnectionError {
+    loop {
+        let (a, b) = match from.accept_bi().await {
+            Ok(stream) => stream,
+            Err(e) => return e,
+        };
+        let (c, d) = match to.open_bi().await {
+            Ok(stream) => stream,
+            Err(e) => return e,
+        };
+        tokio::spawn(copy(b, c));
+        tokio::spawn(copy(d, a));
+    }
+}
+async fn copy(mut recv: RecvStream, mut send: SendStream) {
+    let stopped = send.stopped();
+    let relay = async {
+        loop {
+            match recv.read_chunk(16384, true).await {
+                Ok(Some(chunk)) => {
+                    if let Err(e) = send.write_chunk(chunk.bytes).await {
+                        if let quinn::WriteError::Stopped(code) = e {
+                            let _ = recv.stop(code);
+                        }
+                        return;
+                    }
+                }
+                Ok(None) => {
+                    let _ = send.finish();
+                    return;
+                }
+                Err(quinn::ReadError::Reset(code)) => {
+                    let _ = send.reset(code);
+                    return;
+                }
+                Err(_) => {
+                    let _ = send.reset(Code::InternalError.varint());
+                    return;
+                }
+            }
+        }
+    };
+    tokio::select! {_=relay=>{},r=stopped=>if let Ok(Some(code))=r{let _=recv.stop(code);}}
+}

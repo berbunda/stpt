@@ -232,7 +232,7 @@ fn listed(session: &Session) -> Listed {
         label: a.info.key.label,
         read_only: a.read_only,
         active: a.active,
-        address: Some(a.info.connection.remote_address()),
+        address: Some(crate::transport_process::remote(&a.info.connection)),
     });
     Listed {
         id: session.id,
