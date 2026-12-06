@@ -1088,8 +1088,16 @@ mod tests {
         }
 
         async fn start_as(deadlines: Deadlines, account: &str) -> Self {
-            let store = Store::start(Policy::DEFAULT);
-            Self::serve(deadlines, account, |authorizer| Shared {
+            Self::with_accounts(deadlines, account, &[], Store::start(Policy::DEFAULT)).await
+        }
+
+        async fn with_accounts(
+            deadlines: Deadlines,
+            account: &str,
+            others: &[&str],
+            store: Arc<Store>,
+        ) -> Self {
+            Self::serve_accounts(account, others, |authorizer| Shared {
                 forwarding: Default::default(),
                 forward_budget: Default::default(),
                 file_workers: Arc::new(tokio::sync::Semaphore::new(32)),
@@ -1467,27 +1475,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_channel_without_capability_is_a_connection_violation() {
-        timeout(Duration::from_secs(3), async {
-            let peer = Peer::start(Deadlines::default()).await;
-            let (_send, _recv) = peer.authenticated().await;
-            let (mut send, _recv) = peer.connection.open_bi().await.unwrap();
-            send.write_all(&frame(&channel_open(crate::files::KIND).encode()))
-                .await
-                .unwrap();
-            assert_eq!(peer.closed_with().await, Some(Code::ProtocolViolation));
-        })
-        .await
-        .unwrap();
+    async fn channel_open_client_role_and_missing_capabilities() {
+        for (name, open, _) in crate::parser_fuzz::channel_open_cases() {
+            if control::channel_kind(&open) == Ok(control::TERMINAL) {
+                continue;
+            }
+            timeout(Duration::from_secs(3), async {
+                let peer = Peer::start(Deadlines::default()).await;
+                let (_send, _recv) = peer.authenticated().await;
+                let (mut send, _recv) = peer.connection.open_bi().await.unwrap();
+                send.write_all(&frame(&open.encode())).await.unwrap();
+                assert_eq!(
+                    peer.closed_with().await,
+                    Some(Code::ProtocolViolation),
+                    "{name}"
+                );
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test]
     async fn invalid_messages_on_ready_file_channel_close_connection() {
-        for kind in [
-            wire::CHANNEL_OPEN,
-            wire::FILES_READY,
-            wire::TERMINAL_DATA,
-            0x4008,
+        for message in [
+            crate::file_protocol::result(0, crate::file_protocol::Status::Ok, None),
+            crate::file_protocol::accepted(0, 6, 1),
+            Message::new(
+                crate::file_protocol::ENTRIES,
+                vec![
+                    (0, Value::Uint(0)),
+                    (
+                        1,
+                        Value::Array(vec![Value::Array(vec![
+                            Value::Bytes(b"entry".to_vec()),
+                            Value::Map(vec![(Value::Uint(0), Value::Uint(2))]),
+                        ])]),
+                    ),
+                ],
+            ),
+            Message::new(wire::CHANNEL_OPEN, vec![]),
+            Message::new(wire::FILES_READY, vec![]),
+            Message::new(wire::TERMINAL_DATA, vec![]),
+            Message::new(0x4008, vec![]),
         ] {
             timeout(Duration::from_secs(3), async {
                 let peer = Peer::start(Deadlines::default()).await;
@@ -1504,9 +1534,7 @@ mod tests {
                         .kind,
                     wire::FILES_READY
                 );
-                send.write_all(&frame(&Message::new(kind, vec![]).encode()))
-                    .await
-                    .unwrap();
+                send.write_all(&frame(&message.encode())).await.unwrap();
                 assert_eq!(peer.closed_with().await, Some(Code::ProtocolViolation));
             })
             .await
@@ -1532,6 +1560,180 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_detach_and_terminate_ownership() {
+        use crate::terminal::{Command, Open, SessionId};
+        #[cfg(windows)]
+        let owner = crate::process::Account::current_name().unwrap();
+        #[cfg(unix)]
+        let owner = nix::unistd::User::from_uid(nix::unistd::geteuid())
+            .unwrap()
+            .unwrap()
+            .name;
+        let foreign = "rj002-other";
+        let store = Store::start(Policy::DEFAULT);
+        let peer =
+            Peer::with_accounts(Deadlines::default(), &owner, &[foreign], store.clone()).await;
+        let other_key = Arc::new(UserKey::generate());
+        crate::authorized::test_support::keys_file(
+            peer.keys_dir.as_ref().unwrap(),
+            foreign,
+            &format!("{} other\n", other_key.public_key().to_base64()),
+        );
+        let other = Peer::connect(peer.addr, peer.server_key.clone(), other_key, foreign).await;
+        let mut own_control = peer.authenticated().await;
+        let mut other_control = other.authenticated().await;
+        let channel = async |client: &Peer, open: Open| {
+            let (mut send, mut recv) = client.connection.open_bi().await.unwrap();
+            wire::write_message(&mut send, &open.to_message(), DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap();
+            let msg = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap()
+                .unwrap();
+            let attached = crate::terminal::Attached::from_message(&msg).unwrap();
+            (send, recv, attached)
+        };
+        let open = Open {
+            command: Some(Command::Line(
+                if cfg!(windows) {
+                    "Start-Sleep -Seconds 30"
+                } else {
+                    "sleep 30"
+                }
+                .into(),
+            )),
+            ..Default::default()
+        };
+        let (_a, mut a_output, created) = channel(&peer, open).await;
+        let a = created.attachment;
+        let session = store.get(&owner, created.session).unwrap();
+        let unknown = SessionId::generate();
+        assert_ne!(session.id, unknown);
+        let attach = async |client: &Peer| {
+            let (send, recv, attached) = channel(
+                client,
+                Open {
+                    session: Some(session.id),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(attached.session, session.id);
+            (send, recv, attached.attachment)
+        };
+        let second = peer.again().await;
+        let _second_control = second.authenticated().await;
+        let (_b, mut b_output, b) = attach(&second).await;
+        let third = peer.again().await;
+        let _third_control = third.authenticated().await;
+        let (_c, mut c_output, c) = attach(&third).await;
+        let ids = || {
+            session
+                .attachments()
+                .iter()
+                .map(|view| view.id)
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let detach = async |ctrl: &mut (quinn::SendStream, quinn::RecvStream),
+                            rid,
+                            sid,
+                            attachment,
+                            code| {
+            let msg = crate::listing::detach_request(rid, sid, attachment);
+            wire::write_message(&mut ctrl.0, &msg, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap();
+            let result = wire::read_message(&mut ctrl.1, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result, control::request_result(rid, code));
+        };
+        detach(
+            &mut other_control,
+            10,
+            session.id,
+            Some(b),
+            Code::SessionNotFound,
+        )
+        .await;
+        detach(
+            &mut other_control,
+            11,
+            session.id,
+            None,
+            Code::SessionNotFound,
+        )
+        .await;
+        detach(&mut own_control, 10, unknown, None, Code::SessionNotFound).await;
+        detach(
+            &mut own_control,
+            11,
+            session.id,
+            Some(0),
+            Code::AttachmentNotFound,
+        )
+        .await;
+        assert_eq!(ids(), [a, b, c].into());
+        detach(&mut own_control, 12, session.id, Some(b), Code::NoError).await;
+        let fin = async |recv: &mut quinn::RecvStream| {
+            assert!(
+                timeout(
+                    Duration::from_secs(3),
+                    wire::read_message(recv, DEFAULT_MESSAGE_LIMIT)
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+            );
+        };
+        fin(&mut b_output).await;
+        assert_eq!(ids(), [a, c].into());
+        detach(
+            &mut own_control,
+            13,
+            session.id,
+            Some(b),
+            Code::AttachmentNotFound,
+        )
+        .await;
+        detach(&mut own_control, 14, session.id, None, Code::NoError).await;
+        fin(&mut a_output).await;
+        fin(&mut c_output).await;
+        assert!(ids().is_empty());
+        assert_eq!(session.state(), crate::session::State::Running);
+        let (_again, _output, next) = attach(&peer).await;
+        assert_eq!(ids(), [next].into());
+        for (control, id, target, expected) in [
+            (&mut other_control, 1, session.id, Code::SessionNotFound),
+            (&mut own_control, 2, unknown, Code::SessionNotFound),
+        ] {
+            let request = crate::listing::terminate_request(id, target, true);
+            wire::write_message(&mut control.0, &request, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap();
+            let result = wire::read_message(&mut control.1, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result, control::request_result(id, expected));
+            assert_eq!(session.state(), crate::session::State::Running);
+        }
+        let request = crate::listing::terminate_request(3, session.id, true);
+        wire::write_message(&mut own_control.0, &request, DEFAULT_MESSAGE_LIMIT)
+            .await
+            .unwrap();
+        let result = wire::read_message(&mut own_control.1, DEFAULT_MESSAGE_LIMIT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, control::request_result(3, Code::NoError));
+        assert!(store.get(&owner, session.id).is_none());
+    }
+
+    #[tokio::test]
     async fn control_violations_after_authentication() {
         let violation = Some(Code::ProtocolViolation);
         let after = async |message: Message| {
@@ -1540,8 +1742,42 @@ mod tests {
             send.write_all(&frame(&message.encode())).await.unwrap();
             peer.closed_with().await
         };
+        let rid = (0, Value::Uint(1));
+        let sid = (1, Value::Bytes(vec![4; 16]));
+        for fields in [
+            vec![sid.clone()],
+            vec![rid.clone()],
+            vec![(0, Value::Nint(0)), sid.clone()],
+            vec![rid.clone(), (1, Value::Text("0".repeat(32)))],
+            vec![rid.clone(), (1, Value::Bytes(vec![0; 15]))],
+            vec![rid.clone(), (1, Value::Bytes(vec![0; 17]))],
+        ] {
+            assert_eq!(
+                after(Message::new(wire::SESSION_DETACH, fields.clone())).await,
+                violation
+            );
+            assert_eq!(
+                after(Message::new(wire::SESSION_TERMINATE, fields)).await,
+                violation
+            );
+        }
+        for (kind, invalid) in [
+            (wire::SESSION_TERMINATE, Value::Uint(1)),
+            (wire::SESSION_DETACH, Value::Bool(false)),
+            (wire::SESSION_DETACH, Value::Nint(0)),
+        ] {
+            assert_eq!(
+                after(Message::new(
+                    kind,
+                    vec![rid.clone(), sid.clone(), (2, invalid)]
+                ))
+                .await,
+                violation
+            );
+        }
         let cases = [
             Message::new(wire::SESSION_LIST, vec![]),
+            control::request_result(1, Code::NoError),
             Message::new(wire::REQUEST_RESULT, vec![(0, Value::Uint(1))]),
             Message::new(wire::TERMINAL_DATA, vec![]),
             channel_open(control::TERMINAL),
@@ -1603,6 +1839,90 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn auth_request_format_error_closes_but_invalid_proof_allows_retry() {
+        for method in [crate::hello::AUTH_PUBLICKEY_ED25519, auth::FIDO2] {
+            let peer = Peer::start(FAST_FAILURES).await;
+            let (mut send, mut recv) = peer.hello().await;
+            let exporter = auth::exporter(&peer.connection).unwrap();
+            let mut request = peer.user.request(&exporter, "alice");
+            request.method = method;
+            request.signature = [0; 64];
+            request.authenticator = (method == auth::FIDO2).then_some([0; 37]);
+            send.write_all(&frame(&request.to_message().encode()))
+                .await
+                .unwrap();
+            let refusal = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(refusal, auth::result_message(false));
+            send.write_all(&peer.request(&peer.user, "alice"))
+                .await
+                .unwrap();
+            assert!(auth_result(&mut recv).await);
+
+            let peer = Peer::start(FAST_FAILURES).await;
+            let (mut send, _recv) = peer.hello().await;
+            let mut malformed = request.to_message();
+            let required = if method == auth::FIDO2 { 4 } else { 3 };
+            malformed.body.retain(|(k, _)| *k != Value::Uint(required));
+            send.write_all(&frame(&malformed.encode())).await.unwrap();
+            assert_eq!(peer.closed_with().await, Some(Code::ProtocolViolation));
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_request_fido2_retry_same_connection() {
+        use aws_lc_rs::{
+            digest::{SHA256, digest},
+            rand::SystemRandom,
+            signature::{Ed25519KeyPair, KeyPair},
+        };
+        let peer = Peer::start(FAST_FAILURES).await;
+        let der = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let signer = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
+        let key = signer.public_key().as_ref().try_into().unwrap();
+        crate::authorized::test_support::keys_file(
+            peer.keys_dir.as_ref().unwrap(),
+            "alice",
+            &format!("fido2:{} test\n", auth::ed25519_spki(&key).to_base64()),
+        );
+        let (mut send, mut recv) = peer.hello().await;
+        let exporter = auth::exporter(&peer.connection).unwrap();
+        let hash = digest(
+            &SHA256,
+            &auth::signed_data(&exporter, auth::FIDO2, "alice", &key),
+        );
+        for valid in [false, true] {
+            let mut data = [0; 37];
+            data[..32].copy_from_slice(digest(&SHA256, auth::FIDO_RP.as_bytes()).as_ref());
+            data[32] = 1;
+            data[36] = if valid { 2 } else { 1 };
+            let signed = [data.as_slice(), hash.as_ref()].concat();
+            let mut signature: [u8; 64] = signer.sign(&signed).as_ref().try_into().unwrap();
+            if !valid {
+                signature[0] ^= 1;
+            }
+            let req = AuthRequest {
+                method: auth::FIDO2,
+                account: "alice".into(),
+                key,
+                signature,
+                authenticator: Some(data),
+                chain: vec![],
+            };
+            send.write_all(&frame(&req.to_message().encode()))
+                .await
+                .unwrap();
+            let result = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result, auth::result_message(valid));
+        }
+    }
+
+    #[tokio::test]
     async fn invalid_authentication_requests() {
         let violation = Some(Code::ProtocolViolation);
         let after = async |bytes: Vec<u8>| {
@@ -1656,6 +1976,68 @@ mod tests {
         let (mut send, _recv) = peer.connection.open_bi().await.unwrap();
         send.write_all(bytes).await.unwrap();
         peer.closed_with().await
+    }
+
+    #[tokio::test]
+    async fn client_hello_fields_and_negotiation() {
+        use Value::{Array, Map, Null, Text, Uint};
+        let version = Array(vec![Uint(WIRE_VERSION)]);
+        for fields in [
+            vec![(1, Map(vec![])), (2, Map(vec![]))],
+            vec![(0, Array(vec![]))],
+            vec![(0, Uint(WIRE_VERSION))],
+            vec![(0, Array(vec![Uint(WIRE_VERSION), Text("1".into())]))],
+            vec![(0, version.clone()), (1, Null)],
+            vec![(0, version.clone()), (1, Map(vec![(Value::Nint(0), Null)]))],
+            vec![(0, version.clone()), (2, Array(vec![]))],
+            vec![
+                (0, version.clone()),
+                (2, Map(vec![(Text("0".into()), Null)])),
+            ],
+            vec![
+                (0, version.clone()),
+                (2, Map(vec![(Uint(0), Text("65535".into()))])),
+            ],
+            vec![
+                (0, version),
+                (2, Map(vec![(Uint(0), Uint(DEFAULT_MESSAGE_LIMIT - 1))])),
+            ],
+        ] {
+            let message = Message::new(wire::CLIENT_HELLO, fields);
+            assert_eq!(
+                first_bytes(&frame(&message.encode())).await,
+                Some(Code::ProtocolViolation),
+                "{message:?}"
+            );
+        }
+        let peer = Peer::start(Deadlines::default()).await;
+        let (mut send, mut recv) = peer.connection.open_bi().await.unwrap();
+        let offer = ClientHello {
+            versions: vec![0x0A0A_0A0A, 0xFF00_0002, WIRE_VERSION, 1],
+            capabilities: Vec::new(),
+            limits: Default::default(),
+        };
+        let bytes = hello_frame(&offer);
+        send.write_all(&bytes).await.unwrap();
+        let reply = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
+            .await
+            .unwrap()
+            .unwrap();
+        let answer = ServerHello::from_message(&reply).unwrap();
+        answer.check(&offer).unwrap();
+        assert_eq!(answer.version, WIRE_VERSION);
+        send.write_all(&bytes).await.unwrap();
+        assert_eq!(peer.closed_with().await, Some(Code::ProtocolViolation));
+    }
+
+    #[tokio::test]
+    async fn client_hello_after_authentication_is_rejected() {
+        let peer = Peer::start(Deadlines::default()).await;
+        let (mut send, _recv) = peer.authenticated().await;
+        send.write_all(&hello_frame(&ClientHello::ours()))
+            .await
+            .unwrap();
+        assert_eq!(peer.closed_with().await, Some(Code::ProtocolViolation));
     }
 
     #[tokio::test]
@@ -1890,34 +2272,42 @@ mod tests {
 
         #[tokio::test]
         async fn signals_reach_the_program() {
-            let a = authenticated().await;
-            // With a PTY: the foreground process group.
-            let line = format!("trap 'exit 4' INT; {LOOP}");
-            let (mut send, mut recv) = a.open(&command(&line, true)).await;
-            attached(&mut recv).await;
-            until(&mut recv, "ready").await;
-            write(&mut send, &terminal::signal(terminal::SIGNAL_INT)).await;
-            assert_eq!(output(&mut recv).await.2, Exit::Code(4));
-
-            // Without a PTY: the process group of the command, also after EOF.
-            let line = format!("trap 'exit 3' USR1; {LOOP}");
-            let (mut send, mut recv) = a.open(&command(&line, false)).await;
-            attached(&mut recv).await;
-            until(&mut recv, "ready").await;
-            write(&mut send, &terminal::eof()).await;
-            write(&mut send, &terminal::signal(6)).await;
-            assert_eq!(output(&mut recv).await.2, Exit::Code(3));
-
-            // KILL cannot be caught.
-            let (mut send, mut recv) = a.open(&command(LOOP, false)).await;
-            attached(&mut recv).await;
-            until(&mut recv, "ready").await;
-            write(&mut send, &terminal::signal(5)).await;
-            let killed = Exit::Signal {
-                id: 5,
-                core_dumped: false,
-            };
-            assert_eq!(output(&mut recv).await.2, killed);
+            for pty in [true, false] {
+                for (id, name) in [
+                    (1, "INT"),
+                    (2, "QUIT"),
+                    (3, "HUP"),
+                    (4, "TERM"),
+                    (5, "KILL"),
+                    (6, "USR1"),
+                    (7, "USR2"),
+                ] {
+                    timeout(Duration::from_secs(8), async {
+                        let a = authenticated().await;
+                        let (line, expected) = if id == 5 {
+                            (
+                                LOOP.to_owned(),
+                                Exit::Signal {
+                                    id,
+                                    core_dumped: false,
+                                },
+                            )
+                        } else {
+                            (format!("trap 'exit 42' {name}; {LOOP}"), Exit::Code(42))
+                        };
+                        let (mut send, mut recv) = a.open(&command(&line, pty)).await;
+                        attached(&mut recv).await;
+                        until(&mut recv, "ready").await;
+                        if !pty {
+                            write(&mut send, &terminal::eof()).await;
+                        }
+                        write(&mut send, &terminal::signal(id)).await;
+                        assert_eq!(output(&mut recv).await.2, expected, "{name}, PTY={pty}");
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("timeout for {name}, PTY={pty}"));
+                }
+            }
         }
 
         #[tokio::test]
@@ -2050,9 +2440,20 @@ mod tests {
             let cases = [
                 (true, vec![terminal::eof()]),
                 (true, vec![empty]),
+                (
+                    false,
+                    vec![terminal::data(wire::TERMINAL_STDERR, &[0, 0xff])],
+                ),
                 (true, vec![Exit::Code(0).to_message()]),
                 // Report-only and unknown signal ids (§14.9).
                 (true, vec![terminal::signal(8)]),
+                (
+                    false,
+                    vec![Message::new(
+                        wire::TERMINAL_SIGNAL,
+                        vec![(0, Value::Text("1".into()))],
+                    )],
+                ),
                 (false, vec![terminal::signal(0)]),
                 (false, vec![terminal::signal(99)]),
                 (
@@ -2155,6 +2556,36 @@ mod tests {
 
         fn code_of(result: &Message) -> Code {
             Code::from_value(result.field(1).and_then(Value::as_uint).unwrap()).unwrap()
+        }
+
+        #[tokio::test]
+        async fn session_list_selection_and_pagination() {
+            use crate::listing;
+            let mut a = authenticated().await;
+            let (_first_input, mut first_output) = a.open(&command(LOOP, true)).await;
+            let first = attached(&mut first_output).await.session;
+            let (_second_input, mut second_output) = a.open(&command(LOOP, true)).await;
+            let second = attached(&mut second_output).await.session;
+            let mut ids = [first, second];
+            ids.sort();
+            let [low, high] = ids;
+            let cases = [
+                (None, None, vec![low, high]),
+                (None, Some(low), vec![high]),
+                (None, Some(high), vec![]),
+                (Some(high), None, vec![high]),
+                (Some(high), Some(low), vec![high]),
+                (Some(low), Some(low), vec![]),
+                (Some(low), Some(high), vec![]),
+            ];
+            for (id, (only, after, expected)) in cases.into_iter().enumerate() {
+                let request = listing::list_request(id as u64, only, after);
+                let result = ask(&mut a, &request).await;
+                assert_eq!(code_of(&result), Code::NoError);
+                let (entries, more) = listing::list_of(&result).unwrap();
+                assert!(!more);
+                assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), expected);
+            }
         }
 
         #[tokio::test]

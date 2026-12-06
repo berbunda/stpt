@@ -1,6 +1,5 @@
 use super::*;
 use crate::fuse_mount::broker::Client as Target;
-use std::collections::BTreeSet;
 
 pub fn dispatch(
     session: SessionId,
@@ -116,21 +115,7 @@ pub fn dispatch(
                 tokio::task::yield_now().await;
                 live()?;
                 caller_live()?;
-                c.send(msg(START)).await?;
-                let ready = c.next(info.progress).await?;
-                if ready.kind == RESULT && number(&ready, 0)? != 0 {
-                    c.fin()?;
-                    c.eof().await?;
-                    c.abort = None;
-                    return Err(local("Client refused mount setup"));
-                }
-                if ready.kind != mount_client::MOUNT_READY {
-                    return Err(invalid());
-                }
-                let kind = number(&ready, 0)?;
-                if kind > 1 {
-                    return Err(invalid());
-                }
+                let kind = start_mount(&mut c).await?;
                 live()?;
                 let worker = before_end(
                     &mut c.rx,
@@ -203,51 +188,6 @@ pub fn dispatch(
     });
     Ok(session_local::Reply::Transfer(pair))
 }
-fn validate(call: &Message, reply: &Message, kind: u64) -> R<()> {
-    if reply.kind != mount_client::REPLY {
-        return Err(invalid());
-    }
-    let status = number(reply, 0)?;
-    let op = number(call, 0)?;
-    let key = if status != 0 || op == 5 { 0 } else { op };
-    if (1..=4).any(|i| (i == key) != reply.field(i).is_some()) {
-        return Err(invalid());
-    }
-    if status != 0 {
-        return Ok(());
-    }
-    match op {
-        1 => {
-            p::validate_metadata(reply.field(1).ok_or_else(invalid)?, kind)?;
-        }
-        2 => {
-            let mut names = BTreeSet::new();
-            for entry in reply
-                .field(2)
-                .and_then(Value::as_array)
-                .ok_or_else(invalid)?
-            {
-                let fields = entry
-                    .as_array()
-                    .filter(|a| a.len() == 2)
-                    .ok_or_else(invalid)?;
-                if !p::valid_entry_name(&fields[0], kind)
-                    || !names.insert(crate::cbor::encode(&fields[0]))
-                {
-                    return Err(invalid());
-                }
-                p::validate_metadata(&fields[1], kind)?;
-            }
-        }
-        3 => {
-            number(reply, 3)?;
-        }
-        4 if bytes(reply, 4)?.len() as u64 <= number(call, 4)? => {}
-        5 => {}
-        _ => return Err(invalid()),
-    }
-    Ok(())
-}
 async fn pump(
     c: &mut Channel,
     mut input: tokio::net::unix::OwnedWriteHalf,
@@ -267,9 +207,8 @@ async fn pump(
             output.read_exact(&mut b).await.map_err(local)?;
             let call = Message::decode(&b)?;
             live()?;
-            c.send(call.clone()).await?;
-            let reply = c.expect(mount_client::REPLY, progress).await?;
-            validate(&call, &reply, kind)?;
+            let reply = mount_call::exchange(c, &call, kind).await?;
+
             let data = reply.encode();
             live()?;
             input.write_u32(data.len() as u32).await.map_err(local)?;
@@ -283,6 +222,15 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn detach_wins_when_mount_ready_crosses_setup_cancellation() {
+        mount_case(None).await;
+    }
+    #[tokio::test]
+    async fn access_pending_once_before_mount_decision() {
+        for case in crate::reverse::tests::PendingCase::ALL {
+            mount_case(Some(case)).await;
+        }
+    }
+    async fn mount_case(pending: Option<crate::reverse::tests::PendingCase>) {
         timeout(Duration::from_secs(4), async {
             use std::sync::Arc;
             let q = crate::files::tests::Pair::start().await;
@@ -326,12 +274,21 @@ mod tests {
                 q.client.accept_bi().await.unwrap(),
                 wire::DEFAULT_MESSAGE_LIMIT,
             );
+            if let Some(case) = pending {
+                case.reply(&mut client, 3).await;
+                let result = String::from_utf8(consent::get(&mut life).await.unwrap()).unwrap();
+                if case.valid() {
+                    assert!(result.contains("Client denied the mount"), "{result}");
+                }
+                slots.acquire().await.unwrap().forget();
+                return;
+            }
             client.expect(wire::CHANNEL_OPEN, OPEN).await.unwrap();
             client.send(msg(PENDING)).await.unwrap();
             client.send(msg(APPROVED)).await.unwrap();
             client.expect(START, OPEN).await.unwrap();
             detach.send(Some(Code::NoError)).unwrap();
-            let _ = client.send(nmsg(mount_client::MOUNT_READY, 0)).await;
+            let _ = client.send(nmsg(MOUNT_READY, 0)).await;
             let result = String::from_utf8(consent::get(&mut life).await.unwrap()).unwrap();
             assert!(result.contains("interrupted"), "{result}");
             assert!(client.next(OPEN).await.is_err());
@@ -343,19 +300,19 @@ mod tests {
     #[test]
     fn replies_match_the_outstanding_call_and_never_return_partial_success() {
         let read = Message::new(
-            mount_client::CALL,
+            mount_call::CALL,
             vec![(0, Value::Uint(4)), (4, Value::Uint(1))],
         );
         let reply = |status, bytes: Vec<u8>| {
             Message::new(
-                mount_client::REPLY,
+                mount_call::REPLY,
                 vec![(0, Value::Uint(status)), (4, Value::Bytes(bytes))],
             )
         };
-        assert!(validate(&read, &reply(0, vec![1]), 0).is_ok());
-        assert!(validate(&read, &reply(0, vec![1, 2]), 0).is_err());
-        assert!(validate(&read, &reply(2, vec![]), 0).is_err());
-        assert!(validate(&read, &nmsg(mount_client::REPLY, 2), 0).is_ok());
-        assert!(validate(&read, &nmsg(mount_client::MOUNT_READY, 0), 0).is_err());
+        assert!(mount_call::validate_reply(&read, &reply(0, vec![1]), 0).is_ok());
+        assert!(mount_call::validate_reply(&read, &reply(0, vec![1, 2]), 0).is_err());
+        assert!(mount_call::validate_reply(&read, &reply(2, vec![]), 0).is_err());
+        assert!(mount_call::validate_reply(&read, &nmsg(mount_call::REPLY, 2), 0).is_ok());
+        assert!(mount_call::validate_reply(&read, &nmsg(MOUNT_READY, 0), 0).is_err());
     }
 }

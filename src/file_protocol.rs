@@ -581,6 +581,146 @@ pub fn write_ipc(w: &mut impl std::io::Write, m: &Message) -> std::io::Result<()
 }
 
 #[cfg(test)]
+pub(crate) fn file_received_cases(id: u64) -> Vec<(&'static str, Message, Option<Status>)> {
+    use Value::{Bool, Uint};
+    let raw = |fields| Message::new(RECEIVED, fields);
+    vec![
+        ("OK", receipt(id, Status::Ok), Some(Status::Ok)),
+        (
+            "destination full",
+            receipt(id, Status::NoSpace),
+            Some(Status::NoSpace),
+        ),
+        (
+            "integrity",
+            receipt(id, Status::Integrity),
+            Some(Status::Integrity),
+        ),
+        (
+            "unknown status",
+            raw(vec![(0, Uint(id)), (1, Uint(u64::MAX))]),
+            Some(Status::Io),
+        ),
+        ("wrong ID", receipt(id ^ 1, Status::Ok), None),
+        ("missing ID", raw(vec![(1, Uint(0))]), None),
+        ("missing status", raw(vec![(0, Uint(id))]), None),
+        ("ID type", raw(vec![(0, Bool(false)), (1, Uint(0))]), None),
+        (
+            "status type",
+            raw(vec![(0, Uint(id)), (1, Bool(false))]),
+            None,
+        ),
+    ]
+}
+
+#[cfg(test)]
+pub(crate) fn file_end_cases(id: u64) -> Vec<(&'static str, u64, Message, Option<Status>)> {
+    use Value::{Bool, Bytes, Uint};
+    // Both receivers have consumed "abc". None denotes a malformed message.
+    let mut hash = Hash::new(1).unwrap();
+    hash.update(b"abc");
+    let digest = hash.finish();
+    let success = || end(id, Status::Ok, 3, Some(digest));
+    let mut cases = vec![
+        ("complete", 3, success(), Some(Status::Ok)),
+        (
+            "source failure",
+            6,
+            end(id, Status::Io, 3, None),
+            Some(Status::Io),
+        ),
+        (
+            "wrong ID",
+            3,
+            end(id ^ 1, Status::Ok, 3, Some(digest)),
+            None,
+        ),
+        (
+            "declared count",
+            3,
+            end(id, Status::Ok, 2, Some(digest)),
+            Some(Status::Integrity),
+        ),
+        ("short success", 6, success(), Some(Status::Integrity)),
+        (
+            "failed count",
+            6,
+            end(id, Status::Io, 2, None),
+            Some(Status::Integrity),
+        ),
+        (
+            "digest mismatch",
+            3,
+            end(id, Status::Ok, 3, Some([0; 32])),
+            Some(Status::Integrity),
+        ),
+        (
+            "digest on failure",
+            6,
+            end(id, Status::Io, 3, Some(digest)),
+            None,
+        ),
+    ];
+    for (name, key, value) in [
+        ("missing ID", 0, None),
+        ("missing status", 1, None),
+        ("missing count", 2, None),
+        ("missing digest", 3, None),
+        ("ID type", 0, Some(Bool(false))),
+        ("status type", 1, Some(Bool(false))),
+        ("count type", 2, Some(Bool(false))),
+        ("digest type", 3, Some(Uint(0))),
+        ("short digest", 3, Some(Bytes(vec![0; 31]))),
+        ("long digest", 3, Some(Bytes(vec![0; 33]))),
+        ("count outside wire range", 2, Some(Uint(MAX_SIZE + 1))),
+    ] {
+        let mut message = success();
+        message.body.retain(|(k, _)| k != &Uint(key));
+        if let Some(value) = value {
+            message.body.push((Uint(key), value));
+        }
+        cases.push((name, 3, message, None));
+    }
+    cases
+}
+
+#[cfg(test)]
+pub(crate) fn invalid_second_data_blocks(id: u64) -> Vec<(&'static str, Message)> {
+    use Value::{Bool, Bytes, Uint};
+    // The first two bytes of a four-byte transfer have already arrived.
+    let raw = |fields| Message::new(DATA, fields);
+    vec![
+        ("wrong ID", data(id ^ 1, 2, vec![1])),
+        ("gap", data(id, 3, vec![1])),
+        ("overlap", data(id, 1, vec![1])),
+        ("empty block", data(id, 2, vec![])),
+        ("beyond length", data(id, 2, vec![1; 3])),
+        ("missing ID", raw(vec![(1, Uint(2)), (2, Bytes(vec![1]))])),
+        (
+            "missing offset",
+            raw(vec![(0, Uint(id)), (2, Bytes(vec![1]))]),
+        ),
+        ("missing bytes", raw(vec![(0, Uint(id)), (1, Uint(2))])),
+        (
+            "ID type",
+            raw(vec![(0, Bool(false)), (1, Uint(2)), (2, Bytes(vec![1]))]),
+        ),
+        (
+            "offset type",
+            raw(vec![(0, Uint(id)), (1, Bool(true)), (2, Bytes(vec![1]))]),
+        ),
+        (
+            "payload type",
+            raw(vec![
+                (0, Uint(id)),
+                (1, Uint(2)),
+                (2, Value::Text("x".into())),
+            ]),
+        ),
+    ]
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn request(kind: u64) -> Message {
@@ -616,6 +756,49 @@ mod tests {
         assert!(Request::parse(&m).is_err());
         assert!(Request::parse(&request(99)).is_ok());
     }
+    #[test]
+    fn file_end_from_client_during_read_is_rejected() {
+        let read = Request::parse(&request(1)).unwrap();
+        let mut exchange = Exchange::new(&read).unwrap();
+        exchange.outgoing(&accepted(0, 3, 1)).unwrap();
+        exchange.outgoing(&data(0, 0, b"abc".to_vec())).unwrap();
+        let mut hash = Hash::new(1).unwrap();
+        hash.update(b"abc");
+        let wrong_direction = end(0, Status::Ok, 3, Some(hash.finish()));
+        assert_eq!(
+            exchange.incoming(&wrong_direction).unwrap_err().code,
+            crate::wire::Code::ProtocolViolation
+        );
+    }
+
+    #[test]
+    fn file_data_upload_fields_offsets_and_direction() {
+        let read = Request::parse(&request(1)).unwrap();
+        let mut exchange = Exchange::new(&read).unwrap();
+        exchange.outgoing(&accepted(0, 4, 1)).unwrap();
+        assert_eq!(
+            exchange.incoming(&data(0, 0, vec![7])).unwrap_err().code,
+            crate::wire::Code::ProtocolViolation
+        );
+
+        let id = u64::MAX;
+        let mut write = request(2);
+        write.body[0].1 = Value::Uint(id);
+        write.body.push((Value::Uint(5), Value::Uint(4)));
+        for (case, block) in invalid_second_data_blocks(id) {
+            let mut upload = Exchange::new(&read).unwrap();
+            upload.outgoing(&result(0, Status::NotFound, None)).unwrap();
+            upload.incoming(&write).unwrap();
+            upload.outgoing(&accepted(id, 4, 1)).unwrap();
+            upload.incoming(&data(id, 0, vec![0, 255])).unwrap();
+            assert_eq!(
+                upload.incoming(&block).unwrap_err().code,
+                crate::wire::Code::ProtocolViolation,
+                "{case}"
+            );
+        }
+    }
+
     #[test]
     fn maximum_frame_and_all_data_boundary_refusals() {
         let m = data(u64::MAX, MAX_SIZE - MAX_CHUNK as u64, vec![7; MAX_CHUNK]);
@@ -655,6 +838,56 @@ mod tests {
         assert!(verify_end(&end(8, Status::Ok, 3, None), 8, 3, 3, [0; 32]).is_err());
         assert_eq!(Status::from_value(u64::MAX), Status::Io);
     }
+    #[test]
+    fn file_received_fields_phase_and_direction() {
+        let read = Request::parse(&request(1)).unwrap();
+        let end = end(0, Status::Ok, 0, Some(Hash::new(1).unwrap().finish()));
+        for (case, message, expected) in file_received_cases(0) {
+            let mut exchange = Exchange::new(&read).unwrap();
+            exchange.outgoing(&accepted(0, 0, 1)).unwrap();
+            exchange.outgoing(&end).unwrap();
+            let received = exchange.incoming(&message);
+            if let Some(status) = expected {
+                received.unwrap();
+                assert_eq!(
+                    exchange.incoming(&message).unwrap_err().code,
+                    crate::wire::Code::ProtocolViolation,
+                    "{case}"
+                );
+                exchange.outgoing(&result(0, status, None)).unwrap();
+                assert_eq!(
+                    exchange.incoming(&message).unwrap_err().code,
+                    crate::wire::Code::ProtocolViolation,
+                    "{case}"
+                );
+            } else {
+                assert_eq!(
+                    received.unwrap_err().code,
+                    crate::wire::Code::ProtocolViolation,
+                    "{case}"
+                );
+            }
+        }
+        let mut write = request(2);
+        write.body.push((Value::Uint(5), Value::Uint(0)));
+        for request in [read, Request::parse(&write).unwrap()] {
+            let mut exchange = Exchange::new(&request).unwrap();
+            exchange.outgoing(&accepted(0, 0, 1)).unwrap();
+            let receipt = receipt(0, Status::Ok);
+            assert_eq!(
+                exchange.incoming(&receipt).unwrap_err().code,
+                crate::wire::Code::ProtocolViolation
+            );
+            if request.kind == 2 {
+                exchange.incoming(&end).unwrap();
+                assert_eq!(
+                    exchange.incoming(&receipt).unwrap_err().code,
+                    crate::wire::Code::ProtocolViolation
+                );
+            }
+        }
+    }
+
     #[test]
     fn concurrent_input_cannot_acknowledge_download_early_or_pipeline_requests() {
         let q = Request::parse(&request(1)).unwrap();

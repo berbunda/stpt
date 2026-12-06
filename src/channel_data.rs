@@ -158,6 +158,67 @@ pub(super) fn unpack(record: &[u8]) -> Result<Message, Failure> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn terminal_data_in_both_directions_at_frame_boundaries() {
+        use crate::terminal;
+        use wire::{Code, DEFAULT_MESSAGE_LIMIT as LIMIT, TERMINAL_DATA};
+
+        let pair = crate::files::tests::Pair::start().await;
+        let (mut client_send, mut client_recv) = pair.client.open_bi().await.unwrap();
+        let one = terminal::data(TERMINAL_DATA, &[0xff]);
+        wire::write_message(&mut client_send, &one, LIMIT)
+            .await
+            .unwrap();
+        let (mut server_send, mut server_recv) = pair.server.accept_bi().await.unwrap();
+
+        // A two-byte CBOR length for the byte string makes this envelope seven bytes.
+        let maximum = LIMIT as usize - 7;
+        for (send, recv, input) in [
+            (&mut client_send, &mut server_recv, true),
+            (&mut server_send, &mut client_recv, false),
+        ] {
+            if !input {
+                wire::write_message(send, &one, LIMIT).await.unwrap();
+            }
+            for size in [1, maximum - 1, maximum] {
+                let bytes: Vec<_> = (0..size).map(|i| 0xff - i as u8).collect();
+                if size > 1 {
+                    let message = terminal::data(TERMINAL_DATA, &bytes);
+                    assert_eq!(message.encode().len(), size + 7);
+                    wire::write_message(send, &message, LIMIT).await.unwrap();
+                }
+                let payload = wire::read_payload(recv, LIMIT).await.unwrap().unwrap();
+                let message = if input {
+                    unpack(&decode_record(&payload).unwrap()).unwrap()
+                } else {
+                    Message::decode(&payload).unwrap()
+                };
+                assert_eq!(message.kind, TERMINAL_DATA);
+                assert_eq!(terminal::data_of(&message).unwrap(), bytes);
+            }
+            for fields in [
+                vec![],
+                vec![(0, Value::Bytes(vec![]))],
+                vec![(0, Value::Text("x".into()))],
+            ] {
+                let invalid = Message::new(TERMINAL_DATA, fields);
+                wire::write_message(send, &invalid, LIMIT).await.unwrap();
+                let payload = wire::read_payload(recv, LIMIT).await.unwrap().unwrap();
+                let error = if input {
+                    decode_record(&payload).unwrap_err()
+                } else {
+                    terminal::data_of(&Message::decode(&payload).unwrap()).unwrap_err()
+                };
+                assert_eq!(error.code, Code::ProtocolViolation);
+            }
+            let oversized = terminal::data(TERMINAL_DATA, &vec![0; maximum + 1]).encode();
+            assert_eq!(oversized.len() as u64, LIMIT + 1);
+            send.write_all(&wire::frame(&oversized)).await.unwrap();
+            assert!(matches!(wire::read_payload(recv, LIMIT).await,
+                Err(StreamError::Failure(f)) if f.code == Code::LimitExceeded));
+        }
+    }
+
     #[test]
     fn channel_record_separates_bulk_bytes_and_checks_the_envelope() {
         let data = vec![0x81; crate::file_protocol::MAX_CHUNK];

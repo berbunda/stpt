@@ -119,13 +119,14 @@ impl AuthRequest {
                     .try_into()
                     .map_err(|_| Failure::violation("expected 37 bytes of authenticator data"))?,
             )
+        } else if message.field(4).is_some() {
+            return Err(Failure::violation("authenticator data requires FIDO2"));
         } else {
             None
         };
         let chain = match (method, message.field(5)) {
             (CERTIFICATE, Some(Value::Array(items)))
-                if (1..=crate::pki::MAX_CERTS).contains(&items.len())
-                    && message.field(4).is_none() =>
+                if (1..=crate::pki::MAX_CERTS).contains(&items.len()) =>
             {
                 let mut size = 0;
                 let mut certs = Vec::new();

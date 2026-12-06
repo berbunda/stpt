@@ -105,6 +105,14 @@ pub fn request_id(message: &Message) -> Result<u64, Failure> {
     })
 }
 
+/// Required unsigned status of a REQUEST_RESULT (§8.4), including unknown error codes.
+pub fn result_code(result: &Message) -> Result<u64, Failure> {
+    result
+        .field(1)
+        .and_then(Value::as_uint)
+        .ok_or_else(|| Failure::violation("REQUEST_RESULT without error code"))
+}
+
 /// REQUEST_RESULT for `id` with error code `code` (NO_ERROR: success) (§8.4).
 pub fn request_result(id: u64, code: Code) -> Message {
     Message::new(

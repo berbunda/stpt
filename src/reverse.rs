@@ -312,10 +312,38 @@ pub async fn listen(
         ch.outcome(&r);
     }
 }
+#[cfg(any(target_os = "linux", test))]
+mod mount_call;
 #[cfg(target_os = "linux")]
 pub(crate) mod mount_client;
 #[cfg(target_os = "linux")]
 pub mod mount_server;
+
+#[cfg(any(target_os = "linux", test))]
+const MOUNT_READY: u64 = 0x4018;
+
+#[cfg(any(target_os = "linux", test))]
+async fn start_mount(c: &mut Channel) -> R<u64> {
+    // APPROVED was consumed. Any bytes already queued before START are premature.
+    before_end(&mut c.rx, std::future::ready(Ok(()))).await?;
+    c.send(msg(START)).await?;
+    let ready = c.next(c.timers.progress).await?;
+    if ready.kind == RESULT && number(&ready, 0)? != 0 {
+        c.fin()?;
+        c.eof().await?;
+        c.abort = None;
+        return Err(local("Client refused mount setup"));
+    }
+    if ready.kind != MOUNT_READY {
+        return Err(invalid());
+    }
+    let kind = number(&ready, 0)?;
+    if kind > 1 {
+        return Err(invalid());
+    }
+    Ok(kind)
+}
+
 type Stage = (crate::file_storage::LocalPublication, std::fs::File);
 fn selection(path: &Path, action: Action) -> io::Result<(Selection, Option<Stage>)> {
     match action {
@@ -362,6 +390,37 @@ async fn choose(
     ui.write_u8(1).await.map_err(local)?;
     Ok((ui.read_u8().await.map_err(local)? == 1).then_some(selected))
 }
+pub(crate) fn parse_open(open: &Message, mount_enabled: bool) -> R<(SessionId, u64, Action)> {
+    let kind = number(open, 0)?;
+    if matches!(kind, 1 | 2 | crate::forwarding::RULE) {
+        return Err(invalid());
+    }
+    if kind != 3 {
+        return Err(Failure::new(Code::ChannelRejected, "unknown Channel"));
+    }
+    let target: [u8; 16] = bytes(open, 1)?.try_into().map_err(|_| invalid())?;
+    let attachment = number(open, 2)?;
+    let action = match number(open, 3)? {
+        1 if open.field(4).is_none() => Action::ReadFile,
+        2 => {
+            let n = number(open, 4)?;
+            if n > p::MAX_SIZE {
+                return Err(invalid());
+            }
+            Action::CreateFile(n)
+        }
+        3 if mount_enabled => {
+            if open.field(4).is_some() {
+                return Err(invalid());
+            }
+            Action::MountReadOnly
+        }
+        1 => return Err(invalid()),
+        _ => return Err(Failure::new(Code::ChannelRejected, "unsupported action")),
+    };
+    Ok((SessionId(target), attachment, action))
+}
+
 async fn client(
     c: &mut Channel,
     broker: &Pair,
@@ -371,35 +430,10 @@ async fn client(
 ) -> R<()> {
     let opening = tokio::time::Instant::now() + c.timers.open;
     let open = c.expect(wire::CHANNEL_OPEN, c.timers.open).await?;
-    let kind = number(&open, 0)?;
-    if matches!(kind, 1 | 2) {
-        return Err(invalid());
-    }
-    if kind != 3 {
-        return Err(Failure::new(Code::ChannelRejected, "unknown Channel"));
-    }
-    let target: [u8; 16] = bytes(&open, 1)?.try_into().map_err(|_| invalid())?;
-    let attachment = number(&open, 2)?;
-    let action = match number(&open, 3)? {
-        1 if open.field(4).is_none() => Action::ReadFile,
-        2 => {
-            let n = number(&open, 4)?;
-            if n > p::MAX_SIZE {
-                return Err(invalid());
-            }
-            Action::CreateFile(n)
-        }
-        3 if broker.mount && cfg!(target_os = "linux") => {
-            if open.field(4).is_some() {
-                return Err(invalid());
-            }
-            Action::MountReadOnly
-        }
-        1 => return Err(invalid()),
-        _ => return Err(Failure::new(Code::ChannelRejected, "unsupported action")),
-    };
+    let (target, attachment, action) =
+        parse_open(&open, broker.mount && cfg!(target_os = "linux"))?;
     let reject = || Failure::new(Code::ChannelRejected, "Client file request refused");
-    if SessionId(target) != session
+    if target != session
         || attachment != id
         || matches!(action,Action::CreateFile(n) if n>c.max_size)
     {
@@ -504,8 +538,13 @@ async fn client_data(
             }
             c.end(count, hash).await?;
             let m = c.expect(RESULT, c.timers.progress).await?;
-            number(&m, 0)?;
-            c.eof().await
+            let status = Status::from_value(number(&m, 0)?);
+            c.eof().await?;
+            c.abort = None;
+            if status != Status::Ok {
+                return Err(local(format!("Server file status {}", status.name())));
+            }
+            Ok(())
         }
         Action::CreateFile(length) => {
             let (mut dest, file) = stage.ok_or_else(invalid)?;

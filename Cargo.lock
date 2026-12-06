@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "stpt"
-version = "0.7.24-1"
+version = "0.7.24-44"
 dependencies = [
  "aws-lc-rs",
  "base64",

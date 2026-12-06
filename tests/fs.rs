@@ -1545,7 +1545,15 @@ mod server {
             Value::Uint(0),
             Value::Array(vec![Value::Text("wrong type".into())]),
         ]);
-        worker.send(&message(5, malformed));
+        let root = Value::Array(vec![Value::Uint(0), Value::Array(vec![])]);
+        worker.send(&Message::new(
+            wire::FILE_REQUEST,
+            vec![(0, Value::Uint(5)), (1, Value::Uint(99)), (2, root.clone())],
+        ));
+        assert_eq!(worker.recv(), p::result(5, p::Status::Unsupported, None));
+        worker.send(&message(6, root));
+        assert_eq!(p::status(&worker.recv()).unwrap(), p::Status::Ok);
+        worker.send(&message(7, malformed));
         let failure = worker.recv();
         assert_eq!(failure.kind, 0);
         assert_eq!(

@@ -292,18 +292,46 @@ async fn login_to_offer(
             ),
         });
     }
-    if let Some(pair) = connection.consent.as_mut() {
-        pair.mount = crate::hello::mount(&hello.capabilities);
-    }
-    if crate::hello::reverse_limit(&hello.capabilities).is_some() {
+    if select_client_access(&mut connection.consent, &hello.capabilities) {
         connection
             .connection
             .set_max_concurrent_bi_streams(1u32.into());
-    } else {
-        connection.consent = None;
     }
     tracing::info!(%account, key = %key.public_key().fingerprint(), "Connection authenticated");
     Ok(connection)
+}
+
+pub(crate) fn select_client_access(
+    pair: &mut Option<crate::consent::Pair>,
+    caps: &crate::hello::Capabilities,
+) -> bool {
+    if crate::hello::reverse_limit(caps).is_none() {
+        *pair = None;
+        return false;
+    }
+    if let Some(pair) = pair {
+        pair.mount = crate::hello::mount(caps);
+    }
+    true
+}
+
+#[cfg(test)]
+#[test]
+fn channel_open_client_access_requires_selected_profiles() {
+    for access in [false, true] {
+        for mount in [false, true] {
+            let mut caps = Vec::new();
+            if access {
+                caps.push((2, crate::files::parameters(1)));
+            }
+            if mount {
+                caps.push((3, crate::cbor::Value::Uint(1)));
+            }
+            let mut pair = Some(crate::consent::Pair::new(0).unwrap());
+            assert_eq!(select_client_access(&mut pair, &caps), access);
+            assert_eq!(pair.map(|p| p.mount), access.then_some(mount));
+        }
+    }
 }
 
 /// What a Client command does once the Connection is Authenticated.
@@ -327,6 +355,29 @@ enum Action {
         session: String,
         attachment: Option<u64>,
     },
+}
+
+pub(crate) async fn finish_file_operation(
+    channel: crate::files::Channel,
+    result: Result<(), Error>,
+) -> Result<ExitCode, Error> {
+    // A remote error is also a final FILE_RESULT; check for a duplicate during channel close.
+    if matches!(
+        &result,
+        Ok(()) | Err(Error::Files(crate::file_client::Error::Remote(_)))
+    ) && let Err(error) = channel.close().await
+    {
+        match error {
+            StreamError::Failure(f) => {
+                return Err(Error::Files(crate::file_client::Error::Protocol(f)));
+            }
+            _ => tracing::debug!(
+                ?error,
+                "file operation completed before Channel teardown failed"
+            ),
+        }
+    }
+    result.map(|()| ExitCode::SUCCESS)
 }
 
 async fn perform(
@@ -377,20 +428,7 @@ async fn perform(
                 _=tokio::signal::ctrl_c()=>Err(Error::Interrupted),
                 ()=follow_network(connection.endpoint.clone(),connection.connection.remote_address())=>unreachable!(),
             };
-            if result.is_ok()
-                && let Err(error) = channel.close().await
-            {
-                match error {
-                    StreamError::Failure(f) => {
-                        return Err(Error::Files(crate::file_client::Error::Protocol(f)));
-                    }
-                    _ => tracing::debug!(
-                        ?error,
-                        "file operation completed before Channel teardown failed"
-                    ),
-                }
-            }
-            result.map(|()| ExitCode::SUCCESS)
+            finish_file_operation(channel, result).await
         }
         Action::Terminal(open, pty) => terminal(connection, open, pty, login)
             .await
@@ -914,7 +952,9 @@ impl Connection {
             return Err(self.failed(error).await);
         }
         let attached = match wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT).await {
-            Ok(Some(message)) => Attached::from_message(&message).map_err(StreamError::from),
+            Ok(Some(message)) => {
+                Attached::from_open_reply(&message, open).map_err(StreamError::from)
+            }
             Ok(None) => {
                 Err(Failure::violation("terminal Channel ended before TERMINAL_ATTACHED").into())
             }
@@ -979,7 +1019,7 @@ impl Connection {
             State::Authenticated,
         )
         .await?;
-        if result.field(0).and_then(Value::as_uint) != Some(id) {
+        if control::request_id(&result)? != id {
             return Err(Failure::violation("REQUEST_RESULT for an unknown request ID").into());
         }
         Ok(result)
@@ -988,12 +1028,10 @@ impl Connection {
     /// The error code of a REQUEST_RESULT, `None` for success; a result without a
     /// code closes the Connection.
     pub async fn failed_result(&self, result: &Message) -> Result<Option<u64>, Error> {
-        match result.field(1).and_then(Value::as_uint) {
-            Some(0) => Ok(None),
-            Some(code) => Ok(Some(code)),
-            None => Err(self
-                .failed(Failure::violation("REQUEST_RESULT without error code").into())
-                .await),
+        match control::result_code(result) {
+            Ok(0) => Ok(None),
+            Ok(code) => Ok(Some(code)),
+            Err(failure) => Err(self.failed(failure.into()).await),
         }
     }
 }
@@ -1751,6 +1789,25 @@ async fn receive_output(
     modes: &mut Modes,
     offset: &mut u64,
 ) -> Result<Exit, Received> {
+    receive_output_to(
+        recv,
+        pty,
+        modes,
+        offset,
+        console::write_out,
+        console::write_err,
+    )
+    .await
+}
+
+async fn receive_output_to(
+    recv: &mut quinn::RecvStream,
+    pty: bool,
+    modes: &mut Modes,
+    offset: &mut u64,
+    mut stdout: impl FnMut(&[u8]) -> std::io::Result<()>,
+    mut stderr: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<Exit, Received> {
     let local = |e| Received::Local(Error::Terminal(e));
     loop {
         let Some(message) = wire::read_message(recv, DEFAULT_MESSAGE_LIMIT).await? else {
@@ -1762,12 +1819,12 @@ async fn receive_output(
                 if pty {
                     modes.feed(data);
                 }
-                console::write_out(data).map_err(local)?;
+                stdout(data).map_err(local)?;
                 *offset += data.len() as u64;
             }
             TERMINAL_STDERR if !pty => {
                 let data = terminal::data_of(&message)?;
-                console::write_err(data).map_err(local)?;
+                stderr(data).map_err(local)?;
                 *offset += data.len() as u64;
             }
             TERMINAL_EXIT => return Ok(Exit::from_message(&message)?),
@@ -1936,6 +1993,113 @@ mod tests {
     use crate::identity::{PublicKey, ServerKey};
     use std::cell::Cell;
     use std::path::{Path, PathBuf};
+
+    #[tokio::test]
+    async fn session_detach_and_terminate_from_server_are_rejected() {
+        let pair = crate::files::tests::Pair::start().await;
+        let id = crate::terminal::SessionId([4; 16]);
+        for request in [
+            crate::listing::terminate_request(1, id, true),
+            crate::listing::detach_request(2, id, Some(1)),
+        ] {
+            let (mut send, mut recv) = pair.client.open_bi().await.unwrap();
+            wire::write_message(&mut send, &request, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap();
+            let (mut tx, mut rx) = pair.server.accept_bi().await.unwrap();
+            assert_eq!(
+                wire::read_message(&mut rx, DEFAULT_MESSAGE_LIMIT)
+                    .await
+                    .unwrap(),
+                Some(request.clone())
+            );
+            wire::write_message(&mut tx, &request, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap();
+            let result = reply(
+                &mut recv,
+                REQUEST_TIMEOUT,
+                "REQUEST_RESULT",
+                State::Authenticated,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(StreamError::Failure(f)) if f.code == Code::ProtocolViolation)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_output_routes_stderr_and_rejects_unexpected_messages() {
+        use crate::cbor::Value;
+        let bytes = [0, 0xff, 0x80];
+        let valid = terminal::data(TERMINAL_STDERR, &bytes);
+        let resize = terminal::Size {
+            columns: 132,
+            rows: 40,
+            width: 0,
+            height: 0,
+        }
+        .resize_message();
+        let pair = crate::files::tests::Pair::start().await;
+        for (pty, message, accepted) in [
+            (false, valid.clone(), true),
+            (true, valid, false),
+            (true, resize.clone(), false),
+            (false, resize, false),
+            (true, terminal::signal(1), false),
+            (false, terminal::signal(1), false),
+            (true, terminal::eof(), false),
+            (false, terminal::eof(), false),
+            (false, Message::new(wire::FILES_READY, vec![]), false),
+            (true, Message::new(wire::FILES_READY, vec![]), false),
+            (
+                false,
+                Message::new(TERMINAL_STDERR, vec![(0, Value::Bytes(vec![]))]),
+                false,
+            ),
+            (
+                false,
+                Message::new(TERMINAL_STDERR, vec![(0, Value::Text("x".into()))]),
+                false,
+            ),
+        ] {
+            let (mut input, mut recv) = pair.client.open_bi().await.unwrap();
+            input.finish().unwrap();
+            let (mut send, _) = pair.server.accept_bi().await.unwrap();
+            for frame in [message, Exit::Code(0).to_message()] {
+                wire::write_message(&mut send, &frame, DEFAULT_MESSAGE_LIMIT)
+                    .await
+                    .unwrap();
+            }
+            send.finish().unwrap();
+            let mut err = Vec::new();
+            let mut offset = 17;
+            let result = receive_output_to(
+                &mut recv,
+                pty,
+                &mut Modes::new(),
+                &mut offset,
+                |_| panic!("unexpected stdout"),
+                |data| {
+                    err.extend_from_slice(data);
+                    Ok(())
+                },
+            )
+            .await;
+            if accepted {
+                assert!(matches!(result, Ok(Exit::Code(0))));
+                assert_eq!(err, bytes);
+                assert_eq!(offset, 20);
+            } else {
+                assert!(
+                    matches!(result, Err(Received::Stream(StreamError::Failure(f))) if f.code == Code::ProtocolViolation)
+                );
+                assert!(err.is_empty());
+                assert_eq!(offset, 17);
+            }
+        }
+    }
 
     struct Server {
         endpoint: quinn::Endpoint,
@@ -2212,6 +2376,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_result_correlation_and_fields() {
+        use Value::{Bool, Text, Uint};
+        // Every connection gets an operation error, then a successful empty page,
+        // followed by a malformed or mismatched reply to request 3.
+        for fields in [
+            vec![(0, Uint(4)), (1, Uint(0))],
+            vec![(0, Uint(1)), (1, Uint(0))],
+            vec![(1, Uint(0))],
+            vec![(0, Uint(3))],
+            vec![(0, Text("3".into())), (1, Uint(0))],
+            vec![(0, Uint(3)), (1, Bool(false))],
+            vec![
+                (0, Uint(3)),
+                (1, Uint(0)),
+                (2, Value::Array(vec![Value::Null])),
+            ],
+        ] {
+            let key = ServerKey::generate();
+            let endpoint = quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap();
+            let server = Server {
+                endpoint: endpoint.clone(),
+                key: key.public_key(),
+            };
+            let task = tokio::spawn(async move {
+                let peer = quic::accept(endpoint.accept().await.unwrap())
+                    .await
+                    .unwrap();
+                let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+                let read = async |rx: &mut quinn::RecvStream| {
+                    wire::read_message(rx, DEFAULT_MESSAGE_LIMIT)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                };
+                let offer = ClientHello::from_message(&read(&mut recv).await).unwrap();
+                wire::write_message(
+                    &mut send,
+                    &ServerHello::answer(&offer).unwrap().to_message(),
+                    DEFAULT_MESSAGE_LIMIT,
+                )
+                .await
+                .unwrap();
+                assert_eq!(read(&mut recv).await.kind, wire::AUTH_REQUEST);
+                wire::write_message(
+                    &mut send,
+                    &auth::result_message(true),
+                    DEFAULT_MESSAGE_LIMIT,
+                )
+                .await
+                .unwrap();
+                for (id, result) in [
+                    (1, control::request_result(1, Code::SessionNotFound)),
+                    (2, listing::list_result(2, vec![], false)),
+                    (3, Message::new(wire::REQUEST_RESULT, fields)),
+                ] {
+                    assert_eq!(read(&mut recv).await, listing::list_request(id, None, None));
+                    wire::write_message(&mut send, &result, DEFAULT_MESSAGE_LIMIT)
+                        .await
+                        .unwrap();
+                }
+                assert!(
+                    matches!(peer.closed().await, quinn::ConnectionError::ApplicationClosed(c) if c.error_code == Code::ProtocolViolation.varint())
+                );
+            });
+            let path = store_path(&format!("result-{}", server.addr().port()));
+            let mut store = TrustStore::load(path.clone()).unwrap();
+            let mut client = connect(
+                &server.remote(Some(server.key.fingerprint())),
+                server.addr(),
+                &mut store,
+                never_asked,
+            )
+            .await
+            .unwrap();
+            client.hello(Duration::from_secs(3)).await.unwrap();
+            assert!(
+                client
+                    .authenticate(
+                        "alice",
+                        &LoginKey::Software(UserKey::generate()),
+                        Duration::from_secs(3)
+                    )
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                matches!(crate::commands::list_all(&mut client).await, Err(Error::Request("sessions", code)) if code == Code::SessionNotFound as u64)
+            );
+            assert!(
+                crate::commands::list_all(&mut client)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                matches!(crate::commands::list_all(&mut client).await, Err(Error::Protocol(f)) if f.code == Code::ProtocolViolation)
+            );
+            task.await.unwrap();
+            std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn hello_succeeds() {
         let (result, closed) =
             hello_against(|offer| answer_frame(&ServerHello::answer(offer).unwrap())).await;
@@ -2298,6 +2565,11 @@ mod tests {
             answer.version = offer.versions[1];
             answer_frame(&answer)
         };
+        let files_ready = |_: &ClientHello| {
+            Reply::Bytes(wire::frame(
+                &Message::new(wire::FILES_READY, vec![]).encode(),
+            ))
+        };
         let garbage = |_: &ClientHello| Reply::Bytes(wire::frame(&[0xf9, 0x3c, 0x00]));
         let client_hello =
             |offer: &ClientHello| Reply::Bytes(wire::frame(&offer.to_message().encode()));
@@ -2305,11 +2577,97 @@ mod tests {
             hello_against(not_offered).await,
             hello_against(grease).await,
             hello_against(garbage).await,
+            hello_against(files_ready).await,
             hello_against(client_hello).await,
         ] {
             assert_eq!(protocol_code(result), wire::Code::ProtocolViolation);
             assert_eq!(closed, violation);
         }
+    }
+
+    #[tokio::test]
+    async fn server_hello_fields_and_methods() {
+        use crate::cbor::Value::{Array, Bool, Map, Nint, Null, Text, Uint};
+        let version = Uint(crate::hello::WIRE_VERSION);
+        let methods = Array(vec![Uint(AUTH_PUBLICKEY_ED25519)]);
+        for fields in [
+            vec![(3, methods.clone())],
+            vec![(0, version.clone())],
+            vec![(0, Array(vec![version.clone()])), (3, methods.clone())],
+            vec![(0, version.clone()), (3, Uint(1))],
+            vec![(0, version.clone()), (3, Array(vec![]))],
+            vec![
+                (0, version.clone()),
+                (3, Array(vec![Uint(1), Text("2".into())])),
+            ],
+            vec![(0, version.clone()), (3, Array(vec![Uint(auth::FIDO2)]))],
+            vec![(0, version.clone()), (1, Null), (3, methods.clone())],
+            vec![
+                (0, version.clone()),
+                (1, Map(vec![(Nint(0), Null)])),
+                (3, methods.clone()),
+            ],
+            vec![(0, version.clone()), (2, Bool(true)), (3, methods.clone())],
+            vec![
+                (0, version.clone()),
+                (2, Map(vec![(Text("0".into()), Null)])),
+                (3, methods.clone()),
+            ],
+            vec![
+                (0, version.clone()),
+                (2, Map(vec![(Uint(0), Null)])),
+                (3, methods.clone()),
+            ],
+            vec![
+                (0, version),
+                (2, Map(vec![(Uint(0), Uint(DEFAULT_MESSAGE_LIMIT - 1))])),
+                (3, methods),
+            ],
+        ] {
+            let frame = wire::frame(&Message::new(wire::SERVER_HELLO, fields.clone()).encode());
+            let (result, closed) = hello_against(move |_| Reply::Bytes(frame)).await;
+            assert_eq!(protocol_code(result), Code::ProtocolViolation, "{fields:?}");
+            assert_eq!(closed, Some(Code::ProtocolViolation));
+        }
+        for methods in [vec![1], vec![99, auth::FIDO2, auth::CERTIFICATE, 1]] {
+            let expected = methods.clone();
+            let (result, closed) = hello_against(move |offer| {
+                let mut answer = ServerHello::answer(offer).unwrap();
+                answer.auth_methods = methods;
+                answer_frame(&answer)
+            })
+            .await;
+            assert_eq!(result.unwrap().auth_methods, expected);
+            assert_eq!(closed, Some(Code::NoError));
+        }
+    }
+
+    #[tokio::test]
+    async fn server_hello_rejects_unoffered_and_grease_capabilities() {
+        for grease in [false, true] {
+            let (result, closed) = hello_against(move |offer| {
+                let mut answer = ServerHello::answer(offer).unwrap();
+                // The default Client offers only a GREASE capability.
+                answer.capabilities = if grease {
+                    offer.capabilities.clone()
+                } else {
+                    vec![(crate::files::CAPABILITY, crate::files::parameters(1))]
+                };
+                answer_frame(&answer)
+            })
+            .await;
+            assert_eq!(protocol_code(result), Code::ProtocolViolation);
+            assert_eq!(closed, Some(Code::ProtocolViolation));
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_server_hello_during_authentication() {
+        let reply = || answer_frame(&ServerHello::answer(&ClientHello::ours()).unwrap());
+        let result = authenticate_against(reply).await;
+        assert!(
+            matches!(result, Err(Error::Protocol(failure)) if failure.code == Code::ProtocolViolation)
+        );
     }
 
     #[tokio::test]
@@ -2401,6 +2759,42 @@ mod tests {
 
     fn result_frame(success: bool) -> Reply {
         Reply::Bytes(wire::frame(&auth::result_message(success).encode()))
+    }
+
+    #[tokio::test]
+    async fn auth_result_fields_over_quic() {
+        use crate::cbor::Value;
+        // An unknown key with a boolean value must never decide authentication.
+        for success in [false, true] {
+            let reply = move || {
+                let mut m = auth::result_message(success);
+                m.body.push((Value::Nint(0), Value::Bool(!success)));
+                m.body
+                    .push((Value::Uint(99), Value::Array(vec![Value::Null])));
+                Reply::Bytes(wire::frame(&m.encode()))
+            };
+            assert_eq!(authenticate_against(reply).await.unwrap(), success);
+        }
+        for field in [
+            None,
+            Some(Value::Uint(0)),
+            Some(Value::Uint(1)),
+            Some(Value::Nint(0)),
+            Some(Value::Bytes(vec![1])),
+            Some(Value::Text("true".into())),
+            Some(Value::Array(vec![Value::Bool(true)])),
+            Some(Value::Map(vec![])),
+            Some(Value::Null),
+        ] {
+            let reply = move || {
+                let mut fields = vec![(99, Value::Bool(true))];
+                fields.extend(field.map(|value| (0, value)));
+                let message = wire::Message::new(wire::AUTH_RESULT, fields);
+                Reply::Bytes(wire::frame(&message.encode()))
+            };
+            assert!(matches!(authenticate_against(reply).await,
+                Err(Error::Protocol(failure)) if failure.code == wire::Code::ProtocolViolation));
+        }
     }
 
     #[tokio::test]

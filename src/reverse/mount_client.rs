@@ -10,11 +10,10 @@ use std::{
     },
 };
 
-pub(super) const MOUNT_READY: u64 = 0x4018;
-pub(super) const CALL: u64 = 0x4019;
-pub(super) const REPLY: u64 = 0x401a;
+#[cfg(test)]
+use super::mount_call::CALL;
+use super::mount_call::{Components, Op, REPLY, parse};
 type FsResult<T> = Result<T, Status>;
-type Components = Vec<Vec<u8>>;
 
 pub(crate) fn supported() -> bool {
     use std::sync::OnceLock;
@@ -65,16 +64,6 @@ fn status(e: io::Error) -> Status {
         _ => Status::Io,
     }
 }
-fn components(m: &Message) -> R<Components> {
-    let items = m.field(1).and_then(Value::as_array).ok_or_else(invalid)?;
-    items
-        .iter()
-        .map(|v| match v {
-            Value::Bytes(b) if p::valid_entry_name(v, 0) => Ok(b.clone()),
-            _ => Err(invalid()),
-        })
-        .collect()
-}
 fn same(root: &File, path: &[Vec<u8>], obj: &File) -> FsResult<()> {
     let a = resolve(root, path, libc::O_PATH)
         .and_then(|f| f.metadata())
@@ -107,44 +96,6 @@ fn metadata(f: &File) -> FsResult<Value> {
         fields.push((Value::Uint(1), Value::Uint(m.len())))
     }
     Ok(Value::Map(fields))
-}
-enum Op {
-    Stat(Components),
-    List(Components),
-    Open(Components),
-    Read(u64, u64, usize),
-    Close(u64),
-    Unknown,
-}
-fn parse(m: &Message) -> R<Op> {
-    if m.kind != CALL {
-        return Err(invalid());
-    }
-    let k = number(m, 0)?;
-    let required: &[u64] = match k {
-        1..=3 => &[1],
-        4 => &[2, 3, 4],
-        5 => &[2],
-        _ => return Ok(Op::Unknown),
-    };
-    if (1..=4).any(|i| required.contains(&i) != m.field(i).is_some()) {
-        return Err(invalid());
-    }
-    Ok(match k {
-        1 => Op::Stat(components(m)?),
-        2 => Op::List(components(m)?),
-        3 => Op::Open(components(m)?),
-        4 => {
-            let offset = number(m, 3)?;
-            let n = number(m, 4)?;
-            if offset > p::MAX_SIZE || !(1..=p::MAX_CHUNK as u64).contains(&n) {
-                return Err(invalid());
-            }
-            Op::Read(number(m, 2)?, offset, n as usize)
-        }
-        5 => Op::Close(number(m, 2)?),
-        _ => unreachable!(),
-    })
 }
 struct Tree {
     root: File,
@@ -379,6 +330,26 @@ mod tests {
             next: 0,
         };
         let handle = |v: Option<(u64, Value)>| v.unwrap().1.as_uint().unwrap();
+        assert_eq!(
+            t.call(parse(&nmsg(CALL, u64::MAX)).unwrap(), 65535),
+            Err(Status::Unsupported)
+        );
+        let file_path = Value::Array(vec![Value::Bytes(b"file".to_vec())]);
+        let stat = Message::new(CALL, vec![(0, Value::Uint(1)), (1, file_path.clone())]);
+        let (key, meta) = t.call(parse(&stat).unwrap(), 65535).unwrap().unwrap();
+        assert_eq!(key, 1);
+        assert_eq!(p::validate_metadata(&meta, 0).unwrap().size, Some(8));
+        let list = Message::new(CALL, vec![(0, Value::Uint(2)), (1, Value::Array(vec![]))]);
+        assert_eq!(
+            t.call(parse(&list).unwrap(), 65535).unwrap(),
+            Some((
+                2,
+                Value::Array(vec![Value::Array(vec![
+                    Value::Bytes(b"file".to_vec()),
+                    meta
+                ])])
+            ))
+        );
         let h = handle(t.call(Op::Open(path("file")), 65535).unwrap());
         assert_eq!(
             t.call(Op::Read(h, 1, 3), 65535).unwrap(),

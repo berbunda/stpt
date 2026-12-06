@@ -181,7 +181,8 @@ async fn history_scenarios(h: Arc<crate::history::Service>, cli: Option<std::ffi
                     &owner,
                     #[cfg(windows)]
                     &crate::windows_security::current_sid_text().unwrap(),
-                    key,crate::cbor::Value::Bytes(vec![]),
+                    key,
+                    crate::cbor::Value::Bytes(vec![]),
                     &Open {
                         command: Some(Command::Line(cmd)),
                         ..Default::default()
@@ -207,13 +208,63 @@ async fn history_scenarios(h: Arc<crate::history::Service>, cli: Option<std::ffi
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let sid = session.id;
-    let read = history_read(&mut alice, sid, 0).await;
-    assert_eq!(
-        history::decode(&read, 0).unwrap().unwrap(),
-        (vec![(1, "final\nline\u{1b}")], false),
-        "{:?}",
-        session.state()
-    );
+    for after in [None, Some(0), Some(1), Some(u64::MAX)] {
+        let mut fields = vec![
+            (0, Value::Uint(11)),
+            (1, Value::Bytes(sid.0.to_vec())),
+            (99, Value::Bool(true)),
+        ];
+        if let Some(after) = after {
+            fields.push((2, Value::Uint(after)));
+        }
+        let request = Message::new(wire::SESSION_HISTORY, fields);
+        wire::write_message(&mut alice.0, &request, DEFAULT_MESSAGE_LIMIT)
+            .await
+            .unwrap();
+        let read = wire::read_message(&mut alice.1, DEFAULT_MESSAGE_LIMIT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.kind, wire::REQUEST_RESULT);
+        assert_eq!(read.field(0), Some(&Value::Uint(11)));
+        let cursor = after.unwrap_or(0);
+        let expected = if cursor == 0 {
+            vec![(1, "final\nline\u{1b}")]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            history::decode(&read, cursor).unwrap().unwrap(),
+            (expected, false)
+        );
+    }
+    let valid_session = Value::Bytes(sid.0.to_vec());
+    for (session, cursor) in [
+        (None, None),
+        (Some(Value::Uint(1)), None),
+        (Some(Value::Bytes(vec![0; 15])), None),
+        (Some(Value::Bytes(vec![0; 17])), None),
+        (Some(valid_session.clone()), Some(Value::Nint(0))),
+        (Some(valid_session), Some(Value::Bytes(vec![1]))),
+    ] {
+        let peer = p.again().await;
+        let (mut send, _recv) = history_login(&peer).await;
+        let mut fields = vec![(0, Value::Uint(1))];
+        if let Some(id) = session {
+            fields.push((1, id));
+        }
+        if let Some(after) = cursor {
+            fields.push((2, after));
+        }
+        wire::write_message(
+            &mut send,
+            &Message::new(wire::SESSION_HISTORY, fields),
+            DEFAULT_MESSAGE_LIMIT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(peer.closed_with().await, Some(Code::ProtocolViolation));
+    }
     if let Some(cli) = cli {
         let dir = p.keys_dir.as_ref().unwrap();
         let key_path = dir.join("fixture-key.pem");

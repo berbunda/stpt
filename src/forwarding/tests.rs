@@ -66,6 +66,62 @@ binds=[{network="::1/128"}]
     assert!(toml::from_str::<Config>("[accounts.x]\nlocla=true").is_err());
 }
 #[test]
+fn forward_connected_status_and_socket_fields() {
+    use crate::wire::Code;
+    use Value::{Array, Bool, Bytes, Text, Uint};
+    for endpoint in ["127.0.0.1:1", "[::1]:65535"] {
+        let endpoint = endpoint.parse().unwrap();
+        let mut reply = Status::Ok.reply(CONNECTED, Some(endpoint));
+        reply.body.push((Uint(99), Bool(true)));
+        assert_eq!(
+            outcome(&reply, CONNECTED, true).unwrap(),
+            (Status::Ok, Some(endpoint))
+        );
+    }
+    let bound = socket_value("127.0.0.1:4321".parse().unwrap());
+    for (status, expected) in [(1, Status::Denied), (u64::MAX, Status::Failed)] {
+        let mut reply = Message::new(CONNECTED, vec![(0, Uint(status))]);
+        assert_eq!(outcome(&reply, CONNECTED, true).unwrap(), (expected, None));
+        reply.body.push((Uint(1), bound.clone()));
+        assert_eq!(
+            outcome(&reply, CONNECTED, true).unwrap_err().code,
+            Code::ProtocolViolation
+        );
+    }
+    for fields in [
+        vec![(1, bound.clone())],
+        vec![(0, Bool(false)), (1, bound)],
+        vec![(0, Uint(0))],
+    ] {
+        assert_eq!(
+            outcome(&Message::new(CONNECTED, fields), CONNECTED, true)
+                .unwrap_err()
+                .code,
+            Code::ProtocolViolation
+        );
+    }
+    for malformed in [
+        Bool(true),
+        Array(vec![]),
+        Array(vec![Text("1".into()), Bytes(vec![127, 0, 0, 1]), Uint(80)]),
+        Array(vec![Uint(1), Text("127.0.0.1".into()), Uint(80)]),
+        Array(vec![Uint(1), Bytes(vec![127; 3]), Uint(80)]),
+        Array(vec![Uint(2), Bytes(vec![0; 15]), Uint(80)]),
+        Array(vec![Uint(3), Text("localhost".into()), Uint(80)]),
+        Array(vec![Uint(1), Bytes(vec![127, 0, 0, 1]), Text("80".into())]),
+        Array(vec![Uint(1), Bytes(vec![127, 0, 0, 1]), Uint(65536)]),
+        socket_value("127.0.0.1:0".parse().unwrap()),
+        socket_value("0.0.0.0:80".parse().unwrap()),
+    ] {
+        let reply = Message::new(CONNECTED, vec![(0, Uint(0)), (1, malformed)]);
+        assert_eq!(
+            outcome(&reply, CONNECTED, true).unwrap_err().code,
+            Code::ProtocolViolation
+        );
+    }
+}
+
+#[test]
 fn reply_validation_and_network_edges() {
     assert!(outcome(&Status::Denied.reply(CONNECTED, None), CONNECTED, true).is_ok());
     assert!(outcome(&Status::Ok.reply(CONNECTED, None), CONNECTED, true).is_err());

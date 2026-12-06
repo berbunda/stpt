@@ -136,7 +136,7 @@ pub fn split(action: FsAction) -> (Remote, Operation) {
         },
     )
 }
-fn remote_path(path: &OsStr) -> Result<Value, Error> {
+pub(crate) fn remote_path(path: &OsStr) -> Result<Value, Error> {
     #[cfg(unix)]
     let bytes = {
         use std::os::unix::ffi::OsStrExt;
@@ -207,7 +207,7 @@ async fn receive(ch: &mut Channel, deadline: Duration) -> Result<Message, Error>
         .map_err(|_| Error::Timeout)??
         .ok_or_else(|| Error::Stream(StreamError::Reset(Code::NoError.varint())))
 }
-fn final_result(m: &Message, kind: u64) -> Result<(), Error> {
+pub(crate) fn final_result(m: &Message, kind: u64) -> Result<(), Error> {
     if m.kind != p::RESULT {
         return Err(Failure::violation("expected FILE_RESULT").into());
     }
@@ -257,6 +257,20 @@ pub async fn run(
     }
     result
 }
+fn open_checkpoint(op: &Operation, dir: &Path, path_value: &Value) -> Result<Checkpoint, Error> {
+    let absolute = std::path::absolute(op.local.as_ref().unwrap())?;
+    let binding = Value::Array(vec![
+        Value::Bytes(op.server_identity.clone()),
+        Value::Text(op.account.clone()),
+        path_value.clone(),
+        Value::Uint(op.kind),
+        Value::Uint(op.hash),
+        Value::Bool(op.replace),
+        crate::file_checkpoint::local_path(&absolute),
+    ]);
+    Checkpoint::open(dir, binding)
+}
+
 async fn perform(
     ch: &mut Channel,
     op: Operation,
@@ -299,18 +313,7 @@ async fn perform(
         fields.push((6, Value::Uint(op.hash)));
     }
     let mut checkpoint = if let Some(dir) = &op.resume_state {
-        let local = op.local.as_ref().unwrap();
-        let absolute = std::path::absolute(local)?;
-        let binding = Value::Array(vec![
-            Value::Bytes(op.server_identity.clone()),
-            Value::Text(op.account.clone()),
-            remote_path(&op.path)?,
-            Value::Uint(op.kind),
-            Value::Uint(op.hash),
-            Value::Bool(op.replace),
-            crate::file_checkpoint::local_path(&absolute),
-        ]);
-        Some(Checkpoint::open(dir, binding)?)
+        Some(open_checkpoint(&op, dir, &path_value)?)
     } else {
         None
     };
@@ -387,14 +390,22 @@ async fn perform(
         if p::uint(&first, 2)? != op.hash || (op.kind == 2 && accepted != length) {
             return Err(Failure::violation("invalid transfer acceptance").into());
         }
-        if accepted > op.max_size {
-            return Err(Error::Limit);
-        }
         let resume_requested = checkpoint
             .as_ref()
             .is_some_and(|state| op.kind == 2 || state.offset > 0);
         if resume_requested != first.field(3).is_some() {
             return Err(Failure::violation("missing or unexpected resume acceptance").into());
+        }
+        if let Some(state) = checkpoint.as_ref()
+            && op.kind == 1
+            && resume_requested
+            && (accepted != state.length
+                || first.field(3) != Some(&Value::Array(vec![Value::Uint(state.offset)])))
+        {
+            return Err(Failure::violation("inconsistent download resume acceptance").into());
+        }
+        if accepted > op.max_size {
+            return Err(Error::Limit);
         }
         let result = if op.kind == 2 {
             let mut file = source.unwrap();
@@ -458,16 +469,6 @@ async fn perform(
                     0,
                 )
             };
-            if resume_requested {
-                let state = checkpoint.as_ref().unwrap();
-                if accepted != state.length
-                    || first.field(3) != Some(&Value::Array(vec![Value::Uint(offset)]))
-                {
-                    return Err(
-                        Failure::violation("inconsistent download resume acceptance").into(),
-                    );
-                }
-            }
             if let Some(state) = checkpoint.as_mut() {
                 state.keep = false;
                 state.length = accepted;
@@ -1318,6 +1319,611 @@ mod tests {
             assert!(remote_path(&OsString::from_wide(&[67, 58, 92, 0xd800])).is_err());
         }
     }
+    #[tokio::test]
+    async fn file_received_from_server_after_download_end_closes_connection() {
+        let dir = directory("reversed-receipt");
+        let target = dir.join("target");
+        let pair = Pair::start().await;
+        let server = pair.server.clone();
+        let peer = tokio::spawn(async move {
+            let (mut send, mut recv, request) = mock_open(&server).await;
+            assert_eq!(p::Request::parse(&request).unwrap().kind, 1);
+            let digest = p::Hash::new(1).unwrap().finish();
+            for message in [p::accepted(0, 0, 1), p::end(0, Status::Ok, 0, Some(digest))] {
+                wire::write_message(&mut send, &message, 65535)
+                    .await
+                    .unwrap();
+            }
+            let receipt = wire::read_message(&mut recv, 65535).await.unwrap().unwrap();
+            assert_eq!(receipt.kind, p::RECEIVED);
+            assert_eq!(p::status(&receipt).unwrap(), Status::Ok);
+            p::id(&receipt, 0).unwrap();
+            wire::write_message(&mut send, &receipt, 65535)
+                .await
+                .unwrap();
+            assert!(
+                matches!(server.closed().await, quinn::ConnectionError::ApplicationClosed(c)
+                if c.error_code == Code::ProtocolViolation.varint())
+            );
+        });
+        let deadline = Duration::from_secs(3);
+        let budget = Budget::new(1);
+        let mut channel = Channel::open(&pair.client, 65535, &budget, deadline)
+            .await
+            .unwrap();
+        let mut op = resume_operation(1, target.clone(), dir.join("unused"));
+        op.resume_state = None;
+        let result = run(&mut channel, op, 65535, deadline).await;
+        assert!(matches!(result, Err(Error::Protocol(f)) if f.code == Code::ProtocolViolation));
+        tokio::time::timeout(deadline, peer).await.unwrap().unwrap();
+        assert!(!target.exists());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_end_download_receipt_and_upload_direction() {
+        let dir = directory("end-download");
+        let target = dir.join("target");
+        let mut hash = p::Hash::new(1).unwrap();
+        hash.update(b"abc");
+        let cases = p::file_end_cases(0)
+            .into_iter()
+            .map(|(name, length, end, expected)| (name, 1, length, end, expected))
+            .chain(std::iter::once((
+                "server END during write",
+                2,
+                3,
+                p::end(0, Status::Ok, 3, Some(hash.finish())),
+                None,
+            )));
+        for (case, kind, length, end, expected) in cases {
+            if kind == 2 {
+                std::fs::write(&target, b"abc").unwrap();
+            }
+            let pair = Pair::start().await;
+            let server = pair.server.clone();
+            let peer = tokio::spawn(async move {
+                let (mut send, mut recv, request) = mock_open(&server).await;
+                assert_eq!(p::Request::parse(&request).unwrap().kind, kind);
+                wire::write_message(&mut send, &p::accepted(0, length, 1), 65535)
+                    .await
+                    .unwrap();
+                if kind == 1 {
+                    wire::write_message(&mut send, &p::data(0, 0, b"abc".to_vec()), 65535)
+                        .await
+                        .unwrap();
+                }
+                wire::write_message(&mut send, &end, 65535).await.unwrap();
+                if let Some(status) = expected {
+                    let receipt = wire::read_message(&mut recv, 65535).await.unwrap().unwrap();
+                    assert_eq!(receipt.kind, p::RECEIVED, "{case}");
+                    p::id(&receipt, 0).unwrap();
+                    assert_eq!(p::status(&receipt).unwrap(), status, "{case}");
+                    wire::write_message(&mut send, &p::result(0, status, None), 65535)
+                        .await
+                        .unwrap();
+                    send.finish().unwrap();
+                } else {
+                    assert!(
+                        matches!(server.closed().await, quinn::ConnectionError::ApplicationClosed(c)
+                        if c.error_code == Code::ProtocolViolation.varint()),
+                        "{case}"
+                    );
+                }
+            });
+            let deadline = Duration::from_secs(3);
+            let budget = Budget::new(1);
+            let mut channel = Channel::open(&pair.client, 65535, &budget, deadline)
+                .await
+                .unwrap();
+            let mut op = resume_operation(kind, target.clone(), dir.join("unused"));
+            op.resume_state = None;
+            let result = run(&mut channel, op, 65535, deadline).await;
+            match expected {
+                Some(Status::Ok) => {
+                    result.unwrap();
+                    assert_eq!(std::fs::read(&target).unwrap(), b"abc");
+                    std::fs::remove_file(&target).unwrap();
+                }
+                Some(status) => assert!(
+                    matches!(result, Err(Error::Remote(s)) if s == status),
+                    "{case}: {result:?}"
+                ),
+                None => assert!(
+                    matches!(result, Err(Error::Protocol(ref f)) if f.code == Code::ProtocolViolation),
+                    "{case}: {result:?}"
+                ),
+            }
+            if kind == 1 {
+                assert!(!target.exists(), "{case}");
+            }
+            tokio::time::timeout(deadline, peer).await.unwrap().unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_data_download_fields_offsets_and_upload_direction() {
+        let cases = p::invalid_second_data_blocks(0)
+            .into_iter()
+            .map(|(case, block)| (case, 1, block))
+            .chain(std::iter::once((
+                "server data during write",
+                2,
+                p::data(0, 0, vec![1]),
+            )));
+        for (case, kind, block) in cases {
+            let dir = directory("invalid-file-data");
+            let local = dir.join("local");
+            if kind == 2 {
+                std::fs::write(&local, [0, 255, 1, 2]).unwrap();
+            }
+            let pair = Pair::start().await;
+            let server = pair.server.clone();
+            let peer = tokio::spawn(async move {
+                let (mut send, _recv, request) = mock_open(&server).await;
+                assert_eq!(p::Request::parse(&request).unwrap().kind, kind);
+                wire::write_message(&mut send, &p::accepted(0, 4, 1), 65535)
+                    .await
+                    .unwrap();
+                if kind == 1 {
+                    wire::write_message(&mut send, &p::data(0, 0, vec![0, 255]), 65535)
+                        .await
+                        .unwrap();
+                }
+                wire::write_message(&mut send, &block, 65535).await.unwrap();
+                assert!(
+                    matches!(server.closed().await, quinn::ConnectionError::ApplicationClosed(c)
+                    if c.error_code == Code::ProtocolViolation.varint()),
+                    "{case}"
+                );
+            });
+            let mut op = resume_operation(kind, local.clone(), dir.join("unused"));
+            op.resume_state = None;
+            let deadline = Duration::from_secs(3);
+            let budget = Budget::new(1);
+            let mut channel = Channel::open(&pair.client, 65535, &budget, deadline)
+                .await
+                .unwrap();
+            let result = run(&mut channel, op, 65535, deadline).await;
+            assert!(
+                matches!(result, Err(Error::Protocol(ref f)) if f.code == Code::ProtocolViolation),
+                "{case}: {result:?}"
+            );
+            tokio::time::timeout(deadline, peer).await.unwrap().unwrap();
+            if kind == 1 {
+                assert!(!local.exists(), "{case}");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn file_accepted_rejects_inconsistent_transfer_fields() {
+        use Value::{Array, Bool, Bytes, Uint};
+        #[derive(Clone, Copy)]
+        enum Transfer {
+            Read,
+            Write,
+            RetainedWrite,
+            ResumeRead,
+            ResumeWrite,
+        }
+        use Transfer::*;
+        let token = Bytes(vec![5; 32]);
+        let prefix = |bytes: &[u8]| {
+            let mut hash = p::Hash::new(2).unwrap();
+            hash.update(bytes);
+            Bytes(hash.finish().to_vec())
+        };
+        let upload = |offset| Array(vec![token.clone(), offset, prefix(b"abc")]);
+        // Change just one field of a valid acceptance for each request.
+        for (case, transfer, key, replacement) in [
+            ("operation ID", Read, 0, Some(Uint(1))),
+            ("missing ID", Write, 0, None),
+            ("ID type", Read, 0, Some(Bool(false))),
+            ("missing length", Read, 1, None),
+            ("length type", Write, 1, Some(Bool(true))),
+            ("wire length limit", Read, 1, Some(Uint(p::MAX_SIZE + 1))),
+            ("write length echo", Write, 1, Some(Uint(5))),
+            ("missing hash", Write, 2, None),
+            ("hash type", Read, 2, Some(Bool(true))),
+            ("different supported hash", Read, 2, Some(Uint(1))),
+            ("unknown hash", Write, 2, Some(Uint(99))),
+            (
+                "unsolicited read offset",
+                Read,
+                3,
+                Some(Array(vec![Uint(0)])),
+            ),
+            ("unsolicited write resume", Write, 3, Some(upload(Uint(0)))),
+            (
+                "fresh retained write offset",
+                RetainedWrite,
+                3,
+                Some(upload(Uint(3))),
+            ),
+            ("missing write resume", ResumeWrite, 3, None),
+            (
+                "write offset past end",
+                ResumeWrite,
+                3,
+                Some(upload(Uint(7))),
+            ),
+            (
+                "write offset type",
+                ResumeWrite,
+                3,
+                Some(upload(Bool(true))),
+            ),
+            (
+                "changed token",
+                ResumeWrite,
+                3,
+                Some(Array(vec![Bytes(vec![6; 32]), Uint(3), prefix(b"abc")])),
+            ),
+            (
+                "digest type",
+                ResumeWrite,
+                3,
+                Some(Array(vec![token.clone(), Uint(3), Bool(true)])),
+            ),
+            ("missing read resume", ResumeRead, 3, None),
+            ("read resume type", ResumeRead, 3, Some(Uint(3))),
+            (
+                "read offset type",
+                ResumeRead,
+                3,
+                Some(Array(vec![Bool(true)])),
+            ),
+            (
+                "read offset echo",
+                ResumeRead,
+                3,
+                Some(Array(vec![Uint(2)])),
+            ),
+            ("read length echo", ResumeRead, 1, Some(Uint(5))),
+            (
+                "read length echo above policy",
+                ResumeRead,
+                1,
+                Some(Uint(7)),
+            ),
+        ] {
+            let dir = directory("invalid-acceptance");
+            let local = dir.join("local");
+            let state_dir = dir.join("state");
+            let kind = if matches!(transfer, Read | ResumeRead) {
+                1
+            } else {
+                2
+            };
+            let mut op = resume_operation(kind, local.clone(), state_dir.clone());
+            op.max_size = 6;
+            op.hash = 2;
+            if kind == 2 {
+                std::fs::write(&local, b"abcdef").unwrap();
+            }
+            let resume = match transfer {
+                Read | Write => {
+                    op.resume_state = None;
+                    None
+                }
+                RetainedWrite => Some(Array(vec![token.clone(), Uint(0), prefix(b"")])),
+                ResumeRead | ResumeWrite => {
+                    let mut state =
+                        open_checkpoint(&op, &state_dir, &remote_path(&op.path).unwrap()).unwrap();
+                    let field = if kind == 1 {
+                        let mut dest = Destination::retained(&local, false, &state).await.unwrap();
+                        let file = dest.file.as_mut().unwrap();
+                        file.write_all(b"abc").await.unwrap();
+                        file.flush().await.unwrap();
+                        Array(vec![Uint(3)])
+                    } else {
+                        state.token = Some(vec![5; 32]);
+                        upload(Uint(3))
+                    };
+                    state.length = 6;
+                    state.offset = 3;
+                    state.save().unwrap();
+                    state.keep = true;
+                    Some(field)
+                }
+            };
+            let mut reply = p::accepted(0, 6, 2);
+            if let Some(value) = resume {
+                reply.body.push((Uint(3), value));
+            }
+            reply.body.retain(|(k, _)| k != &Uint(key));
+            if let Some(value) = replacement {
+                reply.body.push((Uint(key), value));
+            }
+            let pair = Pair::start().await;
+            let server = pair.server.clone();
+            let peer = tokio::spawn(async move {
+                let (mut send, _recv, request) = mock_open(&server).await;
+                assert_eq!(request.field(1), Some(&Uint(kind)));
+                assert_eq!(request.field(6), Some(&Uint(2)));
+                wire::write_message(&mut send, &reply, 65535).await.unwrap();
+                assert!(
+                    matches!(server.closed().await, quinn::ConnectionError::ApplicationClosed(c)
+                    if c.error_code == Code::ProtocolViolation.varint()),
+                    "{case}"
+                );
+            });
+            let deadline = Duration::from_secs(3);
+            let budget = Budget::new(1);
+            let mut channel = Channel::open(&pair.client, 65535, &budget, deadline)
+                .await
+                .unwrap();
+            let result = run(&mut channel, op, 65535, deadline).await;
+            assert!(
+                matches!(result, Err(Error::Protocol(ref f)) if f.code == Code::ProtocolViolation),
+                "{case}: {result:?}"
+            );
+            tokio::time::timeout(deadline, peer).await.unwrap().unwrap();
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn file_entries_require_list_id_and_well_formed_batch() {
+        use Value::{Array, Bool, Bytes, Map, Text, Uint};
+        let metadata = Map(vec![(Uint(0), Uint(1)), (Uint(1), Uint(3))]);
+        let entry = |name| Array(vec![name, metadata.clone()]);
+        let first = entry(Bytes(b"first".to_vec()));
+        let batch = Array(vec![first.clone(), entry(Bytes(b"second".to_vec()))]);
+        let fields = |entries| vec![(0, Uint(0)), (1, entries)];
+        for (case, kind, body, valid) in [
+            ("valid list", 4, fields(batch.clone()), true),
+            ("wrong ID", 4, vec![(0, Uint(1)), (1, batch.clone())], false),
+            ("missing ID", 4, vec![(1, batch.clone())], false),
+            ("missing entries", 4, vec![(0, Uint(0))], false),
+            (
+                "ID type",
+                4,
+                vec![(0, Bool(false)), (1, batch.clone())],
+                false,
+            ),
+            ("entries type", 4, fields(Bool(false)), false),
+            ("empty batch", 4, fields(Array(vec![])), false),
+            (
+                "entry type",
+                4,
+                fields(Array(vec![first.clone(), Uint(1)])),
+                false,
+            ),
+            (
+                "missing metadata",
+                4,
+                fields(Array(vec![Array(vec![Bytes(vec![65])])])),
+                false,
+            ),
+            (
+                "metadata type",
+                4,
+                fields(Array(vec![Array(vec![Bytes(vec![65]), Bool(true)])])),
+                false,
+            ),
+            (
+                "name representation",
+                4,
+                fields(Array(vec![first, entry(Text("other".into()))])),
+                false,
+            ),
+            ("stat request", 3, fields(batch), false),
+        ] {
+            let deadline = Duration::from_secs(3);
+            let pair = Pair::start().await;
+            let server = pair.server.clone();
+            let peer = tokio::spawn(async move {
+                let (mut send, mut recv, request) = mock_open(&server).await;
+                assert_eq!(p::Request::parse(&request).unwrap().kind, kind);
+                wire::write_message(&mut send, &Message::new(p::ENTRIES, body), 65535)
+                    .await
+                    .unwrap();
+                if valid {
+                    wire::write_message(&mut send, &p::result(0, Status::Ok, None), 65535)
+                        .await
+                        .unwrap();
+                    assert!(
+                        wire::read_message(&mut recv, 65535)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    send.finish().unwrap();
+                } else {
+                    assert!(
+                        matches!(server.closed().await, quinn::ConnectionError::ApplicationClosed(c)
+                        if c.error_code == Code::ProtocolViolation.varint()),
+                        "{case}"
+                    );
+                }
+            });
+            let budget = Budget::new(1);
+            let mut channel = Channel::open(&pair.client, 65535, &budget, deadline)
+                .await
+                .unwrap();
+            let op = Operation {
+                kind,
+                path: "/sample".into(),
+                metadata: false,
+                local: None,
+                destination: None,
+                resume_state: None,
+                server_identity: Vec::new(),
+                account: "account".into(),
+                max_size: p::DEFAULT_MAX_SIZE,
+                replace: false,
+                hash: 1,
+            };
+            let result = run(&mut channel, op, 65535, deadline).await;
+            if valid {
+                result.unwrap();
+                channel.close().await.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Protocol(f)) if f.code == Code::ProtocolViolation),
+                    "{case}"
+                );
+            }
+            tokio::time::timeout(deadline, peer).await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn file_result_status_metadata_and_duplicate() {
+        use Value::{Bool, Map, Text, Uint};
+        let meta = Map(vec![(Uint(0), Uint(1)), (Uint(1), Uint(42))]);
+        let raw = |fields| Message::new(p::RESULT, fields);
+        // None means the reply must close the connection with PROTOCOL_VIOLATION.
+        for (kind, reply, expected, duplicate) in [
+            (5, p::result(0, Status::Ok, None), Some(Status::Ok), false),
+            (
+                3,
+                p::result(0, Status::Ok, Some(meta.clone())),
+                Some(Status::Ok),
+                false,
+            ),
+            (
+                3,
+                p::result(0, Status::NotFound, None),
+                Some(Status::NotFound),
+                false,
+            ),
+            (
+                3,
+                raw(vec![(0, Uint(0)), (1, Uint(u64::MAX))]),
+                Some(Status::Io),
+                false,
+            ),
+            (3, p::result(0, Status::Ok, None), None, false),
+            (3, p::result(0, Status::Ok, Some(Bool(true))), None, false),
+            (
+                3,
+                p::result(
+                    0,
+                    Status::Ok,
+                    Some(Map(vec![(Uint(0), Uint(1)), (Uint(1), Text("42".into()))])),
+                ),
+                None,
+                false,
+            ),
+            (
+                3,
+                p::result(0, Status::NotFound, Some(meta.clone())),
+                None,
+                false,
+            ),
+            (5, p::result(0, Status::Ok, Some(meta)), None, false),
+            (5, p::result(1, Status::Ok, None), None, false),
+            (5, raw(vec![(1, Uint(0))]), None, false),
+            (5, raw(vec![(0, Uint(0))]), None, false),
+            (
+                5,
+                raw(vec![(0, Bool(false)), (1, Uint(u64::MAX))]),
+                None,
+                false,
+            ),
+            (
+                5,
+                raw(vec![(0, Uint(0)), (1, Text("0".into()))]),
+                None,
+                false,
+            ),
+            (5, p::result(0, Status::Ok, None), Some(Status::Ok), true),
+            (
+                5,
+                p::result(0, Status::Access, None),
+                Some(Status::Access),
+                true,
+            ),
+        ] {
+            let pair = Pair::start().await;
+            let server = pair.server.clone();
+            let peer = tokio::spawn(async move {
+                let (mut send, mut recv, request) = mock_open(&server).await;
+                assert_eq!(p::Request::parse(&request).unwrap().kind, kind);
+                wire::write_message(&mut send, &reply, 65535).await.unwrap();
+                if duplicate {
+                    wire::write_message(&mut send, &reply, 65535).await.unwrap();
+                }
+                if expected.is_some() && !duplicate {
+                    assert!(
+                        wire::read_message(&mut recv, 65535)
+                            .await
+                            .unwrap()
+                            .is_none()
+                    );
+                    send.finish().unwrap();
+                } else {
+                    assert!(
+                        matches!(server.closed().await, quinn::ConnectionError::ApplicationClosed(c) if c.error_code == Code::ProtocolViolation.varint())
+                    );
+                }
+            });
+            let deadline = Duration::from_secs(3);
+            let budget = Budget::new(1);
+            let mut channel = Channel::open(&pair.client, 65535, &budget, deadline)
+                .await
+                .unwrap();
+            let op = Operation {
+                server_identity: Vec::new(),
+                max_size: p::DEFAULT_MAX_SIZE,
+                resume_state: None,
+                account: "account".into(),
+                kind,
+                path: "/sample".into(),
+                destination: None,
+                metadata: false,
+                local: None,
+                replace: false,
+                hash: 1,
+            };
+            let result = run(&mut channel, op, 65535, deadline).await;
+            let result = crate::client::finish_file_operation(
+                channel,
+                result.map_err(crate::error::Error::Files),
+            )
+            .await;
+            if duplicate || expected.is_none() {
+                assert!(
+                    matches!(result, Err(crate::error::Error::Files(Error::Protocol(f))) if f.code == Code::ProtocolViolation)
+                );
+            } else {
+                match expected.unwrap() {
+                    Status::Ok => assert_eq!(result.unwrap(), std::process::ExitCode::SUCCESS),
+                    code => assert!(
+                        matches!(result, Err(crate::error::Error::Files(Error::Remote(s))) if s == code)
+                    ),
+                }
+                assert!(pair.client.close_reason().is_none());
+            }
+            tokio::time::timeout(deadline, peer).await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn file_request_from_server_closes_connection() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let pair = Pair::start().await;
+            let server = pair.server.clone();
+            let peer = tokio::spawn(async move {
+                let (mut send, _recv, request) = mock_open(&server).await;
+                assert_eq!(p::Request::parse(&request).unwrap().kind, 3);
+                wire::write_message(&mut send, &request, 65535).await.unwrap();
+                server.closed().await
+            });
+            let budget = Budget::new(1);
+            let mut channel = Channel::open(&pair.client,65535,&budget,Duration::from_secs(2)).await.unwrap();
+            let op = Operation {server_identity:Vec::new(),max_size:p::DEFAULT_MAX_SIZE,resume_state:None,account:"account".into(),kind:3,path:"/sample".into(),destination:None,metadata:false,local:None,replace:false,hash:1};
+            let result = run(&mut channel,op,65535,Duration::from_secs(2)).await;
+            assert!(matches!(result,Err(Error::Protocol(f)) if f.code == Code::ProtocolViolation));
+            assert!(matches!(peer.await.unwrap(), quinn::ConnectionError::ApplicationClosed(c) if c.error_code == Code::ProtocolViolation.varint()));
+        }).await.unwrap();
+    }
+
     #[tokio::test]
     async fn windows_listing_accepts_text_metadata_and_rejects_foreign_attributes() {
         for bad in [false, true] {

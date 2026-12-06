@@ -362,6 +362,20 @@ pub struct Attached {
 }
 
 impl Attached {
+    /// Validate the reply against the CHANNEL_OPEN that started this stream.
+    pub fn from_open_reply(message: &Message, open: &Open) -> Result<Self, Failure> {
+        let attached = Self::from_message(message)?;
+        if open.session.is_some_and(|id| id != attached.session) {
+            return Err(Failure::violation("TERMINAL_ATTACHED for another Session"));
+        }
+        if open.resume.is_some_and(|offset| attached.offset < offset) {
+            return Err(Failure::violation(
+                "replay starts before the requested offset",
+            ));
+        }
+        Ok(attached)
+    }
+
     pub fn to_message(&self) -> Message {
         let mut body = vec![
             (0, Value::Bytes(self.session.0.to_vec())),
@@ -691,6 +705,88 @@ mod tests {
         assert_eq!(Attached::from_message(&message), Ok(with_modes));
         let data = data(TERMINAL_DATA, b"x");
         assert!(Attached::from_message(&data).is_err());
+    }
+
+    #[test]
+    fn terminal_attached_fields_and_open_context() {
+        let id = SessionId([0x42; 16]);
+        let modes = b"\x1b[?25l";
+        let decode = |fields, open: &Open| {
+            let bytes = Message::new(TERMINAL_ATTACHED, fields).encode();
+            Attached::from_open_reply(&Message::decode(&bytes).unwrap(), open)
+                .map_err(|error| error.code)
+        };
+        let create = Open::default();
+        let resume = Open {
+            session: Some(id),
+            resume: Some(24),
+            ..Open::default()
+        };
+        for open in [&create, &resume] {
+            let offset = open.resume.unwrap_or(0);
+            let fields = vec![
+                (0, Value::Bytes(id.0.to_vec())),
+                (1, Value::Uint(u64::MAX)),
+                (2, Value::Uint(offset)),
+                (99, Value::Bool(true)),
+            ];
+            for mode_field in [None, Some(Vec::new()), Some(modes.to_vec())] {
+                let mut body = fields.clone();
+                body.extend(mode_field.clone().map(|bytes| (3, Value::Bytes(bytes))));
+                assert_eq!(
+                    decode(body, open),
+                    Ok(Attached {
+                        session: id,
+                        attachment: u64::MAX,
+                        offset,
+                        modes: mode_field.unwrap_or_default()
+                    })
+                );
+            }
+            for key in 0..=2 {
+                let mut missing = fields.clone();
+                missing.retain(|(k, _)| *k != key);
+                assert_eq!(decode(missing, open), Err(Code::ProtocolViolation));
+            }
+            for (key, bad) in [
+                (0, Value::Bytes(vec![0; 15])),
+                (0, Value::Bytes(vec![0; 17])),
+                (0, Value::Text("0".repeat(32))),
+                (1, Value::Nint(0)),
+                (1, Value::Bytes(vec![1])),
+                (2, Value::Nint(0)),
+                (2, Value::Null),
+                (3, Value::Text("xterm".into())),
+            ] {
+                let mut body = fields.clone();
+                body.retain(|(k, _)| *k != key);
+                body.push((key, bad));
+                assert_eq!(decode(body, open), Err(Code::ProtocolViolation));
+            }
+        }
+        let reply = |session: SessionId, offset| {
+            Attached {
+                session,
+                attachment: 2,
+                offset,
+                modes: modes.to_vec(),
+            }
+            .to_message()
+        };
+        for (session, offset) in [(SessionId([1; 16]), 24), (id, 23)] {
+            assert_eq!(
+                Attached::from_open_reply(&reply(session, offset), &resume)
+                    .unwrap_err()
+                    .code,
+                Code::ProtocolViolation
+            );
+        }
+        assert_eq!(
+            Attached::from_open_reply(&reply(id, u64::MAX), &resume)
+                .unwrap()
+                .offset,
+            u64::MAX
+        );
     }
 
     #[test]

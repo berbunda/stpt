@@ -155,8 +155,12 @@ async fn execute(id: u64, request: Request, context: &Context) -> Message {
     match request {
         Request::History { .. } => unreachable!("history uses the guarded control writer"),
         Request::List {
-            only: Some(only), ..
+            only: Some(only),
+            after,
         } => match session(only) {
+            Some(_) if after.is_some_and(|cursor| only <= cursor) => {
+                listing::list_result(id, Vec::new(), false)
+            }
             Some(session) => listing::list_result(id, vec![listed(&session).to_value()], false),
             None => failed(Code::SessionNotFound),
         },
@@ -194,24 +198,38 @@ async fn execute(id: u64, request: Request, context: &Context) -> Message {
 /// One page of the list: as many Sessions after `after` as fit the Client's
 /// message size limit (§15.10).
 fn list(id: u64, after: Option<SessionId>, context: &Context) -> Message {
-    let mut entries = Vec::new();
-    let mut more = false;
     let sessions = context.store.list(&context.account);
-    for session in sessions.iter().filter(|s| after.is_none_or(|a| s.id > a)) {
-        if session.state() == State::Terminated {
-            continue;
-        }
-        entries.push(listed(session).to_value());
-        let size = listing::list_result(id, entries.clone(), true)
+    let visible = sessions
+        .iter()
+        .filter(|s| s.state() != State::Terminated)
+        .map(|s| (s.id, s));
+    list_page(id, after, context.peer_limit, visible, |s| {
+        listed(s).to_value()
+    })
+}
+
+fn list_page<T>(
+    id: u64,
+    after: Option<SessionId>,
+    limit: u64,
+    sessions: impl Iterator<Item = (SessionId, T)>,
+    encode_entry: impl Fn(T) -> Value,
+) -> Message {
+    let mut entries = Vec::new();
+    let mut remaining = sessions
+        .filter(|(sid, _)| after.is_none_or(|a| *sid > a))
+        .peekable();
+    while let Some((_, session)) = remaining.next() {
+        entries.push(encode_entry(session));
+        let size = listing::list_result(id, entries.clone(), remaining.peek().is_some())
             .encode()
             .len();
-        if size as u64 > context.peer_limit {
+        if size as u64 > limit {
             entries.pop();
-            more = true;
-            break;
+            return listing::list_result(id, entries, true);
         }
     }
-    listing::list_result(id, entries, more)
+    listing::list_result(id, entries, false)
 }
 
 fn unix_time(time: SystemTime) -> u64 {
@@ -252,6 +270,99 @@ fn listed(session: &Session) -> Listed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_list_pages_at_encoded_result_limit() {
+        let sessions = [1, 2, 3].map(|n| Listed {
+            id: SessionId([n; 16]),
+            name: None,
+            state: RUNNING,
+            created: 0,
+            key: [0; 32],
+            label: None,
+            pty: false,
+            command: None,
+            exit: None,
+            removal: None,
+            attachments: Vec::new(),
+        });
+        let result_size = |rows: &[Listed], more| {
+            listing::list_result(1, rows.iter().map(Listed::to_value).collect(), more)
+                .encode()
+                .len() as u64
+        };
+        let read_page = |id, cursor, limit| {
+            let result = list_page(
+                id,
+                cursor,
+                limit,
+                sessions.iter().map(|s| (s.id, s)),
+                Listed::to_value,
+            );
+            let bytes = result.encode();
+            assert!(bytes.len() as u64 <= limit);
+            let decoded = Message::decode(&bytes).unwrap();
+            assert_eq!(decoded.kind, crate::wire::REQUEST_RESULT);
+            assert_eq!(control::request_id(&decoded), Ok(id));
+            assert_eq!(decoded.field(1), Some(&Value::Uint(0)));
+            listing::list_of(&decoded).unwrap()
+        };
+        let limit = result_size(&sessions[..2], true);
+        assert!(result_size(&sessions, false) > limit);
+        let (first, more) = read_page(1, None, limit);
+        assert_eq!(first, sessions[..2]);
+        assert!(more);
+        let (last, more) = read_page(2, Some(first.last().unwrap().id), limit);
+        assert_eq!(last, sessions[2..]);
+        assert!(!more);
+
+        let exact = result_size(&sessions, false);
+        assert_eq!(read_page(1, None, exact), (sessions.to_vec(), false));
+        assert_eq!(
+            read_page(1, None, exact - 1),
+            (sessions[..2].to_vec(), true)
+        );
+    }
+
+    #[test]
+    fn session_list_wire_fields() {
+        let decode = |fields| -> Result<_, Failure> {
+            let m = Message::decode(&Message::new(SESSION_LIST, fields).encode()).unwrap();
+            Ok((control::request_id(&m)?, parse(&m)?))
+        };
+        let only_id = SessionId([0xff; 16]);
+        let cursor = SessionId([0; 16]);
+        for only in [None, Some(only_id)] {
+            for after in [None, Some(cursor)] {
+                let mut fields = vec![(0, Value::Uint(u64::MAX)), (99, Value::Null)];
+                if only.is_some() {
+                    fields.push((1, Value::Bytes(only_id.0.to_vec())));
+                }
+                if after.is_some() {
+                    fields.push((2, Value::Bytes(cursor.0.to_vec())));
+                }
+                assert_eq!(
+                    decode(fields),
+                    Ok((u64::MAX, Request::List { only, after }))
+                );
+            }
+        }
+        for fields in [vec![], vec![(0, Value::Nint(0))]] {
+            assert_eq!(decode(fields).unwrap_err().code, Code::ProtocolViolation);
+        }
+        for key in [1, 2] {
+            for value in [
+                Value::Null,
+                Value::Uint(0),
+                Value::Text("0".repeat(32)),
+                Value::Bytes(vec![0; 15]),
+                Value::Bytes(vec![0; 17]),
+            ] {
+                let fields = vec![(0, Value::Uint(0)), (key, value)];
+                assert_eq!(decode(fields).unwrap_err().code, Code::ProtocolViolation);
+            }
+        }
+    }
 
     #[test]
     fn requests_are_parsed() {

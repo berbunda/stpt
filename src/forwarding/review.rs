@@ -3,33 +3,307 @@ use super::*;
 use crate::files::tests::Pair;
 use std::time::Duration;
 const WAIT: Duration = Duration::from_secs(4);
+
 #[tokio::test]
-async fn server_opened_rule_is_protocol_violation() {
-    timeout(WAIT, async {
-        let p = Pair::start().await;
-        p.client.set_max_concurrent_bi_streams(4u32.into());
-        let state = client(&p);
-        let _task = Task(tokio::spawn(accept(state)));
-        let (mut s, _r) = p.server.open_bi().await.unwrap();
-        wire::write_message(
-            &mut s,
-            &Rule {
-                mode: 3,
-                target: None,
-                bind: None,
+async fn forward_connected_flow_openers_and_duplicate_reply() {
+    for mode in [1, 2, 3] {
+        for (status, duplicate) in [
+            (Status::Ok, false),
+            (Status::Denied, false),
+            (Status::Ok, true),
+        ] {
+            timeout(WAIT, connected_case(mode, status, duplicate))
+                .await
+                .unwrap();
+        }
+    }
+}
+
+async fn connected_case(mode: u64, status: Status, duplicate: bool) {
+    let p = Pair::start().await;
+    p.client.set_max_concurrent_bi_streams(4u32.into());
+    let (state, receiver) = if mode == 2 {
+        (server_state(&p, Policy::default()), &p.client)
+    } else {
+        (client(&p), &p.server)
+    };
+    let rule = Rule {
+        mode,
+        bind: (mode == 2).then(|| "127.0.0.1:0".parse().unwrap()),
+        target: (mode != 3).then(|| "127.0.0.1:9".parse().unwrap()),
+    };
+    let guard = state.insert(44, rule, Phase::Active).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (source, accepted) = tokio::join!(
+        TcpStream::connect(listener.local_addr().unwrap()),
+        listener.accept()
+    );
+    let mut source = source.unwrap();
+    let (socket, _) = accepted.unwrap();
+    let opener = async {
+        let result = state.outgoing(socket, 44, guard.live.clone()).await;
+        if duplicate {
+            assert!(matches!(result, Err(Error::Protocol(f)) if f.code == Code::ProtocolViolation));
+        } else {
+            result.unwrap();
+        }
+    };
+    let peer = async {
+        let (mut send, mut recv) = receiver.accept_bi().await.unwrap();
+        let open = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(open.kind, wire::CHANNEL_OPEN);
+        assert_eq!(uint(&open, 0).unwrap(), FLOW);
+        assert_eq!(uint(&open, 1).unwrap(), 44);
+        assert_eq!(open.field(2).is_some(), mode == 3);
+        let endpoint = (status == Status::Ok).then(|| "127.0.0.1:4321".parse().unwrap());
+        let reply = status.reply(CONNECTED, endpoint);
+        wire::write_message(&mut send, &reply, DEFAULT_MESSAGE_LIMIT)
+            .await
+            .unwrap();
+        if duplicate {
+            wire::write_message(&mut send, &reply, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap();
+            assert!(
+                matches!(receiver.closed().await, quinn::ConnectionError::ApplicationClosed(e)
+                if e.error_code == Code::ProtocolViolation.varint())
+            );
+        } else {
+            if status == Status::Ok {
+                let data = Message::new(DATA, vec![(0, Value::Bytes(vec![42]))]);
+                wire::write_message(&mut send, &data, DEFAULT_MESSAGE_LIMIT)
+                    .await
+                    .unwrap();
             }
-            .message(),
-            DEFAULT_MESSAGE_LIMIT,
+            send.finish().unwrap();
+            assert!(
+                wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    };
+    let tcp = async {
+        if mode == 3 {
+            source.write_all(&[5, 1, 0]).await.unwrap();
+            let mut method = [0; 2];
+            source.read_exact(&mut method).await.unwrap();
+            assert_eq!(method, [5, 0]);
+            source
+                .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 9])
+                .await
+                .unwrap();
+            let mut reply = [0; 10];
+            source.read_exact(&mut reply).await.unwrap();
+            assert_eq!(
+                reply,
+                if status == Status::Ok {
+                    [5, 0, 0, 1, 127, 0, 0, 1, 0x10, 0xe1]
+                } else {
+                    [5, 2, 0, 1, 0, 0, 0, 0, 0, 0]
+                }
+            );
+        }
+        source.shutdown().await.unwrap();
+        if !duplicate {
+            let mut data = Vec::new();
+            source.read_to_end(&mut data).await.unwrap();
+            assert_eq!(
+                data.as_slice(),
+                if status == Status::Ok {
+                    &[42][..]
+                } else {
+                    &[][..]
+                }
+            );
+        }
+    };
+    tokio::join!(opener, peer, tcp);
+    if !duplicate {
+        assert!(receiver.close_reason().is_none());
+    }
+}
+
+#[tokio::test]
+async fn forward_ready_status_and_fields_for_each_mode() {
+    let request: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let bound: SocketAddr = "127.0.0.1:4321".parse().unwrap();
+    for mode in [1, 2, 3] {
+        let endpoint = (mode == 2).then_some(bound);
+        let success = Status::Ok.reply(READY, endpoint);
+        let mut missing_status = success.clone();
+        missing_status.body.retain(|(k, _)| k != &Value::Uint(0));
+        let mut bad_status = missing_status.clone();
+        bad_status.body.push((Value::Uint(0), Value::Bool(false)));
+        let mut extended = success.clone();
+        extended.body.push((Value::Uint(99), Value::Bool(true)));
+        for (case, message, expected) in [
+            ("success", success, Some(Status::Ok)),
+            ("extension", extended, Some(Status::Ok)),
+            (
+                "denied",
+                Status::Denied.reply(READY, None),
+                Some(Status::Denied),
+            ),
+            (
+                "unknown status",
+                Message::new(READY, vec![(0, Value::Uint(u64::MAX))]),
+                Some(Status::Failed),
+            ),
+            ("missing status", missing_status, None),
+            ("status type", bad_status, None),
+            (
+                "success endpoint presence",
+                Status::Ok.reply(READY, (mode != 2).then_some(bound)),
+                None,
+            ),
+            (
+                "refusal with endpoint",
+                Status::Denied.reply(READY, Some(bound)),
+                None,
+            ),
+        ] {
+            timeout(WAIT, ready_case(mode, request, message, expected))
+                .await
+                .expect(case);
+        }
+    }
+}
+
+#[tokio::test]
+async fn forward_ready_remote_endpoint_matches_request() {
+    use Value::{Array, Bytes, Text, Uint};
+    for (request, response, valid) in [
+        ("[::1]:5432", "[::1]:5432", true),
+        ("0.0.0.0:0", "0.0.0.0:65535", true),
+        ("[::]:0", "[::]:1234", true),
+        ("127.0.0.1:0", "127.0.0.1:0", false),
+        ("[::1]:5432", "[::1]:5433", false),
+        ("127.0.0.1:0", "0.0.0.0:1234", false),
+        ("0.0.0.0:0", "127.0.0.1:1234", false),
+    ] {
+        let msg = Status::Ok.reply(READY, Some(response.parse().unwrap()));
+        timeout(
+            WAIT,
+            ready_case(
+                2,
+                request.parse().unwrap(),
+                msg,
+                valid.then_some(Status::Ok),
+            ),
         )
         .await
         .unwrap();
-        let quinn::ConnectionError::ApplicationClosed(c) = p.server.closed().await else {
-            panic!("not closed")
-        };
-        assert_eq!(c.error_code, Code::ProtocolViolation.varint());
-    })
-    .await
-    .unwrap();
+    }
+    for value in [
+        Uint(1),
+        Array(vec![]),
+        Array(vec![Text("1".into()), Bytes(vec![127, 0, 0, 1]), Uint(80)]),
+        Array(vec![Uint(1), Text("127.0.0.1".into()), Uint(80)]),
+        Array(vec![Uint(1), Bytes(vec![127, 0, 1]), Uint(80)]),
+        Array(vec![Uint(2), Bytes(vec![0; 15]), Uint(80)]),
+        Array(vec![Uint(3), Text("localhost".into()), Uint(80)]),
+        Array(vec![Uint(1), Bytes(vec![127, 0, 0, 1]), Text("80".into())]),
+        Array(vec![Uint(1), Bytes(vec![127, 0, 0, 1]), Uint(65536)]),
+    ] {
+        let msg = Message::new(READY, vec![(0, Uint(0)), (1, value)]);
+        timeout(
+            WAIT,
+            ready_case(2, "127.0.0.1:0".parse().unwrap(), msg, None),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+// None expects a connection-level protocol violation. Valid refusals close just the rule.
+async fn ready_case(mode: u64, request: SocketAddr, reply: Message, expected: Option<Status>) {
+    let pair = Pair::start().await;
+    let state = client(&pair);
+    let rule = Rule {
+        mode,
+        bind: (mode == 2).then_some(request),
+        target: (mode != 3).then(|| "127.0.0.1:9".parse().unwrap()),
+    };
+    let local_bind = (mode != 2).then(|| "127.0.0.1:0".parse().unwrap());
+    let peer = async {
+        let (mut send, mut recv) = pair.server.accept_bi().await.unwrap();
+        let open = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
+            .await
+            .unwrap()
+            .unwrap();
+        let opened = Rule::parse(&open).unwrap();
+        assert_eq!(opened.mode, mode);
+        assert_eq!(opened.bind, rule.bind);
+        wire::write_message(&mut send, &reply, DEFAULT_MESSAGE_LIMIT)
+            .await
+            .unwrap();
+        if expected.is_some() {
+            send.finish().unwrap();
+            assert!(
+                wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            assert!(
+                matches!(pair.server.closed().await, quinn::ConnectionError::ApplicationClosed(e)
+                if e.error_code == Code::ProtocolViolation.varint()),
+                "{reply:?}"
+            );
+        }
+    };
+    let open = async {
+        let result = state.open_rule(rule.clone(), local_bind, vec![]).await;
+        match expected {
+            Some(Status::Ok) => {
+                let mut running = result.unwrap();
+                if mode == 2 {
+                    assert_eq!(running.actual, socket_of(reply.field(1).unwrap()).unwrap());
+                } else {
+                    assert_eq!(running.actual.ip(), local_bind.unwrap().ip());
+                    assert_ne!(running.actual.port(), 0);
+                }
+                running.wait().await.unwrap();
+            }
+            Some(status) => assert!(matches!(result, Err(Error::Status(s)) if s == status)),
+            None => assert!(result.is_err()),
+        }
+        assert!(state.rules.lock().unwrap().is_empty());
+    };
+    tokio::join!(peer, open);
+    if expected.is_some() {
+        assert!(pair.client.close_reason().is_none());
+    }
+}
+
+#[tokio::test]
+async fn channel_open_server_cannot_open_terminal_files_or_rules() {
+    for (name, open, _) in crate::parser_fuzz::channel_open_cases() {
+        if !matches!(crate::control::channel_kind(&open), Ok(1 | 2 | 4)) {
+            continue;
+        }
+        timeout(WAIT, async {
+            let p = Pair::start().await;
+            p.client.set_max_concurrent_bi_streams(4u32.into());
+            let _task = Task(tokio::spawn(accept(client(&p))));
+            let (mut s, _r) = p.server.open_bi().await.unwrap();
+            wire::write_message(&mut s, &open, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap();
+            let quinn::ConnectionError::ApplicationClosed(c) = p.server.closed().await else {
+                panic!("{name}: expected connection close")
+            };
+            assert_eq!(c.error_code, Code::ProtocolViolation.varint(), "{name}");
+        })
+        .await
+        .unwrap();
+    }
 }
 #[tokio::test]
 async fn default_global_limits_reject_257th_rule_and_2049th_flow() {
@@ -147,12 +421,15 @@ impl Flow {
             .unwrap();
         let task = Task(tokio::spawn(accept(state.clone())));
         let (send, mut recv) = open(&pair, 44).await;
-        let (target, _) = listener.accept().await.unwrap();
+        let (target, peer_addr) = listener.accept().await.unwrap();
         let m = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(outcome(&m, CONNECTED, true).unwrap().0, Status::Ok);
+        assert_eq!(
+            outcome(&m, CONNECTED, true).unwrap(),
+            (Status::Ok, Some(peer_addr))
+        );
         Self {
             pair,
             state,
@@ -825,6 +1102,48 @@ async fn live_rule_and_flow_limits_are_enforced_at_connection_account_and_global
 }
 
 #[tokio::test]
+async fn forward_data_bidirectional_bytes_and_clean_fin() {
+    timeout(WAIT, async {
+        for request in [vec![], vec![0, 0xff], vec![0x81; 61440]] {
+            let mut f = Flow::new().await;
+            if !request.is_empty() {
+                let message = Message::new(
+                    DATA,
+                    vec![(0, Value::Bytes(request.clone())), (99, Value::Uint(1))],
+                );
+                wire::write_message(&mut f.send, &message, DEFAULT_MESSAGE_LIMIT)
+                    .await
+                    .unwrap();
+            }
+            f.send.finish().unwrap();
+            let mut delivered = Vec::new();
+            f.target.read_to_end(&mut delivered).await.unwrap();
+            assert_eq!(delivered, request);
+
+            let reply: Vec<_> = (0..61440).map(|i| i as u8).collect();
+            f.target.write_all(&reply).await.unwrap();
+            f.target.shutdown().await.unwrap();
+            let mut received = Vec::new();
+            while let Some(message) = wire::read_message(&mut f.recv, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap()
+            {
+                assert_eq!(message.kind, DATA);
+                let Some(Value::Bytes(chunk)) = message.field(0) else {
+                    panic!("expected DATA byte string");
+                };
+                assert!((1..=61440).contains(&chunk.len()));
+                received.extend_from_slice(chunk);
+            }
+            assert_eq!(received, reply);
+            assert!(f.pair.server.close_reason().is_none());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn malformed_data_duplicate_connected_and_oversized_frames_have_correct_scope() {
     for m in [
         Message::new(
@@ -834,6 +1153,8 @@ async fn malformed_data_duplicate_connected_and_oversized_frames_have_correct_sc
                 (1, socket_value("127.0.0.1:22".parse().unwrap())),
             ],
         ),
+        Message::new(DATA, vec![]),
+        Message::new(DATA, vec![(0, Value::Bytes(vec![]))]),
         Message::new(DATA, vec![(0, Value::Bytes(vec![0; 61441]))]),
         Message::new(DATA, vec![(0, Value::Uint(2))]),
     ] {

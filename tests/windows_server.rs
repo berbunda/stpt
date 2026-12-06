@@ -332,21 +332,166 @@ fn windows_exec_preserves_argv_stdout_stderr_and_exit() {
     assert_eq!(stdout(&out), "directory\t-");
 }
 #[test]
+fn invalid_pipe_input_closes_connection() {
+    let setup = Setup::new("win-invalid-pipe-input");
+    quic::runtime().unwrap().block_on(async {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let resize = terminal::Size {
+                columns: 132,
+                rows: 40,
+                width: 0,
+                height: 0,
+            }
+            .resize_message();
+            for message in [
+                terminal::data(wire::TERMINAL_DATA, &[0xff]),
+                terminal::data(wire::TERMINAL_STDERR, &[0xff]),
+                resize,
+                terminal::signal(8),
+                terminal::signal(15),
+                terminal::Exit::Code(17).to_message(),
+                Message::new(wire::TERMINAL_SIGNAL, vec![(0, Value::Text("1".into()))]),
+            ] {
+                let client = Raw::login(&setup).await;
+                let open = terminal::Open {
+                    command: Some(terminal::Command::Line("Start-Sleep -Seconds 30".into())),
+                    ..Default::default()
+                };
+                let (mut send, _recv, _) = client.open(open).await;
+                if message.kind == wire::TERMINAL_DATA {
+                    wire::write_message(&mut send, &terminal::eof(), wire::DEFAULT_MESSAGE_LIMIT)
+                        .await
+                        .unwrap();
+                }
+                wire::write_message(&mut send, &message, wire::DEFAULT_MESSAGE_LIMIT)
+                    .await
+                    .unwrap();
+                let quinn::ConnectionError::ApplicationClosed(close) =
+                    client.connection.closed().await
+                else {
+                    panic!("expected application close for invalid pipe input");
+                };
+                assert_eq!(close.error_code, wire::Code::ProtocolViolation.varint());
+            }
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn terminal_eof_closes_only_pipe_input() {
+    let setup = Setup::new("win-pipe-eof");
+    quic::runtime().unwrap().block_on(async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let client = Raw::login(&setup).await;
+            let open = terminal::Open {
+                command: Some(terminal::Command::Line(
+                    "$v=[Console]::In.ReadToEnd(); [Console]::Write('after-eof:'+$v); exit 17"
+                        .into(),
+                )),
+                ..Default::default()
+            };
+            let (mut send, mut recv, _) = client.open(open).await;
+            for message in [terminal::data(wire::TERMINAL_DATA, b"abc"), terminal::eof()] {
+                wire::write_message(&mut send, &message, wire::DEFAULT_MESSAGE_LIMIT)
+                    .await
+                    .unwrap();
+            }
+            let mut out = Vec::new();
+            loop {
+                let frame = wire::read_message(&mut recv, wire::DEFAULT_MESSAGE_LIMIT)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if frame.kind == wire::TERMINAL_EXIT {
+                    assert_eq!(
+                        terminal::Exit::from_message(&frame).unwrap(),
+                        terminal::Exit::Code(17)
+                    );
+                    break;
+                }
+                assert_eq!(frame.kind, wire::TERMINAL_DATA);
+                out.extend_from_slice(terminal::data_of(&frame).unwrap());
+            }
+            assert_eq!(out, b"after-eof:abc");
+            assert!(
+                wire::read_message(&mut recv, wire::DEFAULT_MESSAGE_LIMIT)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            send.finish().unwrap();
+            client.close().await;
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn terminal_eof_on_conpty_or_twice_closes_connection() {
+    let setup = Setup::new("win-invalid-eof");
+    quic::runtime().unwrap().block_on(async {
+        for pty in [true, false] {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let client = Raw::login(&setup).await;
+                let open = terminal::Open {
+                    command: Some(terminal::Command::Line("Start-Sleep -Seconds 30".into())),
+                    term: pty.then(|| "xterm".into()),
+                    size: pty.then_some(terminal::Size {
+                        columns: 80,
+                        rows: 24,
+                        width: 0,
+                        height: 0,
+                    }),
+                    ..Default::default()
+                };
+                let (mut send, _recv, _) = client.open(open).await;
+                wire::write_message(&mut send, &terminal::eof(), wire::DEFAULT_MESSAGE_LIMIT)
+                    .await
+                    .unwrap();
+                if !pty {
+                    wire::write_message(&mut send, &terminal::eof(), wire::DEFAULT_MESSAGE_LIMIT)
+                        .await
+                        .unwrap();
+                }
+                let quinn::ConnectionError::ApplicationClosed(close) =
+                    client.connection.closed().await
+                else {
+                    panic!("expected application close, PTY={pty}");
+                };
+                assert_eq!(close.error_code, wire::Code::ProtocolViolation.varint());
+            })
+            .await
+            .unwrap();
+        }
+    });
+}
+
+#[test]
 fn conpty_input_resize_and_exit_over_authenticated_quic() {
     let s = Setup::new("win-conpty");
     quic::runtime().unwrap().block_on(async{
         tokio::time::timeout(Duration::from_secs(20),async{
             let client=Raw::login(&s).await;
-            let open=terminal::Open{command:Some(terminal::Command::Line("Write-Output 'conpty-ready'; $value=Read-Host; Write-Output ('got-'+$value); Write-Output ('size='+[Console]::WindowWidth); exit 19".into())),term:Some("xterm-256color".into()),size:Some(terminal::Size{columns:80,rows:24,width:0,height:0}),..Default::default()};
-            let(send,mut recv,attached)=client.open(open).await;read_until(&mut recv,"conpty-ready").await;
+            let open=terminal::Open{command:Some(terminal::Command::Line("Write-Output 'conpty-ready'; $value=Read-Host; Write-Output ('got-'+$value); Write-Output ('size='+[Console]::WindowWidth+'x'+[Console]::WindowHeight); exit 19".into())),term:Some("xterm-256color".into()),size:Some(terminal::Size{columns:80,rows:24,width:0,height:0}),..Default::default()};
+            let(send,mut recv,attached)=client.open(open).await;
+            assert_eq!(attached.offset, 0);
+            let initial = read_until(&mut recv,"conpty-ready").await;
             drop(send);drop(recv);client.close().await;
             let client=Raw::login(&s).await;
-            let(mut send,mut recv,_)=client.open(terminal::Open{session:Some(attached.session),takeover:Some(true),..Default::default()}).await;
-            read_until(&mut recv,"conpty-ready").await;
+            let(mut send,mut recv,again)=client.open(terminal::Open{session:Some(attached.session),takeover:Some(true),..Default::default()}).await;
+            assert_eq!(again.session, attached.session);
+            assert_ne!(again.attachment, attached.attachment);
+            let replay = read_until(&mut recv,"conpty-ready").await;
+            let marker = b"conpty-ready";
+            let position = |bytes: &[u8]| bytes.windows(marker.len()).position(|w| w == marker).unwrap() as u64;
+            assert_eq!(again.offset + position(&replay), position(&initial));
             wire::write_message(&mut send,&terminal::Size{columns:132,rows:40,width:0,height:0}.resize_message(),65535).await.unwrap();
             wire::write_message(&mut send,&terminal::data(wire::TERMINAL_DATA,"значение東京\r".as_bytes()),65535).await.unwrap();let mut output=Vec::new();
             loop{let m=wire::read_message(&mut recv,65535).await.unwrap().unwrap();if m.kind==wire::TERMINAL_EXIT{assert_eq!(terminal::Exit::from_message(&m).unwrap(),terminal::Exit::Code(19));break;}output.extend_from_slice(terminal::data_of(&m).unwrap());}
-            let output=String::from_utf8_lossy(&output);assert!(output.contains("got-значение東京"),"{output}");assert!(output.contains("size=132"),"{output}");send.finish().unwrap();client.close().await;
+            let output=String::from_utf8_lossy(&output);assert!(output.contains("got-значение東京"),"{output}");assert!(output.contains("size=132x40"),"{output}");send.finish().unwrap();client.close().await;
         }).await.unwrap();
     });
 }
@@ -769,6 +914,45 @@ fn session_survives_connection_and_force_termination_kills_descendants() {
 }
 
 #[test]
+fn terminal_signal_windows_mappings() {
+    let setup = Setup::new("win-signal-mappings");
+    quic::runtime().unwrap().block_on(async {
+        let client = Raw::login(&setup).await;
+        for pty in [true, false] {
+            for id in [3, 4, 5] {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    let line = "Write-Output 'ready'; $v=[Console]::ReadLine(); Write-Output ('alive-'+$v); Start-Sleep -Seconds 60; exit 42";
+                    let open = terminal::Open {
+                        command: Some(terminal::Command::Line(line.into())),
+                        term: pty.then(|| "xterm".into()),
+                        size: pty.then_some(terminal::Size { columns:80,rows:24,width:0,height:0 }),
+                        ..Default::default()
+                    };
+                    let (mut send, mut recv, _) = client.open(open).await;
+                    read_until(&mut recv, "ready").await;
+                    for ignored in [1, 2, 6, 7] {
+                        if ignored == 1 && pty { continue; } // ConPTY INT has its own interrupt test.
+                        wire::write_message(&mut send,&terminal::signal(ignored),65535).await.unwrap();
+                    }
+                    wire::write_message(&mut send,&terminal::data(wire::TERMINAL_DATA, if pty { b"ok\r" } else { b"ok\r\n" }),65535).await.unwrap();
+                    read_until(&mut recv, "alive-ok").await;
+                    wire::write_message(&mut send,&terminal::signal(id),65535).await.unwrap();
+                    loop {
+                        let m=wire::read_message(&mut recv,65535).await.unwrap().unwrap();
+                        if m.kind == wire::TERMINAL_EXIT {
+                            assert_eq!(terminal::Exit::from_message(&m).unwrap(),terminal::Exit::Code(1));
+                            break;
+                        }
+                    }
+                    send.finish().unwrap();
+                }).await.unwrap_or_else(|_| panic!("timeout for signal {id}, PTY={pty}"));
+            }
+        }
+        client.close().await;
+    });
+}
+
+#[test]
 fn conpty_explicit_interrupt_stops_foreground_command() {
     let s = Setup::new("win-conpty-int");
     quic::runtime().unwrap().block_on(async{
@@ -1043,6 +1227,39 @@ fn upload_request(path: &Path, mode: Value) -> Message {
         ],
     )
 }
+#[test]
+fn file_request_unknown_operation_keeps_channel_open() {
+    use file_protocol as p;
+    let setup = Setup::new("win-unknown-file-op");
+    quic::runtime().unwrap().block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let client = Raw::login(&setup).await;
+            let request = |id, kind| {
+                Message::new(
+                    wire::FILE_REQUEST,
+                    vec![
+                        (0, Value::Uint(id)),
+                        (1, Value::Uint(kind)),
+                        (2, path_value(&setup.home)),
+                    ],
+                )
+            };
+            let (mut tx, mut rx, result) = client.file(&request(0, 99)).await;
+            assert_eq!(result, p::result(0, p::Status::Unsupported, None));
+            wire::write_message(&mut tx, &request(1, 3), 65535)
+                .await
+                .unwrap();
+            let result = wire::read_message(&mut rx, 65535).await.unwrap().unwrap();
+            assert_eq!(result.kind, p::RESULT);
+            p::id(&result, 1).unwrap();
+            assert_eq!(p::status(&result).unwrap(), p::Status::Ok);
+            client.close().await;
+        })
+        .await
+        .unwrap();
+    });
+}
+
 #[test]
 fn windows_files_cli_roundtrip_management_and_private_publication() {
     let s = Setup::new("win-files-cli");

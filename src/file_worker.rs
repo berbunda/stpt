@@ -283,6 +283,92 @@ fn hash_prefix(file: &mut File, mut remaining: u64, hash: &mut p::Hash) -> Resul
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_received_download_result_after_end() {
+        let id = u64::MAX;
+        for (case, receipt, expected) in p::file_received_cases(id) {
+            let status = download_result(id, Status::Ok, &receipt);
+            match expected {
+                Some(expected) => assert_eq!(status.unwrap(), expected, "{case}"),
+                None => assert_eq!(status.unwrap_err().code, Code::ProtocolViolation, "{case}"),
+            }
+        }
+        for (receiver, expected) in [
+            (Status::Ok, Status::Io),
+            (Status::NoSpace, Status::Io),
+            (Status::Integrity, Status::Integrity),
+        ] {
+            assert_eq!(
+                download_result(id, Status::Io, &p::receipt(id, receiver)).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn file_end_upload_result_and_publication() {
+        let dir = std::env::temp_dir().join(format!("stpt-end-upload-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let id = u64::MAX;
+        for (index, (case, length, end, expected)) in p::file_end_cases(id).into_iter().enumerate()
+        {
+            let target = dir.join(index.to_string());
+            let request = Request {
+                id,
+                kind: 2,
+                path: crate::file_client::remote_path(target.as_os_str()).unwrap(),
+                length: Some(length),
+                algorithm: 1,
+                destination: None,
+                replace: false,
+                resume: None,
+            };
+            let mut input = Vec::new();
+            p::write_ipc(&mut input, &p::data(id, 0, b"abc".to_vec())).unwrap();
+            p::write_ipc(&mut input, &end).unwrap();
+            let mut output = Vec::new();
+            let result = handle(
+                request,
+                &mut input.as_slice(),
+                &mut output,
+                65535,
+                length,
+                &mut None,
+            );
+            let mut replies = output.as_slice();
+            assert_eq!(
+                p::read_ipc(&mut replies).unwrap().unwrap().kind,
+                p::ACCEPTED,
+                "{case}"
+            );
+            if let Some(status) = expected {
+                result.unwrap();
+                let reply = p::read_ipc(&mut replies).unwrap().unwrap();
+                assert_eq!(reply.kind, p::RESULT, "{case}");
+                p::id(&reply, id).unwrap();
+                assert_eq!(p::status(&reply).unwrap(), status, "{case}");
+            } else {
+                assert!(
+                    matches!(result, Err(Error::Failure(f)) if f.code == Code::ProtocolViolation),
+                    "{case}"
+                );
+            }
+            assert!(replies.is_empty(), "{case}");
+            if expected == Some(Status::Ok) {
+                assert_eq!(std::fs::read(&target).unwrap(), b"abc");
+                std::fs::remove_file(target).unwrap();
+            } else {
+                assert!(!target.exists(), "{case}");
+            }
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+}
 fn download(
     q: &Request,
     path: &storage::Target,
@@ -344,17 +430,21 @@ fn download(
         limit,
     )?;
     let receipt = next(r)?;
+    let status = download_result(q.id, status, &receipt)?;
+    send(w, &p::result(q.id, status, None), limit)
+}
+
+fn download_result(id: u64, sender: Status, receipt: &Message) -> Result<Status, Failure> {
     if receipt.kind != p::RECEIVED {
-        return Err(Failure::violation("expected FILE_RECEIVED").into());
+        return Err(Failure::violation("expected FILE_RECEIVED"));
     }
-    p::id(&receipt, q.id)?;
-    let received = p::status(&receipt)?;
-    let status = if received == Status::Integrity {
+    p::id(receipt, id)?;
+    let received = p::status(receipt)?;
+    Ok(if received == Status::Integrity {
         received
-    } else if status != Status::Ok {
-        status
+    } else if sender != Status::Ok {
+        sender
     } else {
         received
-    };
-    send(w, &p::result(q.id, status, None), limit)
+    })
 }

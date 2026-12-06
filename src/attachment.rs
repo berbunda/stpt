@@ -458,7 +458,7 @@ async fn input(
 
 /// The signal of a TERMINAL_SIGNAL: an id the Client may send, not one marked
 /// "report only" (§14.9).
-fn signal_of(message: &Message) -> Result<Signal, Failure> {
+pub(crate) fn signal_of(message: &Message) -> Result<Signal, Failure> {
     let invalid = || Failure::violation("TERMINAL_SIGNAL: invalid signal id");
     match message.field(0) {
         Some(Value::Uint(id @ 1..=terminal::MAX_SENDABLE_SIGNAL)) => terminal::platform_signal(*id)

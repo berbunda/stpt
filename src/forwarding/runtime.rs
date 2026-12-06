@@ -504,22 +504,7 @@ impl State {
             .get(&id)
             .cloned()
             .ok_or(Status::Denied)?;
-        let expected = if self.account.is_some() {
-            live.rule.mode != 2
-        } else {
-            live.rule.mode == 2
-        };
-        if !expected {
-            return Err(Status::Denied.into());
-        }
-        let target = if live.rule.mode == 3 {
-            dynamic.ok_or_else(|| bad("missing dynamic target"))?
-        } else {
-            if dynamic.is_some() {
-                return Err(bad("unexpected flow target").into());
-            }
-            live.rule.target.clone().ok_or(Status::Denied)?
-        };
+        let target = flow_target(&live.rule, self.account.is_some(), dynamic)?;
         let lease: native::Lease = Arc::new((self.reserve(false)?, live.clone()));
         let deadline = Instant::now() + self.timers.open;
         let mut phase = live.phase.subscribe();
@@ -1139,6 +1124,26 @@ async fn socks_reply(
     s.write_all(&b).await
 }
 
+fn flow_target(rule: &Rule, on_server: bool, dynamic: Option<Target>) -> Result<Target> {
+    let expected = if on_server {
+        rule.mode != 2
+    } else {
+        rule.mode == 2
+    };
+    if !expected {
+        return Err(Status::Denied.into());
+    }
+    let target = if rule.mode == 3 {
+        dynamic.ok_or_else(|| bad("missing dynamic target"))?
+    } else {
+        if dynamic.is_some() {
+            return Err(bad("unexpected flow target").into());
+        }
+        rule.target.clone().ok_or(Status::Denied)?
+    };
+    Ok(target)
+}
+
 /// The only Server-opened Channels on a forwarding-only Client are remote flows.
 pub async fn accept(state: Arc<State>) {
     while let Ok((mut send, mut recv)) = state.connection.accept_bi().await {
@@ -1177,6 +1182,32 @@ pub async fn accept(state: Arc<State>) {
 mod tests {
     use super::*;
     use crate::files::tests::Pair;
+    #[test]
+    fn channel_open_flow_direction_and_target_by_rule_mode() {
+        let target: Target = "127.0.0.1:843".parse().unwrap();
+        for mode in [1, 2, 3] {
+            let rule = Rule {
+                mode,
+                target: (mode != 3).then(|| target.clone()),
+                bind: None,
+            };
+            for on_server in [true, false] {
+                for supplied in [false, true] {
+                    let result = flow_target(&rule, on_server, supplied.then(|| target.clone()));
+                    if on_server == (mode == 2) {
+                        assert!(matches!(result, Err(Error::Status(Status::Denied))));
+                    } else if supplied != (mode == 3) {
+                        assert!(
+                            matches!(result, Err(Error::Protocol(f)) if f.code == Code::ProtocolViolation)
+                        );
+                    } else {
+                        assert_eq!(result.unwrap(), target);
+                    }
+                }
+            }
+        }
+    }
+
     fn reverse_rule(target: SocketAddr) -> Rule {
         Rule {
             mode: 2,

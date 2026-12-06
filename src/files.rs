@@ -855,6 +855,29 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_files_ready_closes_connection() {
+        timeout(Duration::from_secs(3), async {
+            let pair = Pair::start().await;
+            let server = pair.server.clone();
+            let task = tokio::spawn(async move {
+                let (mut send, mut recv) = server.accept_bi().await.unwrap();
+                let open = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT).await.unwrap().unwrap();
+                assert_eq!(open.kind, wire::CHANNEL_OPEN);
+                assert_eq!(crate::control::channel_kind(&open), Ok(KIND));
+                let ready = Message::new(wire::FILES_READY, vec![]);
+                for _ in 0..2 {
+                    wire::write_message(&mut send, &ready, DEFAULT_MESSAGE_LIMIT).await.unwrap();
+                }
+                server.closed().await
+            });
+            let budget = Budget::new(1);
+            let channel = Channel::open(&pair.client, DEFAULT_MESSAGE_LIMIT, &budget, OPEN_TIMEOUT).await.unwrap();
+            assert!(matches!(channel.wait_closed().await, Err(StreamError::Failure(f)) if f.code == Code::ProtocolViolation));
+            assert!(matches!(task.await.unwrap(), quinn::ConnectionError::ApplicationClosed(c) if c.error_code == Code::ProtocolViolation.varint()));
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn invalid_ready_or_fin_before_ready_closes_connection() {
         for bytes in [
             Some(wire::frame(

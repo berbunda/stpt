@@ -88,7 +88,7 @@ Tier RH acceptance scenarios, platform evidence and coverage limits are in [RH_R
 - [x] RJ001  Server privilege separation ← PJ001 ➕ 2026-10-13 ✅ 2026-12-05 ([native acceptance and scope](RJ001_DESIGN.md#acceptance-for-0724-1))
   - 0.7.24-0 binds the Windows listener in the supervisor and contains each restartable transport in a kill-on-close Job.
   - 0.7.24-1 completes Linux FUSE worker cleanup on broker loss.
-- [ ] RJ002  fuzzing of CBOR and protocol parsing ➕ 2026-10-13
+- [x] RJ002  fuzzing of CBOR and protocol parsing ➕ 2026-10-13 ✅ 2026-12-06 ([39 message types and verification results](ARCHITECTURE.md#rj002-message-parsing-inventory))
 - [ ] RJ003  Client escape-sequence protection ← PJ003 ➕ 2026-10-13
 - [ ] RJ004  sandboxing (seccomp, landlock) ➕ 2026-10-13
 - [ ] RJ005  keystroke timing obfuscation ← PJ005 ➕ 2026-10-13
