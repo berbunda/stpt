@@ -120,6 +120,25 @@ pub async fn serve(
         );
         return Ok(());
     }
+    // Reserve before create or takeover. The permit follows this relay, not the Session.
+    static COVER_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(32);
+    let _permit = if open.cover {
+        match COVER_SLOTS.try_acquire() {
+            Ok(slot) => Some(slot),
+            Err(_) => {
+                channel
+                    .audit
+                    .event(operation, action, "refused", Code::LimitExceeded as u64);
+                reject(
+                    &mut channel,
+                    Failure::new(Code::LimitExceeded, "terminal-cover capacity"),
+                );
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
     let (session, attachment) = match attach(&channel, &open, store).await {
         Ok(attached) => attached,
         Err(failure) => {
@@ -142,7 +161,7 @@ pub async fn serve(
         offset = attachment.offset,
         "attached"
     );
-    let result = relay(&mut channel, &session, attachment, store).await;
+    let result = relay(&mut channel, &session, attachment, store, open.cover).await;
     match &result {
         Ok(_) => channel.audit.event(operation, "attachment", "ended", 0),
         Err(Stop::Gone) => channel.audit.event(operation, "attachment", "lost", 0),
@@ -224,6 +243,12 @@ async fn attach(
     let session = session.filter(|s| s.owner_sid() == channel.rights.sid);
     let session =
         session.ok_or_else(|| Failure::new(Code::SessionNotFound, "attach: no such Session"))?;
+    if open.cover && !session.pty() {
+        return Err(Failure::new(
+            Code::ChannelRejected,
+            "terminal-cover requires a PTY",
+        ));
+    }
     let request = AttachRequest {
         creator: false,
         proof,
@@ -285,6 +310,7 @@ async fn relay(
     session: &Arc<Session>,
     attachment: crate::session::Attachment,
     store: &Store,
+    cover: bool,
 ) -> Result<End, Stop> {
     let codec = &channel.codec;
     let limit = channel.peer_limit;
@@ -296,31 +322,62 @@ async fn relay(
         modes: attachment.modes.clone(),
     };
     codec.write(send, &attached.to_message(), limit).await?;
-    for (kind, data) in &attachment.replay {
-        codec
-            .write(send, &terminal::data(*kind, data), limit)
-            .await?;
-    }
-    if attachment.redraw {
-        let session = session.clone();
-        tokio::spawn(async move { session.redraw().await });
-    }
-    let ended = match attachment.exited {
-        Some(exit) => {
-            codec.write(send, &exit.to_message(), limit).await?;
-            Ended::Exit(exit)
+    let ended = if cover {
+        let input = input(
+            codec,
+            session,
+            attachment.id,
+            false,
+            true,
+            &mut channel.recv,
+        );
+        covered_output(
+            codec,
+            send,
+            attachment,
+            limit,
+            || {
+                let session = session.clone();
+                tokio::spawn(async move { session.redraw().await });
+            },
+            store.policy.stall_limit,
+            input,
+        )
+        .await?
+    } else {
+        for (kind, data) in &attachment.replay {
+            codec
+                .write(send, &terminal::data(*kind, data), limit)
+                .await?;
         }
-        None => {
-            let (mut events, mut end) = (attachment.events, attachment.end);
-            let read_only = attachment.read_only;
-            let input = input(codec, session, attachment.id, read_only, &mut channel.recv);
-            let output = output(codec, send, &mut events, &mut end, limit);
-            match first(input, output).await? {
-                None => {
-                    let _ = channel.send.finish();
-                    return Ok(End::Detached);
+        if attachment.redraw {
+            let session = session.clone();
+            tokio::spawn(async move { session.redraw().await });
+        }
+        match attachment.exited {
+            Some(exit) => {
+                codec.write(send, &exit.to_message(), limit).await?;
+                Ended::Exit(exit)
+            }
+            None => {
+                let (mut events, mut end) = (attachment.events, attachment.end);
+                let read_only = attachment.read_only;
+                let input = input(
+                    codec,
+                    session,
+                    attachment.id,
+                    read_only,
+                    false,
+                    &mut channel.recv,
+                );
+                let output = output(codec, send, &mut events, &mut end, limit);
+                match first(input, output).await? {
+                    None => {
+                        let _ = channel.send.finish();
+                        return Ok(End::Detached);
+                    }
+                    Some(ended) => ended,
                 }
-                Some(ended) => ended,
             }
         }
     };
@@ -329,12 +386,21 @@ async fn relay(
             let _ = channel.send.finish();
             // Messages of the Client that crossed TERMINAL_EXIT are ignored; its FIN
             // confirms the exit status (§14.10, §15.7).
-            let confirmed = loop {
-                match channel.recv.read_chunk(usize::MAX, true).await {
-                    Ok(Some(_)) => continue,
-                    Ok(None) => break true,
-                    Err(_) => break false,
+            let confirmation = async {
+                loop {
+                    match channel.recv.read_chunk(usize::MAX, true).await {
+                        Ok(Some(_)) => continue,
+                        Ok(None) => break true,
+                        Err(_) => break false,
+                    }
                 }
+            };
+            let confirmed = if cover {
+                tokio::time::timeout(store.policy.stall_limit, confirmation)
+                    .await
+                    .unwrap_or(false)
+            } else {
+                confirmation.await
             };
             if confirmed {
                 session.exit_delivered(store);
@@ -403,12 +469,99 @@ async fn output(
     }
 }
 
+/// Consume replay and then the bounded live queue on the same clock.
+/// A slow writer holds just one piece plus the current frame.
+async fn covered_output(
+    codec: &crate::channel_data::Codec,
+    send: &mut SendStream,
+    mut attachment: crate::session::Attachment,
+    limit: u64,
+    mut request_redraw: impl FnMut(),
+    stall: std::time::Duration,
+    input: impl Future<Output = Result<(), Stop>>,
+) -> Result<Ended, Stop> {
+    // Poll input between writes. A Client FIN must never cancel a partial frame.
+    tokio::pin!(input);
+    use crate::cover;
+    let mut clock = cover::Clock::new();
+    let mut replay = attachment.replay.into_iter();
+    let mut piece = None;
+    let mut pos = 0;
+    let mut exit = attachment.exited;
+    let mut redraw = attachment.redraw;
+    loop {
+        tokio::select! {
+            biased;
+            changed = attachment.end.changed() => {
+                let code = if changed.is_ok() { *attachment.end.borrow() } else { None };
+                return Ok(Ended::ByServer(code.unwrap_or(Code::NoError)));
+            }
+            () = clock.tick() => {}
+            result = &mut input => {
+                result?;
+                return Ok(Ended::ByServer(Code::NoError));
+            }
+        }
+        let mut data = Vec::with_capacity(cover::MAX);
+        while data.len() < cover::MAX {
+            if piece.is_none() {
+                piece = replay.next();
+                if piece.is_none() {
+                    if redraw {
+                        redraw = false;
+                        request_redraw();
+                    }
+                    if exit.is_some() {
+                        break;
+                    }
+                    match attachment.events.try_recv() {
+                        Ok(Event::Output(next)) => piece = Some(next),
+                        Ok(Event::Exit(status)) => {
+                            exit = Some(status);
+                            break;
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            return Ok(Ended::ByServer(
+                                attachment.end.borrow().unwrap_or(Code::NoError),
+                            ));
+                        }
+                    }
+                }
+            }
+            let (_, bytes) = piece.as_ref().unwrap();
+            let take = (cover::MAX - data.len()).min(bytes.len() - pos);
+            data.extend_from_slice(&bytes[pos..pos + take]);
+            pos += take;
+            if pos == bytes.len() {
+                piece = None;
+                pos = 0;
+            }
+        }
+        let finishing = if data.is_empty() { exit } else { None };
+        let message = match finishing {
+            Some(status) => status.to_message(),
+            None => cover::cell(&data),
+        };
+        tokio::time::timeout(stall, codec.write(send, &message, limit))
+            .await
+            .map_err(|_| {
+                Stop::Reset(Failure::new(Code::Timeout, "terminal-cover write stalled"))
+            })??;
+        if let Some(status) = finishing {
+            return Ok(Ended::Exit(status));
+        }
+        clock.sent(tokio::time::Instant::now());
+    }
+}
+
 /// Input of the Client until its FIN (§14.7–§14.9, §15.9).
 async fn input(
     codec: &crate::channel_data::Codec,
     session: &Session,
     id: u64,
     read_only: bool,
+    cover: bool,
     recv: &mut RecvStream,
 ) -> Result<(), Stop> {
     let pty = session.pty();
@@ -426,7 +579,12 @@ async fn input(
         }
         match message.kind {
             TERMINAL_DATA if eof => return violation("TERMINAL_DATA after TERMINAL_EOF"),
-            TERMINAL_DATA => session.input(id, terminal::data_of(&message)?).await,
+            TERMINAL_DATA | crate::cover::CELL => {
+                let data = crate::cover::data(&message, cover)?;
+                if !data.is_empty() {
+                    session.input(id, data).await;
+                }
+            }
             TERMINAL_EOF if pty => return violation("TERMINAL_EOF on a Channel with a PTY"),
             TERMINAL_EOF if eof => return violation("second TERMINAL_EOF"),
             TERMINAL_EOF => {
@@ -466,4 +624,87 @@ pub(crate) fn signal_of(message: &Message) -> Result<Signal, Failure> {
             .ok_or_else(invalid),
         _ => Err(invalid()),
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn test_output(
+    mut send: SendStream,
+    mut events: mpsc::Receiver<Event>,
+    cover: bool,
+    replay: Vec<crate::buffer::Piece>,
+) {
+    let (_keep, mut end) = watch::channel(None);
+    let codec = crate::channel_data::Codec::default();
+    let result = if cover {
+        let attachment = crate::session::Attachment {
+            id: 1,
+            read_only: false,
+            offset: 0,
+            replay,
+            exited: None,
+            events,
+            end,
+            redraw: false,
+            modes: vec![],
+        };
+        covered_output(
+            &codec,
+            &mut send,
+            attachment,
+            DEFAULT_MESSAGE_LIMIT,
+            || unreachable!(),
+            std::time::Duration::from_secs(2),
+            std::future::pending(),
+        )
+        .await
+    } else {
+        output(
+            &codec,
+            &mut send,
+            &mut events,
+            &mut end,
+            DEFAULT_MESSAGE_LIMIT,
+        )
+        .await
+    };
+    assert!(matches!(result, Ok(Ended::Exit(Exit::Code(0)))));
+    send.finish().unwrap();
+}
+
+#[tokio::test]
+async fn rj005_stalled_cover_write() {
+    let pair = crate::files::tests::Pair::start().await;
+    let (mut client, _recv) = pair.client.open_bi().await.unwrap();
+    client.write_all(&[1]).await.unwrap();
+    let (mut send, _input) = pair.server.accept_bi().await.unwrap();
+    pair.server.set_send_window(0);
+    let (_keep, end) = watch::channel(None);
+    let (_events, events) = mpsc::channel(1);
+    let attachment = crate::session::Attachment {
+        id: 1,
+        read_only: false,
+        offset: 0,
+        replay: vec![],
+        exited: None,
+        events,
+        end,
+        redraw: false,
+        modes: vec![],
+    };
+    let codec = crate::channel_data::Codec::default();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        covered_output(
+            &codec,
+            &mut send,
+            attachment,
+            DEFAULT_MESSAGE_LIMIT,
+            || unreachable!(),
+            std::time::Duration::from_millis(100),
+            std::future::pending(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result,Err(Stop::Reset(f)) if f.code==Code::Timeout));
 }

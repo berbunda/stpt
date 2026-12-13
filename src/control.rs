@@ -87,6 +87,14 @@ pub fn check(kind: u64, sender: Sender, state: State) -> Result<(), Failure> {
     }
 }
 
+pub fn check_request(kind: u64, history_selected: bool) -> Result<(), Failure> {
+    check(kind, Sender::Client, State::Authenticated)?;
+    if kind == crate::wire::SESSION_HISTORY && !history_selected {
+        return Err(Failure::violation("Session history not negotiated"));
+    }
+    Ok(())
+}
+
 /// Whether a permitted Client message in the Authenticated state is a request (§8.4).
 pub fn is_request(kind: u64) -> bool {
     matches!(

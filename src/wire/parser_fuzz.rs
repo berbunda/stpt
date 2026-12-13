@@ -113,6 +113,8 @@ fn corpus() -> Vec<Message> {
         }
         .resize_message(),
         terminal::data(TERMINAL_DATA, b"sample"),
+        crate::cover::cell(b"sample"),
+        crate::cover::cell(&[]),
         terminal::data(TERMINAL_STDERR, &[0, 0xff, 0x80]),
         terminal::signal(1),
         terminal::eof(),
@@ -205,26 +207,13 @@ fn file_request_fields_by_operation() {
     }
 }
 
-fn auth_request_cases() -> [Message; 3] {
+fn auth_request_cases() -> [Message; 2] {
+    let user = auth::UserKey::generate();
     [
-        hello::AUTH_PUBLICKEY_ED25519,
-        auth::FIDO2,
-        auth::CERTIFICATE,
+        user.request(&[1; 32], "alice").to_message(),
+        user.signed_request(&[2; 32], "alice", vec![vec![1].into()])
+            .to_message(),
     ]
-    .map(|method| {
-        let mut fields = vec![
-            (0, Value::Uint(method)),
-            (1, Value::Text("alice".into())),
-            (2, Value::Bytes(vec![1; 32])),
-            (3, Value::Bytes(vec![2; 64])),
-        ];
-        match method {
-            auth::FIDO2 => fields.push((4, Value::Bytes(vec![0; 37]))),
-            auth::CERTIFICATE => fields.push((5, Value::Array(vec![Value::Bytes(vec![1])]))),
-            _ => {}
-        }
-        Message::new(AUTH_REQUEST, fields)
-    })
 }
 
 #[test]
@@ -255,7 +244,7 @@ fn auth_request_field_contracts() {
             m.body.push((Value::Uint(key), value));
             m
         };
-        for (key, len) in [(2, 32), (3, 64), (4, 37)] {
+        for (key, len) in [(2, 1974), (3, 3309)] {
             if seed.field(key).is_some() {
                 for n in [len - 1, len + 1] {
                     check(&with(key, Value::Bytes(vec![0; n])), invalid);
@@ -639,7 +628,7 @@ fn valid_hello_maps(m: &Message) -> bool {
     valid_caps && valid_limits
 }
 
-fn parse_body(m: &Message) -> Option<bool> {
+pub(crate) fn parse_body(m: &Message) -> Option<bool> {
     Some(match m.kind {
         CLIENT_HELLO => {
             let valid_versions = matches!(m.field(0), Some(Value::Array(v))
@@ -783,6 +772,11 @@ fn parse_body(m: &Message) -> Option<bool> {
             parsed.is_ok()
         }
         TERMINAL_RESIZE => check_resize(m),
+        crate::cover::CELL => {
+            let valid = matches!(m.field(0),Some(Value::Bytes(b)) if b.len()==255 && b[0]<255 && b.iter().skip(1+usize::from(b[0])).all(|&x| x==0));
+            assert_eq!(crate::cover::bytes(m).is_ok(), valid);
+            valid
+        }
         TERMINAL_DATA | TERMINAL_STDERR => {
             let expected = match m.field(0) {
                 Some(Value::Bytes(bytes)) if !bytes.is_empty() => Ok(bytes.as_slice()),

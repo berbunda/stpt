@@ -1,0 +1,22 @@
+#!/usr/bin/make -f
+%:
+	dh $@
+
+override_dh_auto_install:
+	install -Dm755 stpt debian/stpt/usr/bin/stpt
+	install -Dm644 debian/server.toml debian/stpt/etc/stpt/server.toml
+	install -d -m755 debian/stpt/etc/stpt/authorized_keys
+	install -d debian/stpt/usr/share/man
+	./stpt man debian/stpt/usr/share/man/man1
+	install -d debian/stpt/usr/share/bash-completion/completions
+	./stpt completions bash > debian/stpt/usr/share/bash-completion/completions/stpt
+	install -d debian/stpt/usr/share/zsh/vendor-completions
+	./stpt completions zsh > debian/stpt/usr/share/zsh/vendor-completions/_stpt
+	install -d debian/stpt/usr/share/fish/vendor_completions.d
+	./stpt completions fish > debian/stpt/usr/share/fish/vendor_completions.d/stpt.fish
+
+override_dh_installsystemd:
+	dh_installsystemd --no-enable --no-start
+
+override_dh_strip:
+	dh_strip --no-automatic-dbgsym

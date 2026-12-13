@@ -71,7 +71,7 @@ impl Opening {
         let last_field = match m.kind {
             0 => 1,
             wire::CHANNEL_OPEN => match m.field(0).and_then(Value::as_uint) {
-                Some(control::TERMINAL) => 9,
+                Some(control::TERMINAL) => 10,
                 Some(forwarding::RULE) => 3,
                 Some(forwarding::FLOW) => 2,
                 _ => 0,

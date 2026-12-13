@@ -1,6 +1,6 @@
 //! TLS 1.3 profile of a Connection (PROTOCOL.md §6.2–§6.5, §9.1).
 //!
-//! Server credentials are raw Ed25519/ML-DSA-65 keys or organizational Ed25519 certificates.
+//! Server credentials are profile-bound ML-DSA raw keys or organizational certificates.
 //! User authentication follows TLS. Early data and session resumption are disabled.
 
 use std::sync::{Arc, Mutex};
@@ -11,25 +11,48 @@ use rustls::crypto::{CryptoProvider, aws_lc_rs as provider};
 use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
 use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConfig, DigitallySignedStruct, NamedGroup, ServerConfig, SignatureScheme};
+use rustls::{ClientConfig, DigitallySignedStruct, ServerConfig, SignatureScheme};
 
-use crate::identity::{Fingerprint, PublicKey, ServerKey};
+use crate::identity::{Fingerprint, PublicKey, ServerAlgorithm, ServerKey};
 
 /// ALPN token (§6.3).
 pub const ALPN: &[u8] = b"stpt";
 
-/// Cipher suites and key exchange groups of §6.2, in order of preference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransportProfile {
+    #[default]
+    Baseline,
+    Enhanced,
+}
+
+impl TransportProfile {
+    pub fn algorithm(self) -> ServerAlgorithm {
+        match self {
+            Self::Baseline => ServerAlgorithm::MlDsa65,
+            Self::Enhanced => ServerAlgorithm::MlDsa87,
+        }
+    }
+
+    pub(crate) fn provider(self) -> Arc<CryptoProvider> {
+        use provider::cipher_suite;
+        let group = match self {
+            Self::Baseline => provider::kx_group::X25519MLKEM768,
+            Self::Enhanced => provider::kx_group::SECP384R1MLKEM1024,
+        };
+        Arc::new(CryptoProvider {
+            cipher_suites: vec![
+                cipher_suite::TLS13_AES_256_GCM_SHA384,
+                cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+            ],
+            kx_groups: vec![group],
+            ..provider::default_provider()
+        })
+    }
+}
+
 pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
-    use provider::{cipher_suite, kx_group};
-    Arc::new(CryptoProvider {
-        cipher_suites: vec![
-            cipher_suite::TLS13_AES_128_GCM_SHA256,
-            cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-            cipher_suite::TLS13_AES_256_GCM_SHA384,
-        ],
-        kx_groups: vec![kx_group::X25519MLKEM768, kx_group::X25519],
-        ..provider::default_provider()
-    })
+    TransportProfile::Baseline.provider()
 }
 
 /// TLS configuration of the Server.
@@ -53,10 +76,7 @@ pub(crate) fn server_config_with(provider: Arc<CryptoProvider>, key: &ServerKey)
     config
 }
 
-/// Presents the Server key, but only to a Client whose key exchange preference
-/// lets the Server select X25519MLKEM768 whenever the Client supports it (§6.2).
-/// rustls selects the first supported group in the Client's order and has no option
-/// to override it, so the handshake is aborted instead.
+/// Presents the configured Server identity.
 #[derive(Debug)]
 struct ServerIdentity {
     certified: Arc<CertifiedKey>,
@@ -64,11 +84,10 @@ struct ServerIdentity {
 }
 
 impl ResolvesServerCert for ServerIdentity {
-    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        if !hybrid_selected(client_hello.named_groups().unwrap_or_default()) {
-            tracing::debug!("TLS: Client supports X25519MLKEM768 but prefers X25519");
-            return None;
-        }
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        self.certified
+            .key
+            .choose_scheme(hello.signature_schemes())?;
         Some(self.certified.clone())
     }
 
@@ -77,29 +96,15 @@ impl ResolvesServerCert for ServerIdentity {
     }
 }
 
-/// Whether choosing the first group of the Client that the Server supports yields
-/// X25519MLKEM768 if the Client offers it.
-fn hybrid_selected(client_groups: &[NamedGroup]) -> bool {
-    let position = |group| client_groups.iter().position(|g| *g == group);
-    match (
-        position(NamedGroup::X25519MLKEM768),
-        position(NamedGroup::X25519),
-    ) {
-        (Some(hybrid), Some(classic)) => hybrid < classic,
-        _ => true,
-    }
-}
-
 /// TLS configuration of the Client; `check` decides whether the Server key is trusted.
-pub fn client_config(check: Arc<ServerKeyCheck>, require_hybrid: bool) -> ClientConfig {
-    let mut provider = crypto_provider();
-    if require_hybrid {
-        Arc::make_mut(&mut provider).kx_groups = vec![provider::kx_group::X25519MLKEM768];
-    }
-    client_config_with(provider, check)
+pub fn client_config(check: Arc<ServerKeyCheck>) -> ClientConfig {
+    client_config_with(crypto_provider(), check)
 }
 
-fn client_config_with(provider: Arc<CryptoProvider>, check: Arc<ServerKeyCheck>) -> ClientConfig {
+pub(crate) fn client_config_with(
+    provider: Arc<CryptoProvider>,
+    check: Arc<ServerKeyCheck>,
+) -> ClientConfig {
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("provider supports TLS 1.3")
@@ -140,24 +145,19 @@ pub enum Verdict {
 pub struct ServerKeyCheck {
     authority: Option<Arc<crate::pki::Authority>>,
     expected: Expected,
-    require_ml_dsa_65: bool,
+    pub(crate) scheme: SignatureScheme,
     outcome: Mutex<Option<(PublicKey, Verdict)>>,
 }
 
 impl ServerKeyCheck {
     pub fn new(expected: Expected) -> Arc<Self> {
-        Self::with_policy(expected, false)
+        Self::for_profile(expected, TransportProfile::Baseline)
     }
 
-    pub fn with_policy(expected: Expected, required: bool) -> Arc<Self> {
-        let require_ml_dsa_65 = required
-            || expected
-                .stored
-                .as_ref()
-                .is_some_and(PublicKey::is_ml_dsa_65);
+    pub fn for_profile(expected: Expected, profile: TransportProfile) -> Arc<Self> {
         Arc::new(Self {
             expected,
-            require_ml_dsa_65,
+            scheme: profile.algorithm().scheme(),
             authority: None,
             outcome: Mutex::new(None),
         })
@@ -166,6 +166,7 @@ impl ServerKeyCheck {
     pub fn for_ca(
         authority: Arc<crate::pki::Authority>,
         fingerprint: Option<Fingerprint>,
+        profile: TransportProfile,
     ) -> Arc<Self> {
         Arc::new(Self {
             authority: Some(authority),
@@ -173,7 +174,7 @@ impl ServerKeyCheck {
                 stored: None,
                 fingerprint,
             },
-            require_ml_dsa_65: false,
+            scheme: profile.algorithm().scheme(),
             outcome: Mutex::new(None),
         })
     }
@@ -226,6 +227,9 @@ impl ServerCertVerifier for ServerKeyCheck {
                     )
                 })?;
             let key = verified.key;
+            if key.server_algorithm().map(ServerAlgorithm::scheme) != Some(self.scheme) {
+                return rejected();
+            }
             let verdict = if let Some(expected) = self.expected.fingerprint
                 && expected != key.fingerprint()
             {
@@ -245,9 +249,7 @@ impl ServerCertVerifier for ServerKeyCheck {
             return rejected();
         }
         let presented = PublicKey::from_spki(end_entity.as_ref());
-        if !presented.is_ml_dsa_65()
-            && (self.require_ml_dsa_65 || crate::auth::ed25519_raw(&presented).is_none())
-        {
+        if presented.server_algorithm().map(ServerAlgorithm::scheme) != Some(self.scheme) {
             return rejected();
         }
         let verdict = self.verdict(&presented);
@@ -299,13 +301,7 @@ impl ServerCertVerifier for ServerKeyCheck {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        if self.authority.is_some() {
-            vec![SignatureScheme::ED25519]
-        } else if self.require_ml_dsa_65 {
-            vec![SignatureScheme::ML_DSA_65]
-        } else {
-            vec![SignatureScheme::ML_DSA_65, SignatureScheme::ED25519]
-        }
+        vec![self.scheme]
     }
 
     fn requires_raw_public_keys(&self) -> bool {
@@ -328,18 +324,20 @@ mod tests {
     /// Handshake with a Client expecting `expected`; returns the outcome of its check.
     fn check(expected: Expected, key: &ServerKey) -> (bool, Option<(PublicKey, Verdict)>) {
         let check = ServerKeyCheck::new(expected);
-        let ok = handshake(client_config(check.clone(), false), server_config(key)).is_ok();
+        let ok = handshake(client_config(check.clone()), server_config(key)).is_ok();
         (ok, check.outcome())
     }
 
     #[test]
     fn required_ml_dsa_rejects_even_a_matching_ed25519_fingerprint() {
-        let key = ServerKey::generate().public_key();
+        let key =
+            PublicKey::from_base64("MCowBQYDK2VwAyEAk9YxouLpNL+A/ZjwtDwMeKhGGVbPOnq2vhNQXSwd7Q4=")
+                .unwrap();
         let expected = Expected {
             stored: None,
             fingerprint: Some(key.fingerprint()),
         };
-        let check = ServerKeyCheck::with_policy(expected, true);
+        let check = ServerKeyCheck::new(expected);
         assert_eq!(
             check.supported_verify_schemes(),
             [SignatureScheme::ML_DSA_65]
@@ -409,15 +407,22 @@ mod tests {
         while c.is_handshaking() || s.is_handshaking() {
             let mut buf = Vec::new();
             c.write_tls(&mut buf).unwrap();
-            s.read_tls(&mut buf.as_slice()).unwrap();
-            s.process_new_packets()?;
-            let mut buf = Vec::new();
-            s.write_tls(&mut buf).unwrap();
-            if buf.is_empty() && !c.wants_write() {
-                break;
+            let mut input = buf.as_slice();
+            while !input.is_empty() {
+                assert!(s.read_tls(&mut input).unwrap() > 0);
+                s.process_new_packets()?;
             }
-            c.read_tls(&mut buf.as_slice()).unwrap();
-            c.process_new_packets()?;
+            buf.clear();
+            s.write_tls(&mut buf).unwrap();
+            let mut input = buf.as_slice();
+            while !input.is_empty() {
+                assert!(c.read_tls(&mut input).unwrap() > 0);
+                c.process_new_packets()?;
+            }
+            assert!(
+                !c.is_handshaking() && !s.is_handshaking() || c.wants_write() || s.wants_write(),
+                "stalled TLS handshake"
+            );
         }
         Ok((c, s))
     }
@@ -426,7 +431,7 @@ mod tests {
     fn profile() {
         let key = ServerKey::generate();
         let (c, s) = handshake(
-            client_config(trusting(key.public_key()), false),
+            client_config(trusting(key.public_key())),
             server_config(&key),
         )
         .unwrap();
@@ -434,47 +439,72 @@ mod tests {
         assert_eq!(c.alpn_protocol(), Some(ALPN));
         assert_eq!(s.alpn_protocol(), Some(ALPN));
         let group = c.negotiated_key_exchange_group().unwrap().name();
-        assert_eq!(group, NamedGroup::X25519MLKEM768);
+        assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
         assert_eq!(
             c.negotiated_cipher_suite().unwrap().suite(),
-            rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+            rustls::CipherSuite::TLS13_AES_256_GCM_SHA384
         );
     }
 
     #[test]
-    fn hybrid_preference() {
-        use NamedGroup::*;
-        assert!(hybrid_selected(&[X25519MLKEM768, X25519]));
-        assert!(hybrid_selected(&[secp256r1, X25519MLKEM768, X25519]));
-        assert!(hybrid_selected(&[X25519]));
-        assert!(hybrid_selected(&[X25519MLKEM768]));
-        assert!(!hybrid_selected(&[X25519, X25519MLKEM768]));
+    fn transport_groups_and_suites() {
+        use provider::cipher_suite::*;
+        for (profile, id) in [
+            (TransportProfile::Baseline, 0x11ec_u16),
+            (TransportProfile::Enhanced, 0x11ed),
+        ] {
+            let key = ServerKey::generate_for(profile.algorithm());
+            let provider = profile.provider();
+            assert_eq!(provider.kx_groups.len(), 1);
+            assert_eq!(provider.cipher_suites.len(), 2);
+            for suite in [
+                TLS13_AES_256_GCM_SHA384,
+                TLS13_CHACHA20_POLY1305_SHA256,
+                TLS13_AES_128_GCM_SHA256,
+            ] {
+                let mut client = provider.clone();
+                Arc::make_mut(&mut client).cipher_suites = vec![suite];
+                let result = handshake(
+                    client_config_with(
+                        client,
+                        ServerKeyCheck::for_profile(
+                            Expected {
+                                stored: Some(key.public_key()),
+                                fingerprint: None,
+                            },
+                            profile,
+                        ),
+                    ),
+                    server_config_with(provider.clone(), &key),
+                );
+                if suite.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256 {
+                    assert!(result.is_err());
+                } else {
+                    let (c, _) = result.unwrap();
+                    assert_eq!(
+                        u16::from(c.negotiated_key_exchange_group().unwrap().name()),
+                        id
+                    );
+                    assert_eq!(c.negotiated_cipher_suite().unwrap().suite(), suite.suite());
+                }
+            }
+        }
     }
 
     #[test]
-    fn client_preferring_x25519_over_hybrid_is_rejected() {
-        let key = ServerKey::generate();
-        let mut groups = crypto_provider().kx_groups.clone();
-        groups.reverse();
-        let provider = CryptoProvider {
-            kx_groups: groups,
-            ..(*crypto_provider()).clone()
-        };
-        let client = client_config_with(Arc::new(provider), trusting(key.public_key()));
-        assert!(handshake(client, server_config(&key)).is_err());
-    }
-
-    #[test]
-    fn client_without_hybrid_gets_x25519() {
+    fn client_without_hybrid_is_rejected() {
         let key = ServerKey::generate();
         let provider = CryptoProvider {
             kx_groups: vec![provider::kx_group::X25519],
             ..(*crypto_provider()).clone()
         };
         let client = client_config_with(Arc::new(provider), trusting(key.public_key()));
-        let (c, _) = handshake(client, server_config(&key)).unwrap();
-        let group = c.negotiated_key_exchange_group().unwrap().name();
-        assert_eq!(group, NamedGroup::X25519);
+        assert!(matches!(
+            handshake(client, server_config(&key)),
+            Err(rustls::Error::PeerIncompatible(
+                rustls::PeerIncompatible::NoKxGroupsInCommon
+            ))
+        ));
     }
 
     #[test]
@@ -483,7 +513,7 @@ mod tests {
         let other = ServerKey::generate();
         assert_ne!(key.public_key(), other.public_key());
         let err = handshake(
-            client_config(trusting(other.public_key()), false),
+            client_config(trusting(other.public_key())),
             server_config(&key),
         )
         .unwrap_err();
@@ -496,7 +526,7 @@ mod tests {
     #[test]
     fn other_alpn_is_rejected() {
         let key = ServerKey::generate();
-        let mut client = client_config(trusting(key.public_key()), false);
+        let mut client = client_config(trusting(key.public_key()));
         client.alpn_protocols = vec![b"h3".to_vec()];
         let err = handshake(client, server_config(&key)).unwrap_err();
         assert_eq!(err, rustls::Error::NoApplicationProtocol);

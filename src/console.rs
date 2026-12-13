@@ -1,6 +1,6 @@
 //! The Client's local terminal: raw mode, window size, input and output as bytes.
 //!
-//! Output is written unchanged (PROTOCOL.md §14.7). On Windows it goes to the console
+//! The caller selects the bytes for each destination. On Windows output goes to the console
 //! with WriteFile in the UTF-8 code page, as the console API of the standard library
 //! accepts only valid UTF-8; console input is read with ReadConsoleW, as the standard
 //! library would end the input at Ctrl+Z, which is an ordinary key for the Server.
@@ -8,6 +8,10 @@
 use std::io;
 
 use crate::terminal::Size;
+
+#[cfg(windows)]
+pub(crate) use sys::{cursor_visibility, restore_text_attributes, text_attributes};
+pub(crate) use sys::{output_id, shared_output_terminal};
 
 /// Local terminal settings for a terminal Channel, restored when dropped.
 pub struct Console {
@@ -64,10 +68,14 @@ pub fn write_err(data: &[u8]) -> io::Result<()> {
 
 /// Reads standard input in its own thread and hands each piece to `deliver`, then
 /// `None` at its end; stops when `deliver` returns false.
-pub fn read_input(mut deliver: impl FnMut(Option<Vec<u8>>) -> bool + Send + 'static) {
-    std::thread::spawn(move || {
+pub fn read_input(
+    mut deliver: impl FnMut(Option<Vec<u8>>) -> bool + Send + 'static,
+) -> InputReader {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopping = stop.clone();
+    let thread = std::thread::spawn(move || {
         let mut reader = sys::Input::new();
-        loop {
+        while !stopping.load(std::sync::atomic::Ordering::Acquire) {
             match reader.read() {
                 Ok(Some(data)) if data.is_empty() => continue,
                 Ok(Some(data)) => {
@@ -82,11 +90,34 @@ pub fn read_input(mut deliver: impl FnMut(Option<Vec<u8>>) -> bool + Send + 'sta
             }
         }
     });
+    InputReader { stop, thread }
+}
+
+pub struct InputReader {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl InputReader {
+    /// The input receiver has been dropped, so a pending channel send can finish.
+    pub fn stop(self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(windows)]
+        while !self.thread.is_finished() {
+            use std::os::windows::io::AsRawHandle;
+            // SAFETY: the joined thread owns any pending ReadConsoleW or ReadFile.
+            unsafe {
+                windows_sys::Win32::System::IO::CancelSynchronousIo(self.thread.as_raw_handle());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let _ = self.thread.join();
+    }
 }
 
 #[cfg(unix)]
 mod sys {
-    use std::io::{self, IsTerminal, Read, Write};
+    use std::io::{self, IsTerminal, Write};
     use std::os::fd::AsRawFd;
 
     use nix::pty::Winsize;
@@ -95,6 +126,31 @@ mod sys {
     use crate::terminal::Size;
 
     pub struct Saved(Option<Termios>);
+
+    pub(crate) fn output_id(stderr: bool) -> io::Result<Option<u64>> {
+        use std::os::fd::AsFd;
+        let (out, err) = (io::stdout(), io::stderr());
+        let fd = if stderr { err.as_fd() } else { out.as_fd() };
+        if !fd.is_terminal() {
+            return Ok(None);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // TIOCGDEV resolves aliases such as /dev/tty to the underlying tty.
+            nix::ioctl_read_bad!(tty_device, nix::libc::TIOCGDEV, u32);
+            let mut device = 0;
+            // SAFETY: the standard descriptor is open and device is writable.
+            if unsafe { tty_device(fd.as_raw_fd(), &mut device) }.is_ok() {
+                return Ok(Some(device.into()));
+            }
+        }
+        use nix::sys::stat::fstat;
+        Ok(Some(fstat(fd)?.st_rdev as u64))
+    }
+
+    pub(crate) fn shared_output_terminal(ids: [Option<u64>; 2]) -> bool {
+        ids[0].is_some() && ids[0] == ids[1]
+    }
 
     pub fn setup(raw: bool) -> io::Result<Saved> {
         let stdin = io::stdin();
@@ -185,7 +241,22 @@ mod sys {
 
         /// The next piece of input; `None` at its end.
         pub fn read(&mut self) -> io::Result<Option<Vec<u8>>> {
-            match io::stdin().lock().read(&mut self.0)? {
+            // A bounded poll lets handoff join this thread before returning the tty.
+            let mut fd = nix::libc::pollfd {
+                fd: io::stdin().as_raw_fd(),
+                events: nix::libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: fd is a valid one-element poll array.
+            match unsafe { nix::libc::poll(&mut fd, 1, 50) } {
+                0 => return Ok(Some(Vec::new())),
+                -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {
+                    return Ok(Some(Vec::new()));
+                }
+                -1 => return Err(io::Error::last_os_error()),
+                _ => {}
+            }
+            match nix::unistd::read(io::stdin(), &mut self.0)? {
                 0 => Ok(None),
                 n => Ok(Some(self.0[..n].to_vec())),
             }
@@ -213,6 +284,21 @@ mod sys {
 
     const CP_UTF8: u32 = 65001;
 
+    pub(crate) fn output_id(stderr: bool) -> io::Result<Option<u64>> {
+        let h = handle(if stderr {
+            STD_ERROR_HANDLE
+        } else {
+            STD_OUTPUT_HANDLE
+        });
+        Ok(mode(h).map(|_| h as usize as u64))
+    }
+
+    pub(crate) fn shared_output_terminal(ids: [Option<u64>; 2]) -> bool {
+        // A process attaches to one Windows console. Separate standard handles
+        // can write to that console even when their handle values differ.
+        ids.iter().all(Option::is_some)
+    }
+
     fn handle(which: STD_HANDLE) -> HANDLE {
         // SAFETY: GetStdHandle has no preconditions.
         unsafe { GetStdHandle(which) }
@@ -227,16 +313,52 @@ mod sys {
 
     pub struct Saved {
         input: Option<CONSOLE_MODE>,
-        output: Option<(CONSOLE_MODE, u32)>,
+        outputs: Vec<(std::os::windows::io::OwnedHandle, CONSOLE_MODE)>,
+        code_page: Option<u32>,
+    }
+
+    pub(crate) fn cursor_visibility(stderr: bool) -> Option<bool> {
+        use windows_sys::Win32::System::Console::{CONSOLE_CURSOR_INFO, GetConsoleCursorInfo};
+        let output = handle(if stderr {
+            STD_ERROR_HANDLE
+        } else {
+            STD_OUTPUT_HANDLE
+        });
+        let mut info = CONSOLE_CURSOR_INFO::default();
+        // SAFETY: info is writable and the standard handle remains open.
+        (unsafe { GetConsoleCursorInfo(output, &mut info) } != 0).then_some(info.bVisible != 0)
+    }
+
+    pub(crate) fn text_attributes(stderr: bool) -> Option<u16> {
+        let output = handle(if stderr {
+            STD_ERROR_HANDLE
+        } else {
+            STD_OUTPUT_HANDLE
+        });
+        let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
+        // SAFETY: the standard handle remains open and info is writable.
+        (unsafe { GetConsoleScreenBufferInfo(output, &mut info) } != 0).then_some(info.wAttributes)
+    }
+
+    pub(crate) fn restore_text_attributes(output: HANDLE, value: u16) -> io::Result<()> {
+        // SAFETY: output identifies the console from which the attribute word was read.
+        if unsafe { windows_sys::Win32::System::Console::SetConsoleTextAttribute(output, value) }
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 
     pub fn setup(raw: bool) -> io::Result<Saved> {
         let mut saved = Saved {
             input: None,
-            output: None,
+            outputs: Vec::new(),
+            code_page: None,
         };
-        let out = handle(STD_OUTPUT_HANDLE);
-        if let Some(old) = mode(out) {
+        for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let out = handle(which);
+            let Some(old) = mode(out) else { continue };
             let mut new = old | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
             if raw {
                 // A remote PTY sends CR LF itself.
@@ -244,9 +366,24 @@ mod sys {
             }
             // SAFETY: plain calls on the console handle.
             unsafe {
-                saved.output = Some((old, GetConsoleOutputCP()));
-                SetConsoleMode(out, new);
-                SetConsoleOutputCP(CP_UTF8);
+                if new != old {
+                    use std::os::windows::io::BorrowedHandle;
+                    let original = BorrowedHandle::borrow_raw(out).try_clone_to_owned()?;
+                    if SetConsoleMode(out, new) == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    saved.outputs.push((original, old));
+                }
+                let cp = GetConsoleOutputCP();
+                if cp == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if cp != CP_UTF8 {
+                    if SetConsoleOutputCP(CP_UTF8) == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    saved.code_page = Some(cp);
+                }
             }
         }
         let input = handle(STD_INPUT_HANDLE);
@@ -266,8 +403,11 @@ mod sys {
         fn drop(&mut self) {
             // SAFETY: plain calls on the console handles.
             unsafe {
-                if let Some((mode, code_page)) = self.output {
-                    SetConsoleMode(handle(STD_OUTPUT_HANDLE), mode);
+                use std::os::windows::io::AsRawHandle;
+                for (original, mode) in self.outputs.iter().rev() {
+                    SetConsoleMode(original.as_raw_handle(), *mode);
+                }
+                if let Some(code_page) = self.code_page {
                     SetConsoleOutputCP(code_page);
                 }
                 if let Some(mode) = self.input {

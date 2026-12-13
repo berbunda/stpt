@@ -1,6 +1,8 @@
 //! Restartable public QUIC endpoint. Application streams cross inherited pipes
 //! using a private Quinn endpoint so the Session service retains its stream API.
 mod link;
+#[cfg(target_os = "linux")]
+pub(crate) mod sandbox;
 #[cfg(windows)]
 mod windows;
 use crate::{
@@ -9,10 +11,7 @@ use crate::{
     quic, server, tls,
     wire::{Code, Failure},
 };
-use quinn::{
-    Connection, Endpoint, RecvStream, SendStream,
-    crypto::rustls::{QuicClientConfig, QuicServerConfig},
-};
+use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use std::{
     collections::HashMap,
     io,
@@ -62,7 +61,7 @@ fn err(e: impl std::fmt::Display) -> io::Error {
 }
 fn private_endpoint(socket: Arc<link::Link>, identity: Option<&ServerKey>) -> io::Result<Endpoint> {
     let conf = identity.map(|key| {
-        let tls = QuicServerConfig::try_from(tls::server_config(key)).expect("QUIC TLS");
+        let tls = quic::server_crypto(tls::server_config(key));
         let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(tls));
         let mut transport = quic::transport(1);
         transport.max_concurrent_uni_streams(1u32.into());
@@ -176,7 +175,8 @@ async fn core(incoming: quinn::Incoming, shared: Arc<server::Shared>) -> io::Res
 }
 
 pub(crate) async fn supervise(
-    listen: SocketAddr,
+    #[cfg(not(target_os = "linux"))] listen: SocketAddr,
+    #[cfg(target_os = "linux")] listener: std::net::UdpSocket,
     path: Option<&Path>,
     account: Option<&str>,
     shared: Arc<server::Shared>,
@@ -184,7 +184,7 @@ pub(crate) async fn supervise(
 ) -> io::Result<()> {
     #[cfg(windows)]
     let listener = quic::bind_udp(listen, true)?;
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "linux")))]
     let listener = crate::listener_broker::open(listen).await?;
     let listen = listener.local_addr()?;
     let key = ServerKey::generate();
@@ -212,6 +212,8 @@ pub(crate) async fn supervise(
         let core_endpoint = private_endpoint(socket, Some(&key))?;
         tracing::info!(listen=%listen,"listening");
         tracing::info!(pid, "QUIC transport ready");
+        #[cfg(windows)]
+        crate::windows_service::ready();
         let accept = async {
             while let Some(incoming) = core_endpoint.accept().await {
                 let shared = shared.clone();
@@ -284,6 +286,22 @@ async fn start_child(
     let image = std::env::current_exe()?;
     let mut cmd = tokio::process::Command::new(image);
     #[cfg(target_os = "linux")]
+    unsafe {
+        cmd.pre_exec(|| {
+            use nix::libc;
+            if libc::syscall(
+                libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    #[cfg(target_os = "linux")]
     if let Some(name) = account {
         use nix::{libc, unistd};
         let u = unistd::User::from_name(name)?.ok_or_else(|| err("unknown transport_account"))?;
@@ -295,13 +313,7 @@ async fn start_child(
         cmd.env_clear().stderr(Stdio::null());
         unsafe {
             cmd.pre_exec(move || {
-                if libc::syscall(
-                    libc::SYS_close_range,
-                    3u32,
-                    u32::MAX,
-                    libc::CLOSE_RANGE_CLOEXEC,
-                ) != 0
-                    || libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
                     || libc::setgroups(0, std::ptr::null()) != 0
                     || libc::setresgid(u.gid.as_raw(), u.gid.as_raw(), u.gid.as_raw()) != 0
                     || libc::setresuid(u.uid.as_raw(), u.uid.as_raw(), u.uid.as_raw()) != 0
@@ -381,6 +393,21 @@ pub(crate) fn child() -> io::Result<()> {
         .and_then(|s| PublicKey::from_base64(s.to_str()?))
         .ok_or_else(|| err("missing private endpoint key"))?;
     let path = args.next().map(std::path::PathBuf::from);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsFd;
+        use tokio::net::unix::pipe::{Receiver, Sender};
+        // Install Landlock on the only runtime thread before Quinn can poll UDP.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let input = Receiver::from_owned_fd(io::stdin().as_fd().try_clone_to_owned()?)?;
+                let output = Sender::from_owned_fd(io::stdout().as_fd().try_clone_to_owned()?)?;
+                public_endpoint(listen, pin, path.as_deref(), input, output).await
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
     quic::runtime().map_err(err)?.block_on(public_endpoint(
         listen,
         pin,
@@ -430,8 +457,11 @@ async fn public_endpoint(
         #[cfg(windows)]
         windows::check_account(account)?;
     }
-    let key = server::transport_key(&config).map_err(err)?;
-    let endpoint = quic::listen_on(listen, socket, &key).map_err(err)?;
+    let key = server::transport_key(&config, true).map_err(err)?;
+    let endpoint = quic::listen_on(listen, socket, &key, config.transport_profile).map_err(err)?;
+    // The single-thread runtime cannot poll the new endpoint until the next await.
+    #[cfg(target_os = "linux")]
+    sandbox::install(false)?;
     output.write_u16(endpoint.local_addr()?.port()).await?;
     output.flush().await?;
     let (socket, ended) = link::Link::start(input, output, false);
@@ -440,7 +470,7 @@ async fn public_endpoint(
         stored: Some(pin),
         fingerprint: None,
     });
-    let crypto = QuicClientConfig::try_from(tls::client_config(check, false)).map_err(err)?;
+    let crypto = quic::client_crypto(tls::client_config(check));
     let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
     let mut transport = quic::transport(128);
     transport.max_concurrent_uni_streams(1u32.into());

@@ -202,13 +202,29 @@ async fn forward_ready_remote_endpoint_matches_request() {
     for value in [
         Uint(1),
         Array(vec![]),
-        Array(vec![Text("1".into()), Bytes(vec![127, 0, 0, 1]), Uint(80)]),
-        Array(vec![Uint(1), Text("127.0.0.1".into()), Uint(80)]),
-        Array(vec![Uint(1), Bytes(vec![127, 0, 1]), Uint(80)]),
-        Array(vec![Uint(2), Bytes(vec![0; 15]), Uint(80)]),
-        Array(vec![Uint(3), Text("localhost".into()), Uint(80)]),
-        Array(vec![Uint(1), Bytes(vec![127, 0, 0, 1]), Text("80".into())]),
-        Array(vec![Uint(1), Bytes(vec![127, 0, 0, 1]), Uint(65536)]),
+        Array(vec![Uint(1), Bytes(vec![127, 0, 0, 1]), Uint(80)]),
+        Array(vec![
+            Array(vec![Text("1".into()), Bytes(vec![127, 0, 0, 1])]),
+            Uint(80),
+        ]),
+        Array(vec![
+            Array(vec![Uint(1), Text("127.0.0.1".into())]),
+            Uint(80),
+        ]),
+        Array(vec![Array(vec![Uint(1), Bytes(vec![127, 0, 1])]), Uint(80)]),
+        Array(vec![Array(vec![Uint(2), Bytes(vec![0; 15])]), Uint(80)]),
+        Array(vec![
+            Array(vec![Uint(3), Text("localhost".into())]),
+            Uint(80),
+        ]),
+        Array(vec![
+            Array(vec![Uint(1), Bytes(vec![127, 0, 0, 1])]),
+            Text("80".into()),
+        ]),
+        Array(vec![
+            Array(vec![Uint(1), Bytes(vec![127, 0, 0, 1])]),
+            Uint(65536),
+        ]),
     ] {
         let msg = Message::new(READY, vec![(0, Uint(0)), (1, value)]);
         timeout(
@@ -730,10 +746,7 @@ async fn zero_receive_credit_cancellation_interrupts_success_and_failure_ready()
                 stored: Some(key.public_key()),
                 fingerprint: None,
             });
-            let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(
-                crate::tls::client_config(check, false),
-            )
-            .unwrap();
+            let crypto = crate::quic::client_crypto(crate::tls::client_config(check));
             let mut config = quinn::ClientConfig::new(Arc::new(crypto));
             let mut transport = quinn::TransportConfig::default();
             transport.stream_receive_window(0u32.into());
@@ -811,9 +824,7 @@ async fn pending_flow_timeout_releases_quota_and_late_activation_cannot_connect(
 async fn target_connected_before_lost_success_is_closed_without_retry() {
     timeout(WAIT, async {
         let key = crate::identity::ServerKey::generate();
-        let crypto =
-            quinn::crypto::rustls::QuicServerConfig::try_from(crate::tls::server_config(&key))
-                .unwrap();
+        let crypto = crate::quic::server_crypto(crate::tls::server_config(&key));
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
         let mut transport = quinn::TransportConfig::default();
         transport.stream_receive_window(0u32.into());
@@ -826,7 +837,7 @@ async fn target_connected_before_lost_success_is_closed_without_retry() {
             fingerprint: None,
         });
         let (c, s) = tokio::join!(
-            crate::quic::connect(&client_endpoint, addr, "localhost", check, false),
+            crate::quic::connect(&client_endpoint, addr, "localhost", check),
             async { crate::quic::accept(endpoint.accept().await.unwrap()).await }
         );
         let (c, s) = (c.unwrap(), s.unwrap());

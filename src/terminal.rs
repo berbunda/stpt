@@ -140,6 +140,7 @@ pub struct Open {
     pub takeover: Option<bool>,
     pub read_only: Option<bool>,
     pub resume: Option<u64>,
+    pub cover: bool,
 }
 
 impl Open {
@@ -186,6 +187,9 @@ impl Open {
         }
         if let Some(offset) = self.resume {
             body.push((9, Value::Uint(offset)));
+        }
+        if self.cover {
+            body.push((10, Value::Bool(true)));
         }
         Message::new(CHANNEL_OPEN, body)
     }
@@ -268,7 +272,15 @@ impl Open {
             Some(_) => return Err(rejected("resume offset is not a uint")),
         };
 
+        open.cover = match message.field(10) {
+            None => false,
+            Some(Value::Bool(true)) => true,
+            _ => return Err(rejected("invalid terminal-cover request")),
+        };
         let creating = open.session.is_none();
+        if open.cover && (open.read_only == Some(true) || (creating && open.term.is_none())) {
+            return Err(rejected("terminal-cover requires a writable PTY"));
+        }
         if creating {
             if open.size.is_some() && open.term.is_none() {
                 return Err(rejected("terminal type missing"));

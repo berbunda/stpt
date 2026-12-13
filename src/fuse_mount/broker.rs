@@ -166,6 +166,111 @@ async fn mount(
     result
 }
 
+// A mount custodian starts before the command broker seals its filesystem.
+pub fn start_custodian(
+    socket: Datagram,
+    ns: Arc<File>,
+    leader: u32,
+    uid: u32,
+) -> io::Result<tokio::process::Child> {
+    use std::process::Stdio;
+    let mut cmd = tokio::process::Command::new("/proc/self/exe");
+    #[cfg(not(test))]
+    cmd.arg("__stpt-mount-custodian");
+    #[cfg(test)]
+    cmd.args([
+        "--exact",
+        "fuse_mount::broker::custodian_entry",
+        "--ignored",
+        "--nocapture",
+    ]);
+    cmd.env_clear()
+        .env("STPT_MOUNT_LEADER", leader.to_string())
+        .env("STPT_MOUNT_UID", uid.to_string());
+    let mount_fd = socket.as_raw_fd();
+    let namespace_fd = ns.as_raw_fd();
+    cmd.env("STPT_MOUNT_FD", mount_fd.to_string())
+        .env("STPT_NAMESPACE_FD", namespace_fd.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(move || {
+            if nix::libc::syscall(
+                nix::libc::SYS_close_range,
+                3u32,
+                u32::MAX,
+                nix::libc::CLOSE_RANGE_CLOEXEC,
+            ) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            for fd in [mount_fd, namespace_fd] {
+                if nix::libc::fcntl(fd, nix::libc::F_SETFD, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
+}
+
+pub fn custodian() -> io::Result<()> {
+    use std::os::fd::AsFd;
+    let leader = std::env::var("STPT_MOUNT_LEADER")
+        .map_err(io::Error::other)?
+        .parse()
+        .map_err(io::Error::other)?;
+    let uid = std::env::var("STPT_MOUNT_UID")
+        .map_err(io::Error::other)?
+        .parse()
+        .map_err(io::Error::other)?;
+    fn inherited_fd(name: &str) -> io::Result<OwnedFd> {
+        let fd: i32 = std::env::var(name)
+            .map_err(io::Error::other)?
+            .parse()
+            .map_err(io::Error::other)?;
+        if fd < 3 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // Seal the inherited descriptor before any worker can be launched.
+        if unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFD, nix::libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let copy = unsafe { nix::libc::fcntl(fd, nix::libc::F_DUPFD_CLOEXEC, 3) };
+        if copy < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+    }
+    let ns = File::from(inherited_fd("STPT_NAMESPACE_FD")?);
+    let sock = UnixDatagram::from(inherited_fd("STPT_MOUNT_FD")?);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut life = tokio::net::unix::pipe::Receiver::from_owned_fd(
+                io::stdin().as_fd().try_clone_to_owned()?,
+            )?;
+            serve(
+                Datagram::from_std(sock)?,
+                Target::new(Arc::new(ns), leader, uid),
+                async {
+                    let _ = life.read_u8().await;
+                    Ok(())
+                },
+            )
+            .await
+        })
+}
+#[cfg(test)]
+#[test]
+#[ignore = "Session mount custodian subprocess"]
+fn custodian_entry() {
+    std::process::exit(if custodian().is_ok() { 0 } else { 1 });
+}
+
 pub async fn serve(
     socket: Datagram,
     target: Target,

@@ -329,7 +329,7 @@ pub fn frame(payload: &[u8]) -> Vec<u8> {
 }
 
 /// QUIC variable-length integer (RFC 9000 §16) in its shortest form.
-fn encode_varint(n: u64) -> Vec<u8> {
+pub(super) fn encode_varint(n: u64) -> Vec<u8> {
     match n {
         0..=0x3F => vec![n as u8],
         0x40..=0x3FFF => (0x4000 | n as u16).to_be_bytes().to_vec(),
@@ -342,11 +342,11 @@ fn encode_varint(n: u64) -> Vec<u8> {
 }
 
 /// Size of a variable-length integer from its first byte.
-fn varint_size(first: u8) -> usize {
+pub(super) fn varint_size(first: u8) -> usize {
     1 << (first >> 6)
 }
 
-fn decode_varint(bytes: &[u8]) -> u64 {
+pub(super) fn decode_varint(bytes: &[u8]) -> u64 {
     let mut n = u64::from(bytes[0] & 0x3F);
     for b in &bytes[1..] {
         n = n << 8 | u64::from(*b);

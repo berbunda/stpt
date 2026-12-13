@@ -1,0 +1,12 @@
+[Unit]
+Description=STPT remote terminal server
+After=network.target
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/stpt server --config /etc/stpt/server.toml
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

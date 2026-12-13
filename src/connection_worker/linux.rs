@@ -70,7 +70,7 @@ fn launch(args: &[&str]) -> io::Result<Child> {
 
 pub(super) fn verify_or_confine() -> io::Result<()> {
     // seccomp_data.arch includes the ABI and endianness. Never interpret foreign syscall numbers.
-    let arch = if cfg!(target_arch = "x86_64") {
+    let arch = if cfg!(all(target_arch = "x86_64", target_pointer_width = "64")) {
         0xc000003e
     } else if cfg!(all(target_arch = "aarch64", target_endian = "little")) {
         0xc00000b7
@@ -139,22 +139,23 @@ pub(super) fn verify_or_confine() -> io::Result<()> {
         filter.extend([eq(nr as u32, 0, 1), allow]);
     }
     filter.push(reject);
-    let program = libc::sock_fprog {
-        len: filter.len() as u16,
-        filter: filter.as_mut_ptr(),
-    };
-    unsafe {
-        if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0
-            || libc::syscall(
-                libc::SYS_seccomp,
-                libc::SECCOMP_SET_MODE_FILTER,
-                libc::SECCOMP_FILTER_FLAG_TSYNC,
-                &program,
-            ) != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
     }
+    // The parser needs only its inherited pipes. Install Landlock before
+    // seccomp closes off the setup syscalls and before advertising readiness.
+    #[cfg(test)]
+    let readable = std::fs::File::open("/dev/null")?;
+    crate::linux_sandbox::filesystem([])?;
+    #[cfg(test)]
+    {
+        drop(readable);
+        assert_eq!(
+            std::fs::File::open("/dev/null").unwrap_err().raw_os_error(),
+            Some(libc::EACCES)
+        );
+    }
+    crate::linux_sandbox::install_program(&mut filter, true)?;
     #[cfg(test)]
     {
         // The same loader and filter run in each live libtest worker. A bad fd would

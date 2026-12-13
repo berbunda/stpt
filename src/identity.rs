@@ -10,7 +10,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use aws_lc_rs::digest::{SHA256, SHA256_OUTPUT_LEN, digest};
+#[cfg(test)]
 use aws_lc_rs::rand::SystemRandom;
+#[cfg(test)]
 use aws_lc_rs::signature::Ed25519KeyPair;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
@@ -19,7 +21,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::sign::CertifiedKey;
 
-/// Public key of a Server Identity: DER-encoded SubjectPublicKeyInfo.
+/// Server or user public key: DER-encoded SubjectPublicKeyInfo.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicKey(Vec<u8>);
 
@@ -50,7 +52,7 @@ impl PublicKey {
 
 /// Fingerprint of a public key; text form `SHA256:<base64 without padding>` (§9.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Fingerprint([u8; SHA256_OUTPUT_LEN]);
+pub struct Fingerprint(pub(crate) [u8; SHA256_OUTPUT_LEN]);
 
 const FINGERPRINT_PREFIX: &str = "SHA256:";
 
@@ -87,20 +89,54 @@ impl FromStr for Fingerprint {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 pub enum ServerAlgorithm {
     #[default]
-    #[serde(rename = "ed25519")]
-    Ed25519,
     #[serde(rename = "ml-dsa-65")]
     MlDsa65,
+    #[serde(rename = "ml-dsa-87")]
+    MlDsa87,
+}
+
+impl ServerAlgorithm {
+    pub fn scheme(self) -> SignatureScheme {
+        match self {
+            Self::MlDsa65 => SignatureScheme::ML_DSA_65,
+            Self::MlDsa87 => SignatureScheme::ML_DSA_87,
+        }
+    }
+
+    pub fn signature_len(self) -> usize {
+        match self {
+            Self::MlDsa65 => 3309,
+            Self::MlDsa87 => 4627,
+        }
+    }
+
+    fn generate(self) -> Result<PrivatePkcs8KeyDer<'static>, aws_lc_rs::error::Unspecified> {
+        use aws_lc_rs::signature::{ML_DSA_65_SIGNING, ML_DSA_87_SIGNING, PqdsaKeyPair};
+        let algorithm = match self {
+            Self::MlDsa65 => &ML_DSA_65_SIGNING,
+            Self::MlDsa87 => &ML_DSA_87_SIGNING,
+        };
+        let der = PqdsaKeyPair::generate(algorithm)?.to_pkcs8v1()?;
+        Ok(PrivatePkcs8KeyDer::from(der.as_ref().to_vec()))
+    }
 }
 
 impl PublicKey {
-    /// Canonical RFC 9881 SubjectPublicKeyInfo header, including zero unused bits.
-    pub fn is_ml_dsa_65(&self) -> bool {
-        const HEADER: &[u8] = &[
+    /// Canonical RFC 9881 DER, absent parameters and zero unused bits.
+    pub fn server_algorithm(&self) -> Option<ServerAlgorithm> {
+        const ML65: &[u8] = &[
             0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
             0x04, 0x03, 0x12, 0x03, 0x82, 0x07, 0xa1, 0,
         ];
-        self.0.len() == HEADER.len() + 1952 && self.0.starts_with(HEADER)
+        const ML87: &[u8] = &[
+            0x30, 0x82, 0x0a, 0x32, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03,
+            0x04, 0x03, 0x13, 0x03, 0x82, 0x0a, 0x21, 0,
+        ];
+        match self.0.len() {
+            1974 if self.0.starts_with(ML65) => Some(ServerAlgorithm::MlDsa65),
+            2614 if self.0.starts_with(ML87) => Some(ServerAlgorithm::MlDsa87),
+            _ => None,
+        }
     }
 }
 
@@ -146,9 +182,14 @@ impl fmt::Display for KeyFileError {
 impl std::error::Error for KeyFileError {}
 
 impl ServerKey {
-    /// Generates a new Ed25519 key pair, held in memory only.
+    /// Ephemeral baseline identity for the private transport.
     pub fn generate() -> Self {
-        Self::from_pkcs8(generate_pkcs8()).expect("generated Ed25519 key is valid")
+        Self::generate_for(ServerAlgorithm::MlDsa65)
+    }
+
+    pub fn generate_for(algorithm: ServerAlgorithm) -> Self {
+        Self::from_pkcs8(algorithm.generate().expect("ML-DSA key generation"))
+            .expect("valid generated key")
     }
 
     /// Reads the key file at `path`, or creates it with a new key if it does not
@@ -178,10 +219,12 @@ impl ServerKey {
             }
             other => other.map(|key| (key, false)),
         }?;
-        if key.public_key().is_ml_dsa_65() != (algorithm == ServerAlgorithm::MlDsa65) {
+        if key.public_key().server_algorithm() != Some(algorithm) {
             return Err(KeyFileError::Format {
                 path: path.into(),
-                reason: "key differs from configured identity_algorithm".into(),
+                reason:
+                    "Server key conflicts with transport_profile; provision a fresh identity_key"
+                        .into(),
             });
         }
         Ok((key, created))
@@ -193,10 +236,10 @@ impl ServerKey {
             .load_private_key(der.into())
             .map_err(|e| format!("invalid private key: {e}"))?;
         if signing
-            .choose_scheme(&[SignatureScheme::ED25519, SignatureScheme::ML_DSA_65])
+            .choose_scheme(&[SignatureScheme::ML_DSA_65, SignatureScheme::ML_DSA_87])
             .is_none()
         {
-            return Err("expected Ed25519 or ML-DSA-65".to_owned());
+            return Err("expected ML-DSA-65 or ML-DSA-87".to_owned());
         }
         let spki = signing
             .public_key()
@@ -242,25 +285,18 @@ impl ServerKey {
     }
 }
 
+#[cfg(test)]
+pub fn create_user_key(path: &Path) -> Result<PrivatePkcs8KeyDer<'static>, KeyFileError> {
+    let der = generate_pkcs8();
+    write_private(path, to_pem(der.secret_pkcs8_der()).as_bytes())?;
+    Ok(der)
+}
+
+#[cfg(test)]
 fn generate_pkcs8() -> PrivatePkcs8KeyDer<'static> {
     let pkcs8 =
         Ed25519KeyPair::generate_pkcs8v1(&SystemRandom::new()).expect("Ed25519 key generation");
     PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec())
-}
-
-/// Re-encode an existing Ed25519 identity for use with OpenSSL 3.0.
-pub fn export_pkcs8v1(input: &Path, output: &Path) -> Result<(), KeyFileError> {
-    let key = read_private_key(input)?;
-    let pair =
-        Ed25519KeyPair::from_pkcs8(key.secret_pkcs8_der()).map_err(|_| KeyFileError::Format {
-            path: input.into(),
-            reason: "expected a valid Ed25519 private key".into(),
-        })?;
-    let encoded = pair.to_pkcs8v1().map_err(|_| KeyFileError::Format {
-        path: input.into(),
-        reason: "could not encode Ed25519 key".into(),
-    })?;
-    write_private(output, to_pem(encoded.as_ref()).as_bytes())
 }
 
 pub(crate) fn load(path: &Path) -> Result<ServerKey, KeyFileError> {
@@ -342,19 +378,10 @@ pub fn create_private_key(
     path: &Path,
     algorithm: ServerAlgorithm,
 ) -> Result<PrivatePkcs8KeyDer<'static>, KeyFileError> {
-    let der = match algorithm {
-        ServerAlgorithm::Ed25519 => generate_pkcs8(),
-        ServerAlgorithm::MlDsa65 => {
-            use aws_lc_rs::signature::{ML_DSA_65_SIGNING, PqdsaKeyPair};
-            let bytes = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
-                .and_then(|key| key.to_pkcs8v1())
-                .map_err(|_| KeyFileError::Format {
-                    path: path.into(),
-                    reason: "ML-DSA-65 key generation failed".into(),
-                })?;
-            PrivatePkcs8KeyDer::from(bytes.as_ref().to_vec())
-        }
-    };
+    let der = algorithm.generate().map_err(|_| KeyFileError::Format {
+        path: path.into(),
+        reason: "ML-DSA key generation failed".into(),
+    })?;
     write_private(path, to_pem(der.secret_pkcs8_der()).as_bytes())?;
     Ok(der)
 }
@@ -385,7 +412,7 @@ pub fn write_private(path: &Path, contents: &[u8]) -> Result<(), KeyFileError> {
 }
 
 /// PEM encoding of a PKCS#8 private key (RFC 7468).
-fn to_pem(der: &[u8]) -> String {
+pub(crate) fn to_pem(der: &[u8]) -> String {
     let encoded = STANDARD.encode(der);
     let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
     for line in encoded.as_bytes().chunks(64) {
@@ -446,9 +473,9 @@ mod tests {
     fn key_file_is_created_once_and_reused() {
         let dir = temp_dir("create");
         let path = dir.join("sub").join("server_key");
-        let (first, created) = ServerKey::load_or_create(&path, ServerAlgorithm::Ed25519).unwrap();
+        let (first, created) = ServerKey::load_or_create(&path, ServerAlgorithm::MlDsa65).unwrap();
         assert!(created);
-        let (second, created) = ServerKey::load_or_create(&path, ServerAlgorithm::Ed25519).unwrap();
+        let (second, created) = ServerKey::load_or_create(&path, ServerAlgorithm::MlDsa65).unwrap();
         assert!(!created);
         assert_eq!(first.public_key(), second.public_key());
         let text = fs::read_to_string(&path).unwrap();
@@ -458,6 +485,25 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn incompatible_server_keys_are_never_replaced() {
+        let dir = temp_dir("incompatible");
+        fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("legacy");
+        create_user_key(&legacy).unwrap();
+        let enhanced = dir.join("enhanced");
+        ServerKey::load_or_create(&enhanced, ServerAlgorithm::MlDsa87).unwrap();
+        for path in [legacy, enhanced] {
+            let original = fs::read(&path).unwrap();
+            assert!(matches!(
+                ServerKey::load_or_create(&path, ServerAlgorithm::MlDsa65),
+                Err(KeyFileError::Format { .. })
+            ));
+            assert!(fs::read(path).unwrap() == original);
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -474,7 +520,7 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         }
         assert!(matches!(
-            ServerKey::load_or_create(&path, ServerAlgorithm::Ed25519),
+            ServerKey::load_or_create(&path, ServerAlgorithm::MlDsa65),
             Err(KeyFileError::Format { .. })
         ));
         // A PKCS#8 key of another algorithm: ECDSA P-256.
@@ -484,11 +530,11 @@ mod tests {
         )
         .unwrap();
         fs::write(&path, to_pem(ecdsa.as_ref())).unwrap();
-        let err = ServerKey::load_or_create(&path, ServerAlgorithm::Ed25519)
+        let err = ServerKey::load_or_create(&path, ServerAlgorithm::MlDsa65)
             .err()
             .unwrap();
         assert!(
-            err.to_string().ends_with("expected Ed25519 or ML-DSA-65"),
+            err.to_string().ends_with("expected ML-DSA-65 or ML-DSA-87"),
             "{err}"
         );
         fs::remove_dir_all(dir).unwrap();
@@ -500,9 +546,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("perm");
         let path = dir.join("server_key");
-        ServerKey::load_or_create(&path, ServerAlgorithm::Ed25519).unwrap();
+        ServerKey::load_or_create(&path, ServerAlgorithm::MlDsa65).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        let err = ServerKey::load_or_create(&path, ServerAlgorithm::Ed25519)
+        let err = ServerKey::load_or_create(&path, ServerAlgorithm::MlDsa65)
             .err()
             .unwrap();
         assert!(matches!(err, KeyFileError::Permissions { mode: 0o644, .. }));

@@ -1,7 +1,6 @@
 //! Command line interface: one explicit subcommand per operation.
 //!
-//! The subcommand selects the role of the binary: `server` runs the Server,
-//! every other subcommand runs the Client.
+//! Local utilities share the same command tree as the Client and Server.
 
 use std::ffi::OsString;
 use std::net::SocketAddr;
@@ -52,6 +51,15 @@ impl Cli {
     /// Checks that clap cannot express: `conflicts_with` misses global options
     /// given on different levels (`-q server -v`).
     fn validate(self) -> Result<Self, clap::Error> {
+        #[cfg(windows)]
+        if matches!(self.command, Command::Service)
+            && !self.common.config.as_ref().is_some_and(|p| p.is_absolute())
+        {
+            return Err(Self::command().error(
+                ErrorKind::InvalidValue,
+                "service requires --config with an absolute path",
+            ));
+        }
         if self.common.quiet && self.common.verbose > 0 {
             return Err(Self::command().error(
                 ErrorKind::ArgumentConflict,
@@ -64,6 +72,16 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Run the Server under Windows Service Control Manager (requires absolute --config)
+    #[cfg(windows)]
+    Service,
+    /// Create a new directory with section 1 manuals for this build
+    Man { dir: PathBuf },
+    /// Print a shell completion script to standard output
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Serve TLS CertificateVerify requests under the identity-key owner's OS account
     #[cfg(any(target_os = "linux", windows))]
     TlsSigner {
@@ -113,14 +131,14 @@ pub enum Command {
         #[arg(long)]
         new_key: PathBuf,
     },
-    /// Create a private Ed25519 user key and print its authorized keys line
+    /// Create a private ML-DSA user key and print its authorized keys line
     Keygen {
         /// New private key path (defaults to the Client's usual identity)
         #[arg(short = 'i', long, value_name = "PATH")]
         identity: Option<PathBuf>,
-        /// Create a non-discoverable FIDO2 identity on this device
-        #[arg(long, requires = "identity")]
-        fido_device: Option<String>,
+        /// ML-DSA parameter set for the new user identity
+        #[arg(long, default_value="ml-dsa-65", value_parser=["ml-dsa-44","ml-dsa-65","ml-dsa-87"])]
+        algorithm: String,
         /// Optional label for the public key
         #[arg(long, value_parser = crate::authorized::validate_label)]
         label: Option<String>,
@@ -149,7 +167,7 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum CertAction {
-    /// Write a private PKCS#8 v1 copy of an existing Ed25519 key for OpenSSL
+    /// Write a private PKCS#8 v1 copy of an existing ML-DSA key for OpenSSL
     ExportKey {
         key: PathBuf,
         /// New private file (must not already exist)
@@ -178,7 +196,7 @@ impl CertAction {
         use std::io::{self, Write};
         let (chain, server, account, right) = match self {
             Self::ExportKey { key, out } => {
-                crate::identity::export_pkcs8v1(&key, &out)?;
+                crate::auth::UserKey::export_pkcs8v1(&key, &out)?;
                 return Ok(ExitCode::SUCCESS);
             }
             Self::Check {
@@ -201,6 +219,11 @@ impl CertAction {
             let verified = authority
                 .verify(&chain[0], &chain[1..], Some(&name), UnixTime::now())
                 .map_err(Error::Certificate)?;
+            if verified.key.server_algorithm() != Some(config.transport_profile.algorithm()) {
+                return Err(Error::Certificate(io::Error::other(
+                    "Server certificate does not match transport_profile",
+                )));
+            }
             writeln!(out, "Server: {address}").map_err(Error::Terminal)?;
             verified
         } else {
@@ -290,6 +313,10 @@ pub enum ClientCommand {
         /// Receive output only
         #[arg(long, requires = "attach")]
         read_only: bool,
+
+        /// Require bidirectional PTY cover traffic, including while idle
+        #[arg(long, conflicts_with = "read_only")]
+        terminal_cover: bool,
     },
 
     /// Run a command in a new Session
@@ -438,8 +465,10 @@ pub enum FsAction {
 /// Server of a Client command and how its key is verified at first contact.
 #[derive(Debug, Args)]
 pub struct Remote {
-    /// PEM user certificate chain for x509-ed25519 authentication
-    #[arg(long, conflicts_with = "fido_device")]
+    #[arg(skip)]
+    pub transport_profile: crate::tls::TransportProfile,
+    /// PEM user certificate chain for x509-ml-dsa authentication
+    #[arg(long)]
     pub user_certificate: Option<PathBuf>,
     #[arg(skip)]
     pub server_ca: Option<PathBuf>,
@@ -451,20 +480,13 @@ pub struct Remote {
     #[arg(long, value_name = "SHA256:...")]
     pub fingerprint: Option<Fingerprint>,
 
-    /// Require X25519MLKEM768 key exchange on every connection, including reconnects
-    #[arg(long = "require-x25519mlkem768")]
-    pub require_hybrid: bool,
-
-    /// Require an ML-DSA-65 Server Identity, including at first contact and reconnect
+    /// Require the baseline profile (ML-DSA-65)
     #[arg(long = "require-ml-dsa-65")]
     pub require_ml_dsa_65: bool,
 
-    /// User key file [default: id_ed25519 next to the Client configuration]
+    /// User key file [default: id_ml_dsa next to the Client configuration]
     #[arg(short, long, value_name = "PATH")]
     pub identity: Option<PathBuf>,
-    /// FIDO2 device used with the credential descriptor selected by -i
-    #[arg(long, requires = "identity")]
-    pub fido_device: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -478,9 +500,13 @@ pub enum TrustAction {
         address: Address,
         /// Public Base64 token printed by rotation-proof
         proof: String,
-        /// Require X25519MLKEM768 when verifying the live successor
-        #[arg(long = "require-x25519mlkem768")]
-        require_hybrid: bool,
+    },
+    /// Replace an existing pin after verifying an independently obtained fingerprint
+    Migrate {
+        #[arg(value_name = "HOST[:PORT]")]
+        address: Address,
+        #[arg(long, value_name = "SHA256:...")]
+        fingerprint: Fingerprint,
     },
     /// Remove the trusted key of a Server
     Remove {
@@ -513,6 +539,23 @@ fn session_name(name: &str) -> Result<String, &'static str> {
 pub fn run(cli: Cli) -> Result<ExitCode, Error> {
     match cli.command {
         #[cfg(windows)]
+        Command::Service => crate::windows_service::dispatch(cli.common).map_err(Error::Signals),
+        Command::Man { dir } => {
+            std::fs::create_dir(&dir).map_err(Error::CliOutput)?;
+            clap_mangen::generate_to(Cli::command(), dir).map_err(Error::CliOutput)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Completions { shell } => {
+            use std::io::Write;
+            // Generate in memory so a closed stdout cannot panic inside the generator.
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "stpt", &mut script);
+            std::io::stdout()
+                .write_all(&script)
+                .map_err(Error::CliOutput)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        #[cfg(windows)]
         Command::HistoryCollector { server_pid } => {
             crate::audit::windows::history_collector(server_pid).map_err(Error::Audit)?;
             Ok(ExitCode::SUCCESS)
@@ -531,20 +574,14 @@ pub fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Keygen {
             identity,
             label,
-            fido_device,
+            algorithm,
         } => {
             use std::io::Write;
             let path = client::user_key_path(identity)?;
-            let public = if let Some(device) = fido_device {
-                let key = crate::quic::runtime()?
-                    .block_on(crate::fido::Credential::enroll(&path, &device))?;
-                format!("fido2:{}", key.to_base64())
-            } else {
-                crate::auth::UserKey::create(&path)
-                    .map_err(Error::UserKey)?
-                    .public_key()
-                    .to_base64()
-            };
+            let public = crate::auth::UserKey::create(&path, &algorithm)
+                .map_err(Error::UserKey)?
+                .public_key()
+                .to_base64();
             let mut out = std::io::stdout().lock();
             match label {
                 Some(label) => writeln!(out, "{public} {label}"),
@@ -606,6 +643,14 @@ mod tests {
     #[test]
     fn definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn service_requires_absolute_config() {
+        assert!(parse(&["service"]).is_err());
+        assert!(parse(&["service", "--config", "server.toml"]).is_err());
+        assert!(parse(&["service", "--config", r"C:\STPT Files\server.toml"]).is_ok());
     }
 
     #[test]
@@ -744,6 +789,18 @@ mod tests {
 
     #[test]
     fn connect_conflicts() {
+        assert!(parse(&["connect", "alice@host", "--terminal-cover"]).is_ok());
+        assert_eq!(
+            err_kind(&[
+                "connect",
+                "alice@host",
+                "--attach",
+                "s",
+                "--read-only",
+                "--terminal-cover"
+            ]),
+            ErrorKind::ArgumentConflict
+        );
         assert_eq!(
             err_kind(&["connect", "alice@host", "--attach", "s", "--name", "n"]),
             ErrorKind::ArgumentConflict

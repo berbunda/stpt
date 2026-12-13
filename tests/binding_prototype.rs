@@ -31,7 +31,7 @@ use common::windows_security;
 #[path = "../src/wire.rs"]
 mod wire;
 mod hello {
-    pub const AUTH_PUBLICKEY_ED25519: u64 = 1;
+    pub const AUTH_PUBLICKEY_ML_DSA: u64 = 4;
 }
 use cbor::Value;
 use file_protocol::{read_ipc, write_ipc};
@@ -126,7 +126,7 @@ fn signer_process() {
         Some(path) => {
             identity::ServerKey::load_or_create(
                 std::path::Path::new(&path),
-                identity::ServerAlgorithm::Ed25519,
+                identity::ServerAlgorithm::MlDsa65,
             )
             .unwrap()
             .0
@@ -136,7 +136,7 @@ fn signer_process() {
     let signer = key
         .certified()
         .key
-        .choose_scheme(&[SignatureScheme::ED25519])
+        .choose_scheme(&[SignatureScheme::ML_DSA_65])
         .unwrap();
     let mut out = io::stdout().lock();
     write_ipc(
@@ -162,16 +162,16 @@ struct RemoteSigner(Arc<Mutex<Peer>>);
 impl SigningKey for RemoteSigner {
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
         offered
-            .contains(&SignatureScheme::ED25519)
+            .contains(&SignatureScheme::ML_DSA_65)
             .then(|| Box::new(self.clone()) as Box<dyn Signer>)
     }
     fn algorithm(&self) -> rustls::SignatureAlgorithm {
-        rustls::SignatureAlgorithm::ED25519
+        rustls::SignatureAlgorithm::Unknown(0)
     }
 }
 impl Signer for RemoteSigner {
     fn scheme(&self) -> SignatureScheme {
-        SignatureScheme::ED25519
+        SignatureScheme::ML_DSA_65
     }
     fn sign(&self, data: &[u8]) -> Result<Vec<u8>, rustls::Error> {
         let hash = data
@@ -237,7 +237,7 @@ fn authority_process() {
     let mut out = io::stdout().lock();
     // The supervisor provisions the public key at launch, outside transport IPC.
     let public = identity::PublicKey::from_base64(&std::env::args().nth(2).unwrap()).unwrap();
-    let allowed = auth::ed25519_raw(&public).unwrap();
+    let allowed = public.as_spki();
     let mut bindings = HashMap::<u64, Binding>::new();
     let mut next = 1;
     while let Some(m) = read_ipc(&mut input).unwrap() {
@@ -269,7 +269,7 @@ fn authority_process() {
                         return false;
                     };
                     if b.principal.is_some()
-                        || request.method != hello::AUTH_PUBLICKEY_ED25519
+                        || request.method != hello::AUTH_PUBLICKEY_ML_DSA
                         || request.account != ACCOUNT
                         || request.key != allowed
                         || !request.signature_valid(&b.exporter)
@@ -369,7 +369,9 @@ async fn scenario() {
         Arc::new(RemoteSigner(Arc::new(Mutex::new(signer)))),
     );
     let mut provider = (*tls::crypto_provider()).clone();
-    provider.cipher_suites.truncate(1); // Pin the SHA-256 handshake profile of the prototype signer.
+    provider
+        .cipher_suites
+        .retain(|suite| suite.suite() == rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256); // Pin the SHA-256 handshake profile of the prototype signer.
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -379,7 +381,7 @@ async fn scenario() {
         ));
     config.alpn_protocols = vec![tls::ALPN.to_vec()];
     config.send_tls13_tickets = 0;
-    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(config).unwrap();
+    let crypto = quic::server_crypto(config);
     let endpoint = quinn::Endpoint::server(
         quinn::ServerConfig::with_crypto(Arc::new(crypto)),
         "127.0.0.1:0".parse().unwrap(),
@@ -401,10 +403,9 @@ async fn scenario() {
             stored: Some(public.clone()),
             fingerprint: None,
         });
-        let (c, s) = tokio::join!(
-            quic::connect(&clients, addr, "localhost", check, false),
-            async { quic::accept(endpoint.accept().await.unwrap()).await }
-        );
+        let (c, s) = tokio::join!(quic::connect(&clients, addr, "localhost", check), async {
+            quic::accept(endpoint.accept().await.unwrap()).await
+        });
         (c.unwrap(), s.unwrap())
     };
     let (client_a, socket_a) = connect().await;

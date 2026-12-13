@@ -471,7 +471,7 @@ mod tests {
         let mut denied = first.record(reference(), "authentication", "refused", 4);
         denied.time = 2000;
         let session = SessionId::generate();
-        let key = crate::auth::ed25519_spki(&[1; 32]).fingerprint();
+        let key = crate::identity::Fingerprint([1; 32]);
         let second = Context {
             connection: Some(reference()),
             actor: Some(Arc::new(("alice\nforged".into(), key))),

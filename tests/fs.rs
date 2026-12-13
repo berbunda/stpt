@@ -35,7 +35,7 @@ mod quic;
 mod tls;
 #[cfg(unix)]
 mod hello {
-    pub const AUTH_PUBLICKEY_ED25519: u64 = 1;
+    pub const AUTH_PUBLICKEY_ML_DSA: u64 = 4;
 }
 
 #[cfg(unix)]
@@ -681,7 +681,7 @@ mod server {
                 stored: None,
                 fingerprint: Some(s.fp.parse().unwrap()),
             });
-            let connection = super::quic::connect(&endpoint, addr, "localhost", check, false)
+            let connection = super::quic::connect(&endpoint, addr, "localhost", check)
                 .await
                 .unwrap();
             let (mut send, mut recv) = connection.open_bi().await.unwrap();
@@ -710,7 +710,7 @@ mod server {
                     .kind,
                 wire::SERVER_HELLO
             );
-            let key = super::auth::UserKey::load(&s.home.join("stpt/id_ed25519")).unwrap();
+            let key = super::auth::UserKey::load(&s.home.join("stpt/id_ml_dsa")).unwrap();
             let account = s.dest.split('@').next().unwrap();
             let q = key.request(&super::auth::exporter(&connection).unwrap(), account);
             wire::write_message(&mut send, &q.to_message(), 65535)
@@ -1160,7 +1160,7 @@ mod server {
             (Value::Uint(1), Value::Uint(80)),
             (Value::Uint(2), Value::Uint(24)),
         ]);
-        let script = "stty -echo; trap 'echo signalled:$$' USR1; read saved; echo saved:$saved:$$:$(tty); while ! read next; do :; done; echo resumed:$saved:$next:$$:$(tty)";
+        let script = "stty -echo; trap 'echo signalled:$$' USR1; read saved; echo saved:$saved:$$:$(tty); while ! read next; do :; done; echo resumed:$saved:$next:$$:$(tty):$(stty size); exit 37";
         let open = Message::new(
             wire::CHANNEL_OPEN,
             vec![
@@ -1206,6 +1206,16 @@ mod server {
         let broker = brokers[0];
         let shell_pid = shell.split_once(':').unwrap().0.parse::<u32>().unwrap();
         let proc_status = |pid| std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        let broker_status = proc_status(broker);
+        s.server.assert_server_sandbox();
+        assert!(
+            broker_status.lines().any(|l| l == "Seccomp:\t2"),
+            "{broker_status}"
+        );
+        assert!(
+            broker_status.lines().any(|l| l == "NoNewPrivs:\t1"),
+            "{broker_status}"
+        );
         let status = proc_status(shell_pid);
         assert!(
             status.lines().any(|l| l == format!("PPid:\t{broker}")),
@@ -1230,6 +1240,14 @@ mod server {
         assert_eq!(children.len(), 1);
         let pid = children[0];
         let check_transport = |pid| {
+            for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+                let status = std::fs::read_to_string(task.unwrap().path().join("status")).unwrap();
+                assert!(status.lines().any(|line| line == "Seccomp:\t2"), "{status}");
+                assert!(
+                    status.lines().any(|line| line == "NoNewPrivs:\t1"),
+                    "{status}"
+                );
+            }
             if let Ok(net) = std::env::var("STPT_TEST_TRANSPORT_ACCOUNT") {
                 let net = nix::unistd::User::from_name(&net).unwrap().unwrap();
                 let status = proc_status(pid);
@@ -1329,13 +1347,24 @@ mod server {
         let signal = Message::new(wire::TERMINAL_SIGNAL, vec![(0, Value::Uint(6))]);
         wire::write_message(&mut tx, &signal, 65535).await.unwrap();
         assert_eq!(line(&mut rx, "signalled:").await, shell_pid.to_string());
+        let resize = Message::new(
+            wire::TERMINAL_RESIZE,
+            vec![(1, Value::Uint(101)), (2, Value::Uint(42))],
+        );
+        wire::write_message(&mut tx, &resize, 65535).await.unwrap();
         wire::write_message(&mut tx, &input("second\n"), 65535)
             .await
             .unwrap();
-        assert_eq!(line(&mut rx, "resumed:first:second:").await, shell);
+        assert_eq!(
+            line(&mut rx, "resumed:first:second:").await,
+            format!("{shell}:42 101")
+        );
         eprintln!(
             "QUIC transport PID {pid} -> {replacement}, broker {broker}, shell UID {uid}, shell PID and PTY {shell}"
         );
+        let exit = wire::read_message(&mut rx, 65535).await.unwrap().unwrap();
+        assert_eq!(exit.kind, wire::TERMINAL_EXIT);
+        assert_eq!(exit.field(0), Some(&Value::Uint(37)));
         owner.close().await;
     }
     #[test]

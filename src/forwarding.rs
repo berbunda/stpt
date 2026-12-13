@@ -184,14 +184,17 @@ impl Target {
             Host::Ip(IpAddr::V6(a)) => (2, Value::Bytes(a.octets().to_vec())),
             Host::Name(n) => (3, Value::Text(n.clone())),
         };
-        Value::Array(vec![Value::Uint(k), v, Value::Uint(self.port as u64)])
+        let host = Value::Array(vec![Value::Uint(k), v]);
+        Value::Array(vec![host, Value::Uint(self.port as u64)])
     }
     pub fn parse(v: &Value, bind: bool) -> Result<Self, Failure> {
-        let a = v
-            .as_array()
-            .filter(|a| a.len() == 3)
-            .ok_or_else(|| bad("invalid forwarding address"))?;
-        let host = match (&a[0], &a[1]) {
+        let Some([host, port]) = v.as_array() else {
+            return Err(bad("invalid forwarding address"));
+        };
+        let Some([kind, address]) = host.as_array() else {
+            return Err(bad("invalid forwarding host"));
+        };
+        let host = match (kind, address) {
             (Value::Uint(1), Value::Bytes(b)) if b.len() == 4 => {
                 Host::Ip(IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3])))
             }
@@ -201,7 +204,7 @@ impl Target {
             (Value::Uint(3), Value::Text(n)) if !bind && name(n) => Host::Name(n.clone()),
             _ => return Err(bad("invalid forwarding host")),
         };
-        let port = a[2]
+        let port = port
             .as_uint()
             .and_then(|p| u16::try_from(p).ok())
             .filter(|p| bind || *p != 0)

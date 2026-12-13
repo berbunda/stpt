@@ -11,8 +11,8 @@ pub const WIRE_VERSION: u64 = 0xFF00_0001;
 /// Wire versions this implementation supports.
 const SUPPORTED_VERSIONS: &[u64] = &[WIRE_VERSION];
 
-/// User authentication method `publickey-ed25519` (§12.1).
-pub const AUTH_PUBLICKEY_ED25519: u64 = 1;
+/// User authentication method `publickey-ml-dsa` (§12.1).
+pub const AUTH_PUBLICKEY_ML_DSA: u64 = 4;
 
 /// Receiver limits announced in HELLO (§13.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +157,9 @@ impl ServerHello {
             version,
             capabilities: {
                 let mut caps = crate::files::select(&hello.capabilities, file_cap);
+                if crate::cover::selected(&hello.capabilities) {
+                    caps.push(crate::cover::OFFER);
+                }
                 if crate::history::selected(&hello.capabilities) {
                     caps.push((crate::history::CAP, Value::Uint(1)));
                 }
@@ -166,7 +169,7 @@ impl ServerHello {
                 caps
             },
             limits: Limits::default(),
-            auth_methods: vec![AUTH_PUBLICKEY_ED25519, crate::auth::FIDO2],
+            auth_methods: vec![AUTH_PUBLICKEY_ML_DSA],
         })
     }
 
@@ -211,6 +214,15 @@ impl ServerHello {
                 "selected wire version {:#x} was not offered",
                 self.version
             )));
+        }
+        if self
+            .capabilities
+            .iter()
+            .any(|(id, _)| *id == crate::cover::CAP)
+            && !(crate::cover::selected(&offered.capabilities)
+                && crate::cover::selected(&self.capabilities))
+        {
+            return Err(Failure::violation("invalid terminal-cover selection"));
         }
         for (id, _) in &self.capabilities {
             if !offered.capabilities.iter().any(|(o, _)| o == id) || is_grease_capability(*id) {
@@ -389,10 +401,7 @@ mod tests {
         let answer = ServerHello::answer(&hello).unwrap();
         assert_eq!(answer.version, WIRE_VERSION);
         assert!(answer.capabilities.is_empty());
-        assert_eq!(
-            answer.auth_methods,
-            [AUTH_PUBLICKEY_ED25519, crate::auth::FIDO2]
-        );
+        assert_eq!(answer.auth_methods, [AUTH_PUBLICKEY_ML_DSA]);
         let decoded = ServerHello::from_message(&decode(&answer.to_message())).unwrap();
         assert_eq!(decoded, answer);
         decoded.check(&hello).unwrap();

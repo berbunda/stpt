@@ -102,8 +102,8 @@ fn certificate(der: &[u8]) -> io::Result<X509Certificate<'_>> {
 pub fn leaf_key(leaf: &[u8]) -> io::Result<PublicKey> {
     let cert = certificate(leaf)?;
     let key = PublicKey::from_spki(cert.public_key().raw);
-    if crate::auth::ed25519_raw(&key).is_none() {
-        return Err(invalid("leaf key must be Ed25519"));
+    if crate::auth::user_algorithm(&key).is_none() {
+        return Err(invalid("unsupported leaf key"));
     }
     Ok(key)
 }
@@ -253,6 +253,9 @@ impl Authority {
         }
         let cert = certificate(leaf)?;
         let key = leaf_key(leaf)?;
+        if name.is_some() && key.server_algorithm().is_none() {
+            return Err(invalid("certificate key does not match the requested role"));
+        }
         let eku = cert
             .extended_key_usage()
             .map_err(|_| bad())?

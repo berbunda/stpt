@@ -21,6 +21,9 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
+#[cfg(target_os = "linux")]
+mod sandbox;
+
 pub(crate) const ROLE: &str = "__stpt-authorization-service";
 const BROKER_LAUNCH: u8 = 5;
 const REGISTRY: u8 = 4;
@@ -331,13 +334,12 @@ pub(crate) fn run() -> io::Result<()> {
         );
         #[cfg(not(windows))]
         let _ = served_account;
+        let config_path = path.clone().unwrap_or_else(config::server_path);
+        #[cfg(target_os = "linux")]
+        sandbox::restrict_files(&config_path, Path::new(&dir), &policies)?;
         let policy = Authorizer::new(dir.into(), Box::new(accounts));
         policy.replace_ca(policies)?;
-        let service = Authority::new(
-            policy,
-            path.clone().unwrap_or_else(config::server_path),
-            path.is_some(),
-        )?;
+        let service = Authority::new(policy, config_path, path.is_some())?;
         #[cfg(windows)]
         let service = Authority {
             served_sid,
@@ -353,20 +355,41 @@ pub(crate) fn run() -> io::Result<()> {
             return Ok(());
         }
     };
-    let mut ready = vec![1, authority.policy.offers_ca() as u8];
-    ready.extend(std::process::id().to_be_bytes());
-    use aws_lc_rs::signature::KeyPair;
-    ready.extend(authority.broker_signer.public_key().as_ref());
-    send(&mut out, &ready)?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    std::thread::spawn(move || {
+    #[cfg(target_os = "linux")]
+    let (reader_started, wait_for_reader) = std::sync::mpsc::sync_channel(0);
+    #[cfg(target_os = "linux")]
+    let (release_reader, confined) = std::sync::mpsc::sync_channel(0);
+    std::thread::Builder::new().spawn(move || {
         let mut input = io::stdin().lock();
+        // glibc and Rust must finish thread startup before TSYNC. No IPC
+        // frame is parsed until both threads have entered the filter.
+        #[cfg(target_os = "linux")]
+        if reader_started.send(()).is_err() || confined.recv().is_err() {
+            return;
+        }
         while let Ok(request) = read_request(&mut input) {
             if tx.send(request).is_err() {
                 break;
             }
         }
-    });
+    })?;
+    #[cfg(target_os = "linux")]
+    wait_for_reader.recv().map_err(io::Error::other)?;
+    // The reader inherits Landlock. TSYNC covers it and the dispatcher before
+    // the parent receives readiness and can send its first request.
+    #[cfg(target_os = "linux")]
+    if let Err(error) = sandbox::install_filter() {
+        send(&mut out, &error_reply(error))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    release_reader.send(()).map_err(io::Error::other)?;
+    let mut ready = vec![1, authority.policy.offers_ca() as u8];
+    ready.extend(std::process::id().to_be_bytes());
+    use aws_lc_rs::signature::KeyPair;
+    ready.extend(authority.broker_signer.public_key().as_ref());
+    send(&mut out, &ready)?;
     let mut tick = std::time::Instant::now() + Duration::from_secs(1);
     loop {
         let now = std::time::Instant::now();

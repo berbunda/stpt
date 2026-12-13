@@ -58,6 +58,10 @@ pub(super) fn decode_record(payload: &[u8]) -> Result<Vec<u8>, Failure> {
     use crate::file_protocol as file;
     let mut message = Message::decode(payload)?;
     let key = match message.kind {
+        crate::cover::CELL => {
+            crate::cover::bytes(&message)?;
+            0
+        }
         wire::TERMINAL_DATA | wire::TERMINAL_STDERR => {
             crate::terminal::data_of(&message)?;
             0
@@ -95,7 +99,10 @@ pub(super) fn decode_record(payload: &[u8]) -> Result<Vec<u8>, Failure> {
 #[cfg(any(windows, target_os = "linux"))]
 fn data_key(kind: u64) -> Option<u64> {
     match kind {
-        wire::TERMINAL_DATA | wire::TERMINAL_STDERR | crate::forwarding::DATA => Some(0),
+        wire::TERMINAL_DATA
+        | wire::TERMINAL_STDERR
+        | crate::cover::CELL
+        | crate::forwarding::DATA => Some(0),
         crate::file_protocol::DATA => Some(2),
         crate::reverse::DATA => Some(1),
         0x401a => Some(4), // client.mount reply carrying file contents

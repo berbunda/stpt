@@ -37,6 +37,8 @@ pub fn server_path() -> PathBuf {
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
     #[serde(default)]
+    pub transport_profile: crate::tls::TransportProfile,
+    #[serde(default)]
     pub server_ca: std::collections::BTreeMap<String, PathBuf>,
     /// Maximum logical file size (default 8 GiB).
     #[serde(default, deserialize_with = "file_size_limit")]
@@ -54,6 +56,8 @@ pub struct ClientConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    #[serde(default)]
+    pub transport_profile: crate::tls::TransportProfile,
     #[serde(default)]
     pub restartable_transport: bool,
     pub transport_account: Option<String>,
@@ -82,7 +86,7 @@ pub struct ServerConfig {
     #[cfg(any(windows, target_os = "linux"))]
     pub tls_signer: Option<crate::tls_signer::Config>,
     #[serde(default)]
-    pub identity_algorithm: crate::identity::ServerAlgorithm,
+    pub identity_algorithm: Option<crate::identity::ServerAlgorithm>,
     /// Directory with one file of authorized user keys per Account.
     pub authorized_keys: Option<PathBuf>,
     /// Dedicated authorization process identity (Linux login or Windows local account SID).
@@ -97,6 +101,21 @@ pub struct ServerConfig {
     #[cfg_attr(not(unix), allow(dead_code))]
     #[serde(default, deserialize_with = "exit_grace")]
     pub exit_grace: Option<Duration>,
+}
+
+impl ServerConfig {
+    pub fn signature_algorithm(&self) -> io::Result<crate::identity::ServerAlgorithm> {
+        let algorithm = self.transport_profile.algorithm();
+        if self
+            .identity_algorithm
+            .is_some_and(|configured| configured != algorithm)
+        {
+            return Err(io::Error::other(
+                "identity_algorithm conflicts with transport_profile",
+            ));
+        }
+        Ok(algorithm)
+    }
 }
 
 fn file_size_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
@@ -285,6 +304,28 @@ mod tests {
 
     fn parse<T: DeserializeOwned>(text: &str) -> Result<T, toml::de::Error> {
         toml::from_str(text)
+    }
+
+    #[test]
+    fn transport_profiles() {
+        use crate::tls::TransportProfile::{Baseline, Enhanced};
+        for (text, expected) in [
+            ("", Baseline),
+            ("transport_profile = 'baseline'", Baseline),
+            ("transport_profile = 'enhanced'", Enhanced),
+        ] {
+            assert_eq!(
+                parse::<ClientConfig>(text).unwrap().transport_profile,
+                expected
+            );
+            assert_eq!(
+                parse::<ServerConfig>(text).unwrap().transport_profile,
+                expected
+            );
+        }
+        let invalid = "transport_profile = 'auto'";
+        assert!(parse::<ClientConfig>(invalid).is_err());
+        assert!(parse::<ServerConfig>(invalid).is_err());
     }
 
     #[test]

@@ -119,7 +119,7 @@ fn issue(dir: &Path, name: &str, key: &Path, usage: &str, san: &str, days: &str)
 }
 
 #[test]
-#[ignore = "requires the OpenSSL CLI for fresh Ed25519 certificates and CRLs"]
+#[ignore = "requires the OpenSSL CLI for fresh ML-DSA user certificates and CRLs"]
 fn certificate_grants_follow_the_issuing_anchor() {
     let config = server_config("cert-grant-scope", "");
     let work = Path::new(&config).parent().unwrap();
@@ -139,7 +139,7 @@ fn certificate_grants_follow_the_issuing_anchor() {
     let key = work.join("user.key");
     openssl(
         work,
-        &["genpkey", "-algorithm", "ed25519", "-out", "user.key"],
+        &["genpkey", "-algorithm", "ML-DSA-65", "-out", "user.key"],
     );
     let cert = |issuer: &Path| {
         issue(
@@ -201,15 +201,15 @@ fn certificate_grants_follow_the_issuing_anchor() {
 }
 
 #[test]
-#[ignore = "requires the OpenSSL CLI for fresh Ed25519 certificates and CRLs"]
+#[ignore = "requires OpenSSL with ML-DSA support for Server certificates and CRLs"]
 fn organizational_ca_login_and_revocation() {
     let home = dir("cert-client");
     #[cfg(windows)]
     common::windows_security::make_private(&home).unwrap();
-    let config = server_config("cert-server", "");
+    let config = server_config("cert-server", "log_level='debug'");
     let work = Path::new(&config).parent().unwrap();
     let cli = |args: &[&str]| stpt_in(&home, args);
-    let user_key = home.join("stpt/id_ed25519");
+    let user_key = home.join("stpt/id_ml_dsa");
     let server_identity = cli(&["server", "--config", &config, "--fingerprint"]);
     assert!(
         server_identity.status.success(),
@@ -218,35 +218,20 @@ fn organizational_ca_login_and_revocation() {
     );
     let server_fingerprint = common::stdout(&server_identity);
     assert!(cli(&["keygen"]).status.success());
-    // Reproduce the previous STPT writer, retaining the same Ed25519 identity.
-    let legacy = work.join("legacy.key");
-    assert!(
-        cli(&["keygen", "-i", legacy.to_str().unwrap()])
-            .status
-            .success()
-    );
-    let (_, pem) = x509_parser::pem::parse_x509_pem(&fs::read(&user_key).unwrap()).unwrap();
-    let pair = aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(&pem.contents).unwrap();
-    let v2 = pair.to_pkcs8().unwrap();
-    use base64::Engine;
-    let legacy_pem = format!(
-        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-        base64::engine::general_purpose::STANDARD.encode(v2.as_ref())
-    );
-    fs::write(&legacy, &legacy_pem).unwrap();
+    let original_key = fs::read(&user_key).unwrap();
     let exported = work.join("exported.key");
     let export = || {
         cli(&[
             "cert",
             "export-key",
-            legacy.to_str().unwrap(),
+            user_key.to_str().unwrap(),
             "--out",
             exported.to_str().unwrap(),
         ])
     };
     assert!(export().status.success());
     assert!(!export().status.success());
-    assert!(fs::read(&legacy).unwrap() == legacy_pem.as_bytes());
+    assert!(fs::read(&user_key).unwrap() == original_key);
     for (key, public) in [(&user_key, "original.pub"), (&exported, "exported.pub")] {
         openssl(
             work,
@@ -347,13 +332,7 @@ fn organizational_ca_login_and_revocation() {
         .unwrap()
     };
     let run = |cmd: &str, dest: &str, cert: &Path| {
-        cli(&[
-            cmd,
-            dest,
-            "--user-certificate",
-            cert.to_str().unwrap(),
-            "--require-x25519mlkem768",
-        ])
+        cli(&[cmd, dest, "--user-certificate", cert.to_str().unwrap()])
     };
     let login = |cert: &Path| run("sessions", &dest, cert);
     let pins = home.join("stpt/known_servers");
@@ -393,7 +372,24 @@ fn organizational_ca_login_and_revocation() {
     assert!(!login(&user).status.success());
     drop(wrong_server);
     fs::write(&config, &server_policy).unwrap();
-    let _server = start(&addr);
+    let server = start(&addr);
+    #[cfg(target_os = "linux")]
+    {
+        let pids = server.worker_pids("Authorization service ready");
+        assert_eq!(pids.len(), 1);
+        let tasks = fs::read_dir(format!("/proc/{}/task", pids[0])).unwrap();
+        let mut count = 0;
+        for task in tasks {
+            let status = fs::read_to_string(task.unwrap().path().join("status")).unwrap();
+            assert!(status.lines().any(|line| line == "Seccomp:\t2"), "{status}");
+            assert!(
+                status.lines().any(|line| line == "NoNewPrivs:\t1"),
+                "{status}"
+            );
+            count += 1;
+        }
+        assert!(count >= 2, "authority dispatcher and IPC reader");
+    }
     let check_user = |right: &str| {
         cli(&[
             "cert",
@@ -424,18 +420,31 @@ fn organizational_ca_login_and_revocation() {
     assert!(!check_user("create").status.success());
     assert!(check_host(&server_cert).status.success());
     assert!(!check_host(&wrong_host).status.success());
-    fs::write(
-        &config,
-        server_policy.replace("rights = 'list'", "rights = 'none'"),
-    )
-    .unwrap();
+    let restricted_policy = server_policy.replace("rights = 'list'", "rights = 'none'");
+    #[cfg(unix)]
+    {
+        let replacement = work.join("server.toml.new");
+        fs::write(&replacement, &restricted_policy).unwrap();
+        fs::set_permissions(&replacement, fs::metadata(&config).unwrap().permissions()).unwrap();
+        fs::rename(replacement, &config).unwrap();
+    }
+    #[cfg(not(unix))]
+    fs::write(&config, &restricted_policy).unwrap();
     eventually(|| stderr(&login(&user)).contains("CHANNEL_REJECTED"));
     assert!(!check_user("list").status.success());
     fs::write(&config, "invalid [").unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(server.wait_for_log("certificate policy reload failed"));
     assert!(stderr(&login(&user)).contains("CHANNEL_REJECTED"));
     fs::write(&config, &server_policy).unwrap();
     eventually(|| login(&user).status.success());
+    // A replacement CA bundle missing its required CRL must preserve a positive
+    // grant as well. A fresh TLS login exercises the currently active rules.
+    let bundle = user_ca.join("bundle.pem");
+    let good = fs::read(&bundle).unwrap();
+    fs::write(&bundle, fs::read(user_ca.join("root.pem")).unwrap()).unwrap();
+    assert!(server.wait_for_log("CA bundle requires a CRL"));
+    assert!(login(&user).status.success());
+    fs::write(&bundle, good).unwrap();
     // A validly signed list outside its time window cannot establish revocation status.
     for (issued, next) in [
         ("20000101000000Z", "20000102000000Z"),

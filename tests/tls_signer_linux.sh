@@ -21,10 +21,15 @@ chown "$sign" "$root/private"
 export XDG_CONFIG_HOME="$root/client"
 "$bin" keygen > "$root/authorized_keys/$net"
 chmod 644 "$root/authorized_keys/$net"
-alg=${4:-ed25519}
+alg=${4:-ml-dsa-65}
+profile=baseline
+if [ "$alg" = ml-dsa-87 ]; then profile=enhanced; fi
+echo "transport_profile='$profile'" > "$root/client.toml"
 cat > "$root/server.toml" <<EOF
+restartable_transport=${5:-false}
 identity_key='$root/private/key'
 identity_algorithm='$alg'
+transport_profile='$profile'
 authorized_keys='$root/authorized_keys'
 log_level='debug'
 [tls_signer]
@@ -36,9 +41,22 @@ chmod 644 "$root/server.toml"
 # Explicit exec makes $! the actual process under test.
 launch() { user=$1; shift; exec setpriv --reuid "$(id -u "$user")" --regid "$(id -g "$user")" --clear-groups "$bin" "$@" --config "$root/server.toml"; }
 fp=$(launch "$sign" tls-signer --fingerprint)
-launch "$sign" tls-signer 2>"$root/signer.log" &
-signer=$!
-for i in $(seq 1 100); do grep -q "stpt.tls.regression-$$" /proc/net/unix && break; sleep .05; done
+start_signer() {
+    : > "$root/signer.log"
+    launch "$sign" tls-signer 2>"$root/signer.log" &
+    signer=$!
+    for i in $(seq 1 100); do
+        if grep -q "TLS signer ready" "$root/signer.log"; then return 0; fi
+        kill -0 "$signer" || { cat "$root/signer.log"; exit 1; }
+        sleep .05
+    done
+    cat "$root/signer.log"
+    exit 1
+}
+start_signer
+for status in /proc/"$signer"/task/*/status; do
+    awk '/^NoNewPrivs:/{n=($2==1)} /^Seccomp:/{s=($2==2)} END{exit !(n && s)}' "$status"
+done
 launch "$net" server --listen 127.0.0.1:0 2>"$root/server.log" &
 transport=$!
 for i in $(seq 1 100); do
@@ -62,8 +80,12 @@ else:
     os.close(fd)
     raise AssertionError("transport opened TLS private key")
 PY
-"$bin" sessions "$net@127.0.0.1:$port" --fingerprint "$fp"
+"$bin" sessions "$net@127.0.0.1:$port" --config "$root/client.toml" --fingerprint "$fp"
 kill "$signer"; wait "$signer" || true; signer=
-if "$bin" sessions "$net@127.0.0.1:$port" --fingerprint "$fp"; then exit 1; fi
+if "$bin" sessions "$net@127.0.0.1:$port" --config "$root/client.toml" --fingerprint "$fp" 2>"$root/refused.log"; then exit 1; fi
+# A failed CertificateVerify before admission leaves the Client waiting for QUIC idle timeout.
+grep -Fx "stpt: transport: timed out" "$root/refused.log" || { cat "$root/refused.log"; exit 1; }
 kill -0 "$transport"
-echo "PASS $alg: authenticated QUIC, key open denied, fresh handshake refused after signer exit"
+start_signer
+"$bin" sessions "$net@127.0.0.1:$port" --config "$root/client.toml" --fingerprint "$fp"
+echo "PASS $alg: authenticated QUIC, key open denied, silent refusal and recovery after signer restart"

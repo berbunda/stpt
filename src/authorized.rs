@@ -17,7 +17,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-use crate::auth::{AuthRequest, ed25519_raw, ed25519_spki};
+use crate::auth::AuthRequest;
 use crate::identity::{Fingerprint, PublicKey};
 
 /// Maximum length of a key label in bytes (§15.10).
@@ -178,13 +178,12 @@ impl Accounts for SystemAccounts {
 pub struct Accepted {
     pub rights: Rights,
     pub account: String,
-    /// The raw Ed25519 public key that authenticated.
-    pub key: [u8; 32],
+    /// SHA-256 of the authenticated user SPKI.
     pub fingerprint: Fingerprint,
     pub label: Option<String>,
 }
 
-/// A user key as the Session list shows it (§15.10): the raw key and its label.
+/// A user key as the Session list shows it (§15.10): the SPKI fingerprint and its label.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyInfo {
     pub key: [u8; 32],
@@ -194,7 +193,7 @@ pub struct KeyInfo {
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaPolicy {
-    bundle: PathBuf,
+    pub(crate) bundle: PathBuf,
     grants: Vec<CaGrant>,
 }
 
@@ -307,9 +306,8 @@ pub struct Authorizer {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AuthorizedKey {
-    method: u64,
     rights: Rights,
-    key: [u8; 32],
+    key: PublicKey,
     label: Option<String>,
 }
 
@@ -340,37 +338,34 @@ impl Authorizer {
     /// decision is made once after all of them (§12.4). `Err` holds the exact reason
     /// for the Server log; the Client learns nothing of it.
     pub fn decide(&self, request: &AuthRequest, exporter: &[u8; 32]) -> Result<Accepted, String> {
+        let fingerprint = request.public_key().fingerprint();
         let signature = request.signature_valid(exporter);
         let account = self.accounts.exists(&request.account);
         if request.method == crate::auth::CERTIFICATE {
             let rules = self.rules.read().expect("policy lock").clone();
             let rights = rules.check(&request.account, &request.chain).ok().and_then(
-                |(verified, rights)| {
-                    (ed25519_raw(&verified.key) == Some(request.key)).then_some(rights)
-                },
+                |(verified, rights)| (verified.key.as_spki() == request.key).then_some(rights),
             );
             return match (signature, account, rights) {
                 (true, true, Some(rights)) => Ok(Accepted {
                     rights,
                     account: request.account.clone(),
-                    key: request.key,
-                    fingerprint: ed25519_spki(&request.key).fingerprint(),
+                    fingerprint,
                     label: None,
                 }),
                 _ => Err("certificate authentication refused".into()),
             };
         }
         let keys = self.keys(&request.account);
-        let entry = keys.as_ref().ok().and_then(|keys| {
-            keys.iter()
-                .find(|k| k.key == request.key && k.method == request.method)
-        });
+        let entry = keys
+            .as_ref()
+            .ok()
+            .and_then(|keys| keys.iter().find(|k| k.key.as_spki() == request.key));
         match (signature, account, &keys, entry) {
             (true, true, Ok(_), Some(entry)) => Ok(Accepted {
                 rights: entry.rights,
                 account: request.account.clone(),
-                key: request.key,
-                fingerprint: ed25519_spki(&request.key).fingerprint(),
+                fingerprint,
                 label: entry.label.clone(),
             }),
             (false, ..) => Err("invalid signature".to_owned()),
@@ -515,29 +510,19 @@ fn parse(text: &str) -> Result<Vec<AuthorizedKey>, (usize, &'static str)> {
             Some((key, label)) => (key, label.trim()),
             None => (line, ""),
         };
-        let (method, encoded) = match encoded.strip_prefix("fido2:") {
-            Some(encoded) => (crate::auth::FIDO2, encoded),
-            None => (crate::hello::AUTH_PUBLICKEY_ED25519, encoded),
-        };
         let key = PublicKey::from_base64(encoded)
-            .as_ref()
-            .and_then(ed25519_raw)
-            .ok_or_else(|| error("not the base64 of an Ed25519 public key"))?;
+            .filter(|k| crate::auth::user_algorithm(k).is_some())
+            .ok_or_else(|| error("expected a canonical ML-DSA public key"))?;
         let label = match label {
             "" => None,
             l => Some(validate_label(l).map_err(error)?),
         };
-        if let Some(previous) = seen.insert(key, (method, rights))
-            && (previous != (method, Rights::Unrestricted) || rights != Rights::Unrestricted)
+        if let Some(previous) = seen.insert(key.fingerprint().0, rights)
+            && (previous != Rights::Unrestricted || rights != Rights::Unrestricted)
         {
             return Err(error("duplicate restricted key"));
         }
-        keys.push(AuthorizedKey {
-            method,
-            key,
-            label,
-            rights,
-        });
+        keys.push(AuthorizedKey { key, label, rights });
     }
     Ok(keys)
 }
@@ -596,12 +581,14 @@ mod tests {
         let text = format!("# keys\n\n{}{}", line(&a, "laptop work"), line(&b, ""));
         let keys = parse(&text).unwrap();
         assert_eq!(keys.len(), 2);
-        assert_eq!(keys[0].key, a.raw_public());
+        assert_eq!(keys[0].key, a.public_key());
         assert_eq!(keys[0].label.as_deref(), Some("laptop work"));
         assert_eq!(keys[1].label, None);
 
-        let server_key = crate::identity::ServerKey::generate().public_key();
-        assert!(parse(&format!("{} srv", server_key.to_base64())).is_ok());
+        let legacy = "MCowBQYDK2VwAyEAk9YxouLpNL+A/ZjwtDwMeKhGGVbPOnq2vhNQXSwd7Q4=";
+        for retired in [legacy.to_string(), format!("fido2:{legacy}")] {
+            assert!(parse(&format!("{text}\n{retired} old")).is_err());
+        }
         for (text, n) in [
             ("AAAA".to_owned(), 1),
             ("# c\nnot-base64!".to_owned(), 2),

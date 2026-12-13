@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 /// DEC private modes followed (`CSI ? Pm h` / `CSI ? Pm l`), all off by default
 /// except cursor visibility (25).
-const FOLLOWED: [u16; 14] = [
+pub(crate) const FOLLOWED: [u16; 14] = [
     1,    // cursor keys in application mode
     9,    // mouse: X10
     25,   // cursor visible

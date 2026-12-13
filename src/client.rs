@@ -18,13 +18,14 @@ use crate::console::{self, Console};
 use crate::control::{self, Sender, State};
 use crate::destination::Address;
 use crate::error::Error;
-use crate::hello::{AUTH_PUBLICKEY_ED25519, ClientHello, ServerHello};
+use crate::hello::{AUTH_PUBLICKEY_ML_DSA, ClientHello, ServerHello};
 use crate::identity::Fingerprint;
 use crate::listing;
 use crate::logging::{self, Role};
 use crate::modes::Modes;
 use crate::quic;
 use crate::terminal::{self, Attached, Command, Exit, Open, SessionId, Size};
+use crate::terminal_filter::{TerminalFilter, valid_attach_modes};
 use crate::tls::{Expected, ServerKeyCheck, Verdict};
 use crate::trust::{self, TrustStore};
 use crate::wire::{
@@ -39,19 +40,17 @@ pub const SERVER_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 pub const AUTH_RESULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// File name of the user key in the Client configuration directory.
-pub const USER_KEY_FILE: &str = "id_ed25519";
+pub const USER_KEY_FILE: &str = "id_ml_dsa";
 
 enum LoginKey {
     Software(UserKey),
     Certificate(UserKey, std::path::PathBuf),
-    Fido(crate::fido::Credential),
 }
 
 impl LoginKey {
     fn public_key(&self) -> crate::identity::PublicKey {
         match self {
             Self::Software(key) | Self::Certificate(key, _) => key.public_key(),
-            Self::Fido(key) => key.public.clone(),
         }
     }
 }
@@ -94,17 +93,25 @@ pub fn run(command: ClientCommand, common: &Common) -> Result<ExitCode, Error> {
             attach: Some(session),
             takeover,
             read_only,
+            terminal_cover,
             ..
         } => (
             remote,
             Action::Attach {
                 session,
+                cover: terminal_cover,
                 takeover,
                 read_only,
             },
         ),
-        ClientCommand::Connect { remote, name, .. } => {
+        ClientCommand::Connect {
+            remote,
+            name,
+            terminal_cover,
+            ..
+        } => {
             let open = Open {
+                cover: terminal_cover,
                 detach_timeout: config.detach_timeout,
                 ..interactive(name)
             };
@@ -140,15 +147,20 @@ pub fn run(command: ClientCommand, common: &Common) -> Result<ExitCode, Error> {
             force,
         } => (remote, Action::Terminate { session, force }),
     };
+    if remote.require_ml_dsa_65
+        && config.transport_profile != crate::tls::TransportProfile::Baseline
+    {
+        return Err(Error::Certificate(io::Error::other(
+            "--require-ml-dsa-65 conflicts with enhanced transport_profile",
+        )));
+    }
+    remote.transport_profile = config.transport_profile;
     remote.server_ca = config.ca_for(&remote.destination.address)?;
     let mut store = trust_store()?;
     let key_path = user_key_path(remote.identity.clone())?;
-    let key = match remote.fido_device.as_deref() {
-        Some(device) => LoginKey::Fido(crate::fido::Credential::load(&key_path, device)?),
-        None => match &remote.user_certificate {
-            Some(path) => LoginKey::Certificate(load_user_key(&key_path)?, path.clone()),
-            None => LoginKey::Software(load_user_key(&key_path)?),
-        },
+    let key = match &remote.user_certificate {
+        Some(path) => LoginKey::Certificate(load_user_key(&key_path)?, path.clone()),
+        None => LoginKey::Software(load_user_key(&key_path)?),
     };
     let runtime = quic::runtime()?;
     let _guard = runtime.enter();
@@ -171,6 +183,10 @@ pub fn run(command: ClientCommand, common: &Common) -> Result<ExitCode, Error> {
             matches!(&action, Action::Files(..)),
             matches!(&action, Action::Forward(_)),
             matches!(&action, Action::History(_)),
+            matches!(
+                &action,
+                Action::Attach { cover: true, .. } | Action::Terminal(Open { cover: true, .. }, _)
+            ),
         ),
         consent.clone(),
     ))?;
@@ -209,13 +225,13 @@ async fn login_to_offer(
     store: &mut TrustStore,
     key: &LoginKey,
     confirm: impl Fn(&Address, &Fingerprint) -> Result<bool, Error>,
-    services: (bool, bool, bool),
+    services: (bool, bool, bool, bool),
     consent: Option<crate::consent::Pair>,
 ) -> Result<Connection, Error> {
-    let (files, forwarding, history) = services;
+    let (files, forwarding, history, cover) = services;
     let mut connection = connect(remote, addr, store, confirm).await?;
     connection.consent = consent;
-    let hello = if files || connection.consent.is_some() || forwarding || history {
+    let hello = if files || connection.consent.is_some() || forwarding || history || cover {
         match connection
             .exchange_hello_offer(
                 SERVER_HELLO_TIMEOUT,
@@ -234,10 +250,15 @@ async fn login_to_offer(
                     ClientHello::with_files(1)
                 } else {
                     let mut h = ClientHello::ours();
-                    h.capabilities.push((2, crate::files::parameters(1)));
-                    #[cfg(target_os = "linux")]
-                    if crate::reverse::mount_client::supported() {
-                        h.capabilities.push((3, crate::cbor::Value::Uint(1)));
+                    if cover {
+                        h.capabilities.push(crate::cover::OFFER);
+                    }
+                    if connection.consent.is_some() {
+                        h.capabilities.push((2, crate::files::parameters(1)));
+                        #[cfg(target_os = "linux")]
+                        if crate::reverse::mount_client::supported() {
+                            h.capabilities.push((3, crate::cbor::Value::Uint(1)));
+                        }
                     }
                     h
                 },
@@ -254,17 +275,17 @@ async fn login_to_offer(
         version = format_args!("{:#x}", hello.version),
         "Connection established"
     );
-    if matches!(key, LoginKey::Fido(_)) && !hello.auth_methods.contains(&auth::FIDO2) {
+    if cover && !crate::cover::selected(&hello.capabilities) {
         connection.close().await;
-        return Err(Error::Fido(io::Error::other(
-            "Server did not offer fido2-ed25519",
+        return Err(Error::Terminal(io::Error::other(
+            "Server did not select terminal-cover",
         )));
     }
     if matches!(key, LoginKey::Certificate(..)) && !hello.auth_methods.contains(&auth::CERTIFICATE)
     {
         connection.close().await;
         return Err(Error::Certificate(io::Error::other(
-            "Server did not offer x509-ed25519",
+            "Server did not offer x509-ml-dsa",
         )));
     }
     let account = &remote.destination.account;
@@ -281,15 +302,7 @@ async fn login_to_offer(
         return Err(Error::AuthRejected {
             account: account.clone(),
             fingerprint: key.public_key().fingerprint(),
-            key_line: format!(
-                "{}{}",
-                if matches!(key, LoginKey::Fido(_)) {
-                    "fido2:"
-                } else {
-                    ""
-                },
-                key.public_key().to_base64()
-            ),
+            key_line: key.public_key().to_base64(),
         });
     }
     if select_client_access(&mut connection.consent, &hello.capabilities) {
@@ -342,6 +355,7 @@ enum Action {
     Terminal(Open, bool),
     Attach {
         session: String,
+        cover: bool,
         takeover: bool,
         read_only: bool,
     },
@@ -437,10 +451,12 @@ async fn perform(
             session,
             takeover,
             read_only,
+            cover,
         } => {
             let session = commands::resolve(connection, &session).await?;
             let open = Open {
                 session: Some(session.id),
+                cover,
                 size: session.pty.then(|| console::size().unwrap_or(DEFAULT_SIZE)),
                 takeover: takeover.then_some(true),
                 read_only: read_only.then_some(true),
@@ -715,34 +731,44 @@ fn trust_command(action: TrustAction, config: &ClientConfig) -> Result<ExitCode,
                 println!("{address} {}", key.fingerprint());
             }
         }
-        TrustAction::Rotate {
-            address,
-            proof,
-            require_hybrid,
-        } => {
-            if config.ca_for(&address)?.is_some() {
+        TrustAction::Rotate { ref address, .. } | TrustAction::Migrate { ref address, .. } => {
+            if config.ca_for(address)?.is_some() {
                 return Err(Error::Certificate(io::Error::other(
-                    "rotation proofs require raw-key trust",
+                    "pin migration and rotation require raw-key trust",
                 )));
             }
             let old = store
-                .get(&address)
+                .get(address)
                 .cloned()
                 .ok_or_else(|| Error::NoTrustEntry(address.clone()))?;
-            let new = crate::rotation::verify(&address, &old, &proof)?;
-            let addr = resolve(&address)?;
-            quic::runtime()?.block_on(async {
-                let endpoint = quic::client(addr)?;
-                let check = ServerKeyCheck::new(Expected {
-                    stored: Some(new.clone()),
+            let expected = match &action {
+                TrustAction::Rotate { proof, .. } => Expected {
+                    stored: Some(crate::rotation::verify(address, &old, proof)?),
                     fingerprint: None,
-                });
-                let connection =
-                    quic::connect(&endpoint, addr, &address.host, check, require_hybrid).await?;
+                },
+                TrustAction::Migrate { fingerprint, .. } => Expected {
+                    stored: None,
+                    fingerprint: Some(*fingerprint),
+                },
+                _ => unreachable!(),
+            };
+            let addr = resolve(address)?;
+            let new = quic::runtime()?.block_on(async {
+                let endpoint = quic::client(addr)?;
+                let check = ServerKeyCheck::for_profile(expected, config.transport_profile);
+                let connection = quic::connect_profile(
+                    &endpoint,
+                    addr,
+                    &address.host,
+                    check.clone(),
+                    config.transport_profile,
+                )
+                .await?;
                 connection.close(crate::wire::Code::NoError.varint(), b"");
-                Ok::<_, Error>(())
+                let (new, _) = check.outcome().expect("authenticated Server key");
+                Ok::<_, Error>(new)
             })?;
-            store.replace(&address, &old, new.clone())?;
+            store.replace(address, &old, new.clone())?;
             println!("{address} {}", new.fingerprint());
         }
         TrustAction::Remove { address } => {
@@ -827,7 +853,6 @@ impl Connection {
                 }
                 k.signed_request(&exporter, account, chain)
             }
-            LoginKey::Fido(k) => k.assertion(&exporter, account).await.map_err(Error::Fido)?,
         };
         match self.exchange_auth(account, request, deadline).await {
             Ok(accepted) => Ok(accepted),
@@ -870,8 +895,8 @@ impl Connection {
         let message = reply(recv, deadline, "SERVER_HELLO", State::Handshaking).await?;
         let hello = ServerHello::from_message(&message)?;
         hello.check(&offer)?;
-        if !hello.auth_methods.contains(&AUTH_PUBLICKEY_ED25519) {
-            return Err(Failure::violation("the Server does not offer publickey-ed25519").into());
+        if !hello.auth_methods.contains(&AUTH_PUBLICKEY_ML_DSA) {
+            return Err(Failure::violation("the Server does not offer publickey-ml-dsa").into());
         }
         self.history = crate::history::selected(&hello.capabilities);
         self.peer_limit = hello.limits.max_message;
@@ -1061,6 +1086,7 @@ struct LocalInput {
 
 /// The local side of a terminal Channel: it outlives the Connection (§15.12).
 struct Terminal<F> {
+    display: DisplayOutput,
     session: SessionId,
     mode: InputMode,
     input: mpsc::Sender<Input>,
@@ -1124,7 +1150,8 @@ impl<F: Future<Output = &'static str>> Terminal<F> {
         let result = tokio::select! {
             biased;
             Ok(()) = &mut detached => Ok(Outcome::Detached(session)),
-            result = receive_output(&mut recv, pty, &mut self.modes, &mut self.offset) => {
+            result = receive_output_to(&mut recv, (pty,self.mode.cover), &mut self.modes, &mut self.offset,
+                &mut self.display, console::write_out, console::write_err) => {
                 result.map(Outcome::Exited)
             }
             result = interrupted => result,
@@ -1174,6 +1201,7 @@ impl<F: Future<Output = &'static str>> Terminal<F> {
                 session: Some(session),
                 size: Some(console::size().unwrap_or(DEFAULT_SIZE)),
                 read_only: self.mode.read_only.then_some(true),
+                cover: self.mode.cover,
                 resume: Some(self.offset),
                 ..Open::default()
             };
@@ -1204,8 +1232,11 @@ impl<F: Future<Output = &'static str>> Terminal<F> {
     /// terminal stays as it was; else its modes belong to output it has not seen.
     fn attached_again(&mut self, attached: &Attached) -> Result<(), Error> {
         let lost = attached.offset.saturating_sub(self.offset);
-        self.offset = attached.offset;
-        if lost == 0 {
+        let changed = self
+            .display
+            .refresh_destinations(self.mode.pty)
+            .map_err(Error::Terminal)?;
+        if self.offset == attached.offset && !changed {
             self.tell("attached again");
             // A full-screen program does not know about the messages on its screen, and
             // the Server does not redraw on a resume without loss. A read-only
@@ -1215,12 +1246,27 @@ impl<F: Future<Output = &'static str>> Terminal<F> {
             }
             return Ok(());
         }
-        let mut sequence = self.modes.reset();
+        self.offset = attached.offset;
+        self.display.discard_prefixes();
+        let mut sequence = if changed {
+            Vec::new()
+        } else {
+            self.modes.reset()
+        };
         self.modes = Modes::new();
-        self.modes.feed(&attached.modes);
-        sequence.extend_from_slice(&attached.modes);
-        console::write_out(&sequence).map_err(Error::Terminal)?;
-        self.tell(&format!("attached again; {lost} bytes of output were lost"));
+        if self.display.stdout.is_some() {
+            if valid_attach_modes(&attached.modes) {
+                self.modes.feed(&attached.modes);
+                sequence.extend_from_slice(&attached.modes);
+            }
+            console::write_out(&sequence).map_err(Error::Terminal)?;
+            self.display.records[0].delivered(&sequence);
+        }
+        if lost == 0 {
+            self.tell("attached again");
+        } else {
+            self.tell(&format!("attached again; {lost} bytes of output were lost"));
+        }
         Ok(())
     }
 
@@ -1314,7 +1360,7 @@ async fn attach_again(login: &mut Login<'_>, open: &Open) -> Result<(Connection,
         login.store,
         login.key,
         refuse_unknown,
-        (false, false, false),
+        (false, false, false, open.cover),
         login.consent.clone(),
     )
     .await?;
@@ -1382,25 +1428,33 @@ async fn terminal(
     pty: bool,
     login: &mut Login<'_>,
 ) -> Result<Outcome, Error> {
+    if open.cover && (!pty || open.read_only == Some(true)) {
+        return Err(Error::Terminal(io::Error::other(
+            "terminal-cover requires a writable PTY",
+        )));
+    }
     let mut channel = connection.open_terminal(&open).await?;
     let attached = &channel.attached;
     let session = attached.session;
     let terminated = Box::pin(console::termination().map_err(Error::Signals)?);
-    let console = Console::setup(pty).map_err(Error::Terminal)?;
     let mut modes = Modes::new();
-    if pty && !attached.modes.is_empty() {
-        modes.feed(&attached.modes);
-        console::write_out(&attached.modes).map_err(Error::Terminal)?;
+    let mut display = DisplayOutput::acquire(pty).map_err(Error::Terminal)?;
+    if pty {
+        display
+            .apply_attach_modes(&mut modes, &attached.modes, console::write_out)
+            .map_err(Error::Terminal)?;
     }
     let (input, inputs) = mpsc::channel(16);
     let from_stdin = input.clone();
-    console::read_input(move |data| {
+    let reader = console::read_input(move |data| {
         let input = data.map_or(Input::Eof, Input::Data);
         from_stdin.blocking_send(input).is_ok()
     });
     let mut state = Terminal {
+        display,
         session,
         mode: InputMode {
+            cover: open.cover,
             pty,
             read_only: open.read_only == Some(true),
         },
@@ -1437,28 +1491,26 @@ async fn terminal(
                 *connection = new;
                 channel = next;
             }
-            Err(error) => break (Err(Received::Local(error)), None),
+            Err(error) => {
+                drop(local);
+                break (Err(Received::Local(error)), None);
+            }
         }
     };
-    if pty {
-        // Leave the modes the remote programs set; after an early end also their
-        // colours, and continue on a new line.
-        let mut tail = state.modes.reset();
-        if !matches!(result, Ok(Outcome::Exited(_))) {
-            tail.extend_from_slice(b"\x1b[0m\r\n");
-        }
-        let _ = console::write_out(&tail);
-    }
-    drop(console);
     let mut detached = None;
-    if let Some((sender, stop, receiver)) = finishing {
+    if let Some((mut sender, stop, receiver)) = finishing {
         // The Client's FIN: after the exit status, or a detach when the Client ends
         // early (§14.10); not worth waiting long for. The caller closes the Connection.
-        let _ = input.try_send(Input::Finish);
-        let _ = timeout(Duration::from_secs(1), sender).await;
-        drop(stop);
+        let _ = stop.send(());
+        if timeout(Duration::from_secs(1), &mut sender).await.is_err() {
+            sender.abort();
+            let _ = sender.await;
+        }
         detached = Some(receiver);
     }
+    reader.stop();
+    let restored = state.display.release();
+    restored.map_err(Error::Terminal)?;
     match result {
         Ok(outcome) => Ok(outcome),
         // The Server's FIN answers our own detach, or it ended the Attachment.
@@ -1612,8 +1664,6 @@ enum Input {
     Resize(Size),
     /// A signal id for the remote program (§14.9).
     Signal(u64),
-    /// The Channel is over: end the Client's direction.
-    Finish,
 }
 
 /// Ctrl+C presses that end the Client while the remote command runs on.
@@ -1694,9 +1744,72 @@ fn shape(data: &[u8]) -> String {
 /// What the input of a terminal Channel may carry.
 #[derive(Clone, Copy)]
 struct InputMode {
+    cover: bool,
     pty: bool,
     /// Nothing is sent; only the escape is followed.
     read_only: bool,
+}
+
+/// Keep at most one read beyond a cell. Controls form ordering barriers.
+async fn covered_input(
+    mut send: quinn::SendStream,
+    mut local: LocalInput,
+    limit: u64,
+    detach: tokio::sync::oneshot::Sender<()>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) -> LocalInput {
+    use crate::cover;
+    let mut clock = cover::Clock::new();
+    let mut pending = std::collections::VecDeque::new();
+    let mut control = None;
+    let mut detaching = false;
+    loop {
+        if pending.is_empty() {
+            if detaching {
+                break;
+            }
+            if let Some(message) = control.take()
+                && wire::write_message(&mut send, &message, limit)
+                    .await
+                    .is_err()
+            {
+                return local;
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = &mut stop => {
+                detaching = false;
+                break;
+            }
+            () = clock.tick() => {
+                let n = pending.len().min(cover::MAX);
+                let message = cover::cell(&pending.make_contiguous()[..n]);
+                if wire::write_message(&mut send, &message, limit).await.is_err() {
+                    return local;
+                }
+                pending.drain(..n);
+                clock.sent(tokio::time::Instant::now());
+            }
+            input = local.inputs.recv(), if !detaching && control.is_none() && pending.len() < cover::MAX => match input {
+                Some(Input::Data(data)) => {
+                    let (data, closing) = local.escape.filter(&data);
+                    pending.extend(data);
+                    detaching = closing;
+                }
+                Some(Input::Resize(size)) => control = Some(size.resize_message()),
+                Some(Input::Signal(id)) => control = Some(terminal::signal(id)),
+                Some(Input::Eof) => (),
+                None => detaching = true,
+            }
+        }
+    }
+    let _ = send.finish();
+    if detaching {
+        let _ = detach.send(());
+    }
+    let _ = send.stopped().await;
+    local
 }
 
 async fn send_input(
@@ -1707,11 +1820,14 @@ async fn send_input(
     detach: tokio::sync::oneshot::Sender<()>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
 ) -> LocalInput {
+    if mode.cover {
+        return covered_input(send, local, limit, detach, stop).await;
+    }
     let pty = mode.pty;
     loop {
         let input = tokio::select! {
             biased;
-            Ok(()) = &mut stop => return local,
+            Ok(()) = &mut stop => break,
             input = local.inputs.recv() => input,
         };
         let Some(input) = input else {
@@ -1747,7 +1863,6 @@ async fn send_input(
             Input::Eof => terminal::eof(),
             Input::Resize(size) => size.resize_message(),
             Input::Signal(id) => terminal::signal(id),
-            Input::Finish => break,
         };
         if wire::write_message(&mut send, &message, limit)
             .await
@@ -1781,30 +1896,212 @@ impl From<Failure> for Received {
     }
 }
 
-/// Writes remote output until TERMINAL_EXIT (§14.7, §14.10), following the terminal
-/// modes in it and counting the output offset (§15.11).
-async fn receive_output(
-    recv: &mut quinn::RecvStream,
-    pty: bool,
-    modes: &mut Modes,
-    offset: &mut u64,
-) -> Result<Exit, Received> {
-    receive_output_to(
-        recv,
-        pty,
-        modes,
-        offset,
-        console::write_out,
-        console::write_err,
-    )
-    .await
+struct DisplayOutput {
+    local_outputs: Option<LocalOutputs>,
+    console: Option<Console>,
+    records: [crate::terminal_restoration::Restoration; 2],
+    stdout: Option<TerminalFilter>,
+    stderr: Option<TerminalFilter>,
+    shared: bool,
+    rendered: Vec<u8>,
 }
 
+// Keep the acquired terminals available for cleanup even after a standard
+// handle is redirected. A pipe or file has no renderer state.
+struct LocalOutputs {
+    ids: [Option<u64>; 2],
+    files: [Option<std::fs::File>; 2],
+}
+
+impl DisplayOutput {
+    fn acquire(pty: bool) -> io::Result<Self> {
+        let console = Console::setup(pty)?;
+        let mut display = Self::local()?;
+        display.console = Some(console);
+        Ok(display)
+    }
+
+    fn refresh_destinations(&mut self, pty: bool) -> io::Result<bool> {
+        let Some(old) = &self.local_outputs else {
+            return Ok(false);
+        };
+        if old.ids == [console::output_id(false)?, console::output_id(true)?] {
+            return Ok(false);
+        }
+        self.release()?;
+        *self = Self::acquire(pty)?;
+        Ok(true)
+    }
+
+    fn apply_attach_modes(
+        &mut self,
+        modes: &mut Modes,
+        bytes: &[u8],
+        write: impl FnOnce(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.stdout.is_some() && valid_attach_modes(bytes) {
+            write(bytes)?;
+            modes.feed(bytes);
+            self.records[0].delivered(bytes);
+        }
+        Ok(())
+    }
+
+    fn local() -> io::Result<Self> {
+        let ids = [console::output_id(false)?, console::output_id(true)?];
+        let stdout = ids[0].is_some();
+        let stderr = ids[1].is_some();
+        let mut display = Self::new(stdout, stderr, console::shared_output_terminal(ids));
+        #[cfg(unix)]
+        let duplicate = |err: bool| {
+            use std::os::fd::AsFd;
+            if err {
+                io::stderr().as_fd().try_clone_to_owned()
+            } else {
+                io::stdout().as_fd().try_clone_to_owned()
+            }
+        };
+        #[cfg(windows)]
+        let duplicate = |err: bool| {
+            use std::os::windows::io::AsHandle;
+            if err {
+                io::stderr().as_handle().try_clone_to_owned()
+            } else {
+                io::stdout().as_handle().try_clone_to_owned()
+            }
+        };
+        display.local_outputs = Some(LocalOutputs {
+            ids,
+            files: [
+                stdout
+                    .then(|| duplicate(false).map(Into::into))
+                    .transpose()?,
+                (stderr && !display.shared)
+                    .then(|| duplicate(true).map(Into::into))
+                    .transpose()?,
+            ],
+        });
+        #[cfg(windows)]
+        let display = {
+            let mut display = display;
+            if stdout {
+                display.records[0].initial_visibility = console::cursor_visibility(false);
+                display.records[0].initial_console_attributes = console::text_attributes(false);
+            }
+            if stderr && !display.shared {
+                display.records[1].initial_visibility = console::cursor_visibility(true);
+                display.records[1].initial_console_attributes = console::text_attributes(true);
+            }
+            display
+        };
+        Ok(display)
+    }
+
+    fn new(stdout: bool, stderr: bool, shared: bool) -> Self {
+        Self {
+            local_outputs: None,
+            console: None,
+            records: Default::default(),
+            stdout: stdout.then(TerminalFilter::default),
+            stderr: (stderr && !shared).then(TerminalFilter::default),
+            shared,
+            rendered: Vec::new(),
+        }
+    }
+
+    fn discard_prefixes(&mut self) {
+        for filter in [&mut self.stdout, &mut self.stderr].into_iter().flatten() {
+            *filter = TerminalFilter::default();
+        }
+    }
+
+    fn release(&mut self) -> io::Result<()> {
+        self.discard_prefixes();
+        let local = self.local_outputs.as_ref().expect("acquired terminal");
+        let write = |i: usize, bytes: &[u8]| {
+            local.files[i]
+                .as_ref()
+                .expect("terminal record")
+                .write_all(bytes)
+        };
+        let result = Self::restore(
+            &mut self.records,
+            Some(local),
+            |b| write(0, b),
+            |b| write(1, b),
+        );
+        self.console.take();
+        result
+    }
+
+    #[cfg(test)]
+    fn handoff(
+        &mut self,
+        stdout: impl FnOnce(&[u8]) -> io::Result<()>,
+        stderr: impl FnOnce(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.discard_prefixes();
+        Self::restore(
+            &mut self.records,
+            self.local_outputs.as_ref(),
+            stdout,
+            stderr,
+        )
+    }
+
+    fn restore(
+        records: &mut [crate::terminal_restoration::Restoration; 2],
+        _local: Option<&LocalOutputs>,
+        stdout: impl FnOnce(&[u8]) -> io::Result<()>,
+        stderr: impl FnOnce(&[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let [out, err] = std::mem::take(records);
+        #[cfg(windows)]
+        let native = [
+            out.console_attributes_to_restore(),
+            err.console_attributes_to_restore(),
+        ];
+        let out = out.cleanup();
+        let err = err.cleanup();
+        let first = if out.is_empty() { Ok(()) } else { stdout(&out) };
+        let second = if err.is_empty() { Ok(()) } else { stderr(&err) };
+        let result = first.and(second);
+        #[cfg(windows)]
+        let result = native
+            .into_iter()
+            .enumerate()
+            .fold(result, |result, (index, value)| {
+                result.and(value.map_or(Ok(()), |attr| {
+                    use std::os::windows::io::AsRawHandle;
+                    let file = _local
+                        .and_then(|local| local.files[index].as_ref())
+                        .expect("native attribute snapshot");
+                    console::restore_text_attributes(file.as_raw_handle(), attr)
+                }))
+            });
+        result
+    }
+
+    fn render<'a>(&'a mut self, stderr: bool, data: &'a [u8]) -> &'a [u8] {
+        let filter = if stderr && !self.shared {
+            &mut self.stderr
+        } else {
+            &mut self.stdout
+        };
+        let Some(filter) = filter else { return data };
+        self.rendered.clear();
+        filter.feed(data, &mut self.rendered);
+        &self.rendered
+    }
+}
+
+/// Replay and subsequent live messages arrive in display order on the same stream.
 async fn receive_output_to(
     recv: &mut quinn::RecvStream,
-    pty: bool,
+    (pty, cover): (bool, bool),
     modes: &mut Modes,
     offset: &mut u64,
+    display: &mut DisplayOutput,
     mut stdout: impl FnMut(&[u8]) -> std::io::Result<()>,
     mut stderr: impl FnMut(&[u8]) -> std::io::Result<()>,
 ) -> Result<Exit, Received> {
@@ -1814,17 +2111,28 @@ async fn receive_output_to(
             return Err(Received::Local(Error::TerminalEnded));
         };
         match message.kind {
-            TERMINAL_DATA => {
-                let data = terminal::data_of(&message)?;
-                if pty {
-                    modes.feed(data);
+            TERMINAL_DATA | crate::cover::CELL => {
+                let data = crate::cover::data(&message, cover)?;
+                if data.is_empty() {
+                    continue;
                 }
-                stdout(data).map_err(local)?;
+                let track = pty && display.stdout.is_some();
+                let rendered = display.render(false, data);
+                stdout(rendered).map_err(local)?;
+                if track {
+                    modes.feed(rendered);
+                }
+                if display.stdout.is_some() {
+                    display.records[0].delivered(&display.rendered);
+                }
                 *offset += data.len() as u64;
             }
             TERMINAL_STDERR if !pty => {
                 let data = terminal::data_of(&message)?;
-                stderr(data).map_err(local)?;
+                stderr(display.render(true, data)).map_err(local)?;
+                if display.shared || display.stderr.is_some() {
+                    display.records[usize::from(!display.shared)].delivered(&display.rendered);
+                }
                 *offset += data.len() as u64;
             }
             TERMINAL_EXIT => return Ok(Exit::from_message(&message)?),
@@ -1875,9 +2183,9 @@ async fn connect(
     let endpoint = quic::client(addr)?;
     let mut expected_key = store.get(address).cloned();
     let authority = if let Some(path) = &remote.server_ca {
-        if expected_key.is_some() || remote.require_ml_dsa_65 {
+        if expected_key.is_some() {
             return Err(Error::Certificate(io::Error::other(
-                "CA mode conflicts with an existing raw-key pin or required ML-DSA-65",
+                "CA mode conflicts with an existing raw-key pin",
             )));
         }
         Some(crate::pki::Authority::load(path).map_err(Error::Certificate)?)
@@ -1886,22 +2194,22 @@ async fn connect(
     };
     loop {
         let check = if let Some(ca) = &authority {
-            ServerKeyCheck::for_ca(ca.clone(), remote.fingerprint)
+            ServerKeyCheck::for_ca(ca.clone(), remote.fingerprint, remote.transport_profile)
         } else {
-            ServerKeyCheck::with_policy(
+            ServerKeyCheck::for_profile(
                 Expected {
                     stored: expected_key.clone(),
                     fingerprint: remote.fingerprint,
                 },
-                remote.require_ml_dsa_65,
+                remote.transport_profile,
             )
         };
-        let result = quic::connect(
+        let result = quic::connect_profile(
             &endpoint,
             addr,
             &address.host,
             check.clone(),
-            remote.require_hybrid,
+            remote.transport_profile,
         )
         .await;
         let outcome = check.outcome();
@@ -1987,6 +2295,9 @@ fn ask_user(address: &Address, fingerprint: &Fingerprint) -> Result<bool, Error>
 }
 
 #[cfg(test)]
+mod restoration_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::destination::Destination;
@@ -2026,6 +2337,147 @@ mod tests {
             assert!(
                 matches!(result, Err(StreamError::Failure(f)) if f.code == Code::ProtocolViolation)
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_output_filters_replay_and_live_by_destination() {
+        use crate::buffer::{OutputBuffer, Replay};
+
+        let pair = crate::files::tests::Pair::start().await;
+        // The rejected OSC starts in replay; stderr and then live stdout continue it.
+        let first = b"A\x1b]title";
+        let second = b"\xffsecret\x1b[6n";
+        let live = b"\x07B\x1b[31m";
+        let mut history = OutputBuffer::new(1024);
+        history.push(TERMINAL_DATA, first.as_slice().into());
+        history.push(TERMINAL_STDERR, second.as_slice().into());
+        let (start, replay) = history.replay(Replay::Fresh(1024)).unwrap();
+        let raw_stdout = [first.as_slice(), live].concat();
+        let filtered_stderr = "�secret".as_bytes();
+        for (out_tty, err_tty, shared, expected_out, expected_err) in [
+            (true, true, true, b"AB\x1b[31m".as_slice(), b"".as_slice()),
+            (true, true, false, b"AB\x1b[31m", filtered_stderr),
+            (true, false, false, b"AB\x1b[31m", second),
+            (false, true, false, raw_stdout.as_slice(), filtered_stderr),
+            (false, false, false, raw_stdout.as_slice(), second),
+        ] {
+            let (mut input, mut recv) = pair.client.open_bi().await.unwrap();
+            input.finish().unwrap();
+            let (mut send, _) = pair.server.accept_bi().await.unwrap();
+            for (kind, bytes) in &replay {
+                wire::write_message(
+                    &mut send,
+                    &terminal::data(*kind, bytes),
+                    DEFAULT_MESSAGE_LIMIT,
+                )
+                .await
+                .unwrap();
+            }
+            for frame in [
+                terminal::data(TERMINAL_DATA, live),
+                Exit::Code(0).to_message(),
+            ] {
+                wire::write_message(&mut send, &frame, DEFAULT_MESSAGE_LIMIT)
+                    .await
+                    .unwrap();
+            }
+            send.finish().unwrap();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut offset = start;
+            let result = receive_output_to(
+                &mut recv,
+                (false, false),
+                &mut Modes::new(),
+                &mut offset,
+                &mut DisplayOutput::new(out_tty, err_tty, shared),
+                |bytes| out.write_all(bytes),
+                |bytes| err.write_all(bytes),
+            )
+            .await;
+            assert!(matches!(result, Ok(Exit::Code(0))));
+            assert_eq!(out, expected_out);
+            assert_eq!(err, expected_err);
+            assert_eq!(offset, history.end() + live.len() as u64);
+        }
+    }
+
+    #[test]
+    fn terminal_output_detects_inherited_destinations() {
+        use std::{
+            fs::File,
+            process::{Command, Stdio},
+        };
+        const EXPECT: &str = "STPT_TEST_OUTPUT_DESTINATIONS";
+        if let Ok(expected) = std::env::var(EXPECT) {
+            let display = DisplayOutput::local().unwrap();
+            let actual = (
+                display.stdout.is_some(),
+                display.stderr.is_some(),
+                display.shared,
+            );
+            assert_eq!(format!("{actual:?}"), expected);
+            return;
+        }
+
+        let run = |out: Stdio, err: Stdio, expected| {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "client::tests::terminal_output_detects_inherited_destinations",
+                ])
+                .env(EXPECT, format!("{expected:?}"))
+                .stdout(out)
+                .stderr(err)
+                .status()
+                .unwrap();
+            assert!(status.success(), "destination mapping {expected:?}");
+        };
+        let file = std::env::current_exe().unwrap();
+        // A regular file and an anonymous pipe must both bypass the filter.
+        // Use the harness' captured output so it never writes to the read-only file.
+        run(
+            Stdio::piped(),
+            File::open(file).unwrap().into(),
+            (false, false, false),
+        );
+
+        #[cfg(unix)]
+        let pair = nix::pty::openpty(None, None).unwrap();
+        #[cfg(unix)]
+        let terminal = File::from(pair.slave);
+        #[cfg(windows)]
+        let Ok(terminal) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("CONOUT$")
+        else {
+            return; // Windows services may run without an attached console.
+        };
+        run(
+            terminal.try_clone().unwrap().into(),
+            terminal.try_clone().unwrap().into(),
+            (true, false, true),
+        );
+        run(
+            terminal.try_clone().unwrap().into(),
+            Stdio::piped(),
+            (true, false, false),
+        );
+        run(Stdio::piped(), terminal.into(), (false, true, false));
+    }
+
+    #[test]
+    fn attach_modes_are_validated_as_one_field() {
+        assert!(valid_attach_modes(b"\x1b=\x1b[?25;1049h\x1b>"));
+        for suffix in [
+            b"\x1b[".as_slice(),
+            b"\x1b[0m",
+            b"\x1b[?7h",
+            b"text",
+            b"\x1b[?;25l",
+        ] {
+            assert!(!valid_attach_modes(&[b"\x1b[?25l", suffix].concat()));
         }
     }
 
@@ -2077,9 +2529,10 @@ mod tests {
             let mut offset = 17;
             let result = receive_output_to(
                 &mut recv,
-                pty,
+                (pty, false),
                 &mut Modes::new(),
                 &mut offset,
+                &mut DisplayOutput::new(false, false, false),
                 |_| panic!("unexpected stdout"),
                 |data| {
                     err.extend_from_slice(data);
@@ -2108,7 +2561,13 @@ mod tests {
 
     impl Server {
         fn start(key: &ServerKey) -> Self {
-            let endpoint = quic::listen("127.0.0.1:0".parse().unwrap(), key).unwrap();
+            // This fixture can switch to a legacy classical-only server.
+            let tls = quic::server_crypto(crate::tls::server_config(key));
+            let endpoint = quinn::Endpoint::server(
+                quinn::ServerConfig::with_crypto(std::sync::Arc::new(tls)),
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .unwrap();
             let accepting = endpoint.clone();
             tokio::spawn(async move {
                 while let Some(incoming) = accepting.accept().await {
@@ -2136,11 +2595,10 @@ mod tests {
                     .unwrap(),
                 fingerprint,
                 identity: None,
-                fido_device: None,
                 require_ml_dsa_65: false,
-                require_hybrid: false,
                 user_certificate: None,
                 server_ca: None,
+                transport_profile: Default::default(),
             }
         }
     }
@@ -2180,13 +2638,11 @@ mod tests {
 
     #[tokio::test]
     async fn hybrid_requirement_survives_automatic_reattach() {
-        use quinn::crypto::rustls::QuicServerConfig;
         use std::sync::Arc;
 
         let key = ServerKey::generate();
         let server = Server::start(&key);
-        let mut remote = server.remote(Some(key.public_key().fingerprint()));
-        remote.require_hybrid = true;
+        let remote = server.remote(Some(key.public_key().fingerprint()));
         let path = store_path("required-hybrid");
         let mut store = TrustStore::load(path.clone()).unwrap();
         connect(&remote, server.addr(), &mut store, never_asked)
@@ -2199,7 +2655,7 @@ mod tests {
         let mut provider = crate::tls::crypto_provider();
         Arc::make_mut(&mut provider).kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
         let tls = crate::tls::server_config_with(provider, &key);
-        let crypto = QuicServerConfig::try_from(tls).unwrap();
+        let crypto = quic::server_crypto(tls);
         server
             .endpoint
             .set_server_config(Some(quinn::ServerConfig::with_crypto(Arc::new(crypto))));
@@ -2228,13 +2684,12 @@ mod tests {
         ));
         assert_eq!(stored(&path, &server), Some(key.public_key()));
 
-        // The same classical-only peer remains reachable with the default policy.
-        remote.require_hybrid = false;
-        connect(&remote, server.addr(), &mut store, never_asked)
-            .await
-            .unwrap()
-            .close()
-            .await;
+        // The default policy must reject the same classical-only peer.
+        assert!(
+            connect(&remote, server.addr(), &mut store, never_asked)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -2354,11 +2809,10 @@ mod tests {
             destination: format!("alice@{addr}").parse().unwrap(),
             fingerprint: Some(key.public_key().fingerprint()),
             identity: None,
-            fido_device: None,
             require_ml_dsa_65: false,
-            require_hybrid: false,
             user_certificate: None,
             server_ca: None,
+            transport_profile: Default::default(),
         };
         let mut connection = connect(&remote, addr, &mut store, never_asked)
             .await
@@ -2519,11 +2973,10 @@ mod tests {
                     destination: format!("alice@{addr}").parse().unwrap(),
                     fingerprint: Some(key.public_key().fingerprint()),
                     identity: None,
-                fido_device: None,
                 require_ml_dsa_65: false,
-                require_hybrid: false,
                 user_certificate: None,
                 server_ca: None,
+                transport_profile: Default::default(),
                 };
                 let mut connection = connect(&remote, addr, &mut store, never_asked).await.unwrap();
                 assert!(matches!(connection.open_files().await, Err(StreamError::Failure(failure)) if failure.code == Code::ChannelRejected));
@@ -2589,7 +3042,7 @@ mod tests {
     async fn server_hello_fields_and_methods() {
         use crate::cbor::Value::{Array, Bool, Map, Nint, Null, Text, Uint};
         let version = Uint(crate::hello::WIRE_VERSION);
-        let methods = Array(vec![Uint(AUTH_PUBLICKEY_ED25519)]);
+        let methods = Array(vec![Uint(AUTH_PUBLICKEY_ML_DSA)]);
         for fields in [
             vec![(3, methods.clone())],
             vec![(0, version.clone())],
@@ -2600,7 +3053,7 @@ mod tests {
                 (0, version.clone()),
                 (3, Array(vec![Uint(1), Text("2".into())])),
             ],
-            vec![(0, version.clone()), (3, Array(vec![Uint(auth::FIDO2)]))],
+            vec![(0, version.clone()), (3, Array(vec![Uint(1)]))],
             vec![(0, version.clone()), (1, Null), (3, methods.clone())],
             vec![
                 (0, version.clone()),
@@ -2629,7 +3082,7 @@ mod tests {
             assert_eq!(protocol_code(result), Code::ProtocolViolation, "{fields:?}");
             assert_eq!(closed, Some(Code::ProtocolViolation));
         }
-        for methods in [vec![1], vec![99, auth::FIDO2, auth::CERTIFICATE, 1]] {
+        for methods in [vec![4], vec![99, auth::CERTIFICATE, 4]] {
             let expected = methods.clone();
             let (result, closed) = hello_against(move |offer| {
                 let mut answer = ServerHello::answer(offer).unwrap();
@@ -2697,7 +3150,7 @@ mod tests {
         let endpoint = quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap();
         let addr = endpoint.local_addr().unwrap();
         let user = UserKey::generate();
-        let user_public = user.raw_public();
+        let user_public = user.public_key().as_spki().to_vec();
         let server = tokio::spawn(async move {
             let connection = quic::accept(endpoint.accept().await.unwrap())
                 .await
@@ -2732,11 +3185,10 @@ mod tests {
             destination: format!("alice@{addr}").parse().unwrap(),
             fingerprint: Some(key.public_key().fingerprint()),
             identity: None,
-            fido_device: None,
             require_ml_dsa_65: false,
-            require_hybrid: false,
             user_certificate: None,
             server_ca: None,
+            transport_profile: Default::default(),
         };
         let mut connection = connect(&remote, addr, &mut store, never_asked)
             .await
@@ -2947,7 +3399,7 @@ mod tests {
 
     #[test]
     fn missing_user_key_tells_how_to_create_one() {
-        let path = store_path("no-key").with_file_name("id_ed25519");
+        let path = store_path("no-key").with_file_name("id_ml_dsa");
         let err = load_user_key(&path).err().unwrap();
         assert!(matches!(err, Error::NoUserKey(_)));
         let text = err.to_string();
@@ -2957,3 +3409,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod cover_tests;

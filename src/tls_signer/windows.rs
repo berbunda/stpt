@@ -44,22 +44,27 @@ mod tests {
 
     #[tokio::test]
     async fn successive_requests_use_the_authenticated_pipe() {
+        for algorithm in [ServerAlgorithm::MlDsa65, ServerAlgorithm::MlDsa87] {
+            check_pipe(algorithm).await;
+        }
+    }
+
+    async fn check_pipe(algorithm: ServerAlgorithm) {
         let c = Config {
-            endpoint: format!("test-{}", std::process::id()),
+            endpoint: format!("test-{}-{}", std::process::id(), algorithm.signature_len()),
             signer_account: windows_security::current_sid_text().unwrap(),
             transport_account: "S-1-5-32-545".into(),
         };
-        let key = ServerKey::generate();
+        let key = ServerKey::generate_for(algorithm);
         let public = key.public_key().as_spki().to_vec();
         let settings = c.clone();
-        let service =
-            tokio::spawn(async move { serve(&settings, &key, ServerAlgorithm::Ed25519).await });
+        let service = tokio::spawn(async move { serve(&settings, &key, algorithm).await });
         tokio::task::yield_now().await;
         let result = tokio::time::timeout(DEADLINE, async {
             assert_eq!(exchange(&c, &[PUBLIC]).await.unwrap(), public);
             let mut request = vec![32; 33];
             let signature = exchange(&c, &request).await.unwrap();
-            assert_eq!(signature.len(), 64);
+            assert_eq!(signature.len(), algorithm.signature_len());
             request[0] = 1;
             assert!(exchange(&c, &request).await.is_err());
             assert_eq!(exchange(&c, &[PUBLIC]).await.unwrap(), public);

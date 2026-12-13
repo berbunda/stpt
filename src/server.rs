@@ -1,5 +1,10 @@
 //! Server role: `stpt server`.
 
+#[cfg(target_os = "linux")]
+pub(crate) mod launcher;
+#[cfg(target_os = "linux")]
+mod sandbox;
+
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::process::ExitCode;
@@ -103,16 +108,43 @@ pub fn run(
             "transport_account requires restartable_transport",
         )));
     }
+    #[cfg(target_os = "linux")]
+    let bootstrap = if print_fingerprint {
+        None
+    } else {
+        let address = listen_address(listen, &config);
+        let listener = if supervised {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(Error::Certificate)?
+                .block_on(crate::listener_broker::open(address))
+        } else {
+            quic::bind_udp(address, false)
+        }
+        .map_err(|source| quic::Error::Bind {
+            addr: address,
+            source,
+        })?;
+        // Cache the namespace probe before the Server loses mount privileges.
+        crate::fuse_mount::available();
+        let factory = launcher::start().map_err(Error::Certificate)?;
+        sandbox::install(supervised, !config.forwarding.accounts.is_empty())
+            .map_err(Error::Certificate)?;
+        Some((listener, factory))
+    };
     let key = if supervised && !print_fingerprint {
         None
     } else {
-        Some(transport_key(&config)?)
+        Some(transport_key(&config, false)?)
     };
     if print_fingerprint {
         println!("{}", key.as_ref().unwrap().public_key().fingerprint());
         return Ok(ExitCode::SUCCESS);
     }
 
+    #[cfg(target_os = "linux")]
+    let (listener, _factory) = bootstrap.expect("serving bootstrap");
     let keys_dir = config
         .authorized_keys
         .clone()
@@ -153,6 +185,8 @@ pub fn run(
         )
         .await
         .map_err(Error::Certificate)?;
+        #[cfg(target_os = "linux")]
+        launcher::pin(&authorizer.broker_key).map_err(Error::Certificate)?;
         let shared = Arc::new(Shared {
             forwarding: config.forwarding.clone(),
             forward_budget: Default::default(),
@@ -198,11 +232,16 @@ pub fn run(
         };
         let reload = tokio::spawn(reload_certificates(shared.clone()));
         if supervised{
-            crate::transport_process::supervise(listen,path.as_deref(),config.transport_account.as_deref(),shared.clone(),stop).await.map_err(Error::Certificate)?;
+            crate::transport_process::supervise(#[cfg(not(target_os="linux"))] listen, #[cfg(target_os="linux")] listener,path.as_deref(),config.transport_account.as_deref(),shared.clone(),stop).await.map_err(Error::Certificate)?;
         }else{
-            let endpoint=quic::listen(listen,key.as_ref().unwrap())?;
+            #[cfg(target_os="linux")]
+            let endpoint=quic::listen_on(listen,listener,key.as_ref().unwrap(),config.transport_profile)?;
+            #[cfg(not(target_os="linux"))]
+            let endpoint=quic::listen_profile(listen,key.as_ref().unwrap(),config.transport_profile)?;
             let local=endpoint.local_addr().map_err(|source|quic::Error::Bind{addr:listen,source})?;
             tracing::info!(listen=%local,"listening");
+            #[cfg(windows)]
+            crate::windows_service::ready();
             tokio::select!{()=serve(endpoint.clone(),shared.clone())=>{}, signal=stop=>shut_down(&endpoint,signal).await}
         }
         {
@@ -276,9 +315,18 @@ fn stop_signal() -> std::io::Result<impl Future<Output = &'static str>> {
 /// Console termination events are handled within the OS shutdown deadline.
 #[cfg(windows)]
 fn stop_signal() -> std::io::Result<impl Future<Output = &'static str>> {
-    let terminating = crate::console::termination()?;
-    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    let console = if crate::windows_service::active() {
+        None
+    } else {
+        Some((
+            crate::console::termination()?,
+            tokio::signal::windows::ctrl_c()?,
+        ))
+    };
     Ok(async move {
+        let Some((terminating, mut interrupt)) = console else {
+            return crate::windows_service::stop().await;
+        };
         tokio::select! {signal=terminating=>signal,_=interrupt.recv()=>"INT"}
     })
 }
@@ -497,7 +545,7 @@ async fn serve_connection(
     tracing::info!(
         remote = %crate::transport_process::remote(connection),
         account = ?account,
-        key = %auth::ed25519_spki(&key.key).fingerprint(),
+        key = %crate::identity::Fingerprint(key.key),
         label = ?key.label,
         "Connection authenticated"
     );
@@ -510,6 +558,7 @@ async fn serve_connection(
         worker: Some(parser.clone()),
     };
     let context = ChannelContext {
+        cover: crate::cover::selected(&answer.capabilities),
         codec: codec.clone(),
         #[cfg(any(target_os = "linux", windows))]
         parser: parser.clone(),
@@ -595,14 +644,7 @@ async fn serve_connection(
             .ok_or_else(|| Failure::violation("control stream ended"))?;
         #[cfg(not(any(target_os = "linux", windows)))]
         let message = read_control(&mut recv).await?;
-        let check =
-            control::check(message.kind, Sender::Client, State::Authenticated).and_then(|()| {
-                if message.kind == wire::SESSION_HISTORY && !history_selected {
-                    Err(Failure::violation("Session history not negotiated"))
-                } else {
-                    Ok(())
-                }
-            });
+        let check = control::check_request(message.kind, history_selected);
         if let Err(f) = check {
             if message.kind == wire::SESSION_HISTORY {
                 audit.event(
@@ -715,14 +757,12 @@ async fn authenticate(
         let op = crate::audit::reference();
         let success = match decision {
             Some((grant, label)) if audit.admit(op, "authentication").await => {
-                audit.actor = Some(Arc::new((
-                    request.account.clone(),
-                    auth::ed25519_spki(&request.key).fingerprint(),
-                )));
+                let fingerprint = request.public_key().fingerprint();
+                audit.actor = Some(Arc::new((request.account.clone(), fingerprint)));
                 audit.event(op, "authentication", "accepted", 0);
                 Some((
                     KeyInfo {
-                        key: request.key,
+                        key: fingerprint.0,
                         label,
                     },
                     request.account,
@@ -759,6 +799,7 @@ async fn authenticate(
 /// What the Channels of an Authenticated Connection need to know.
 #[derive(Clone)]
 struct ChannelContext {
+    cover: bool,
     codec: crate::channel_data::Codec,
     #[cfg(any(target_os = "linux", windows))]
     parser: crate::connection_worker::Parser,
@@ -921,6 +962,10 @@ async fn open_channel(
                 }
             },
             Opening::Terminal(open) => {
+                if matches!(&open, Ok(o) if o.cover && !context.cover) {
+                    connection.close(Code::ProtocolViolation.varint(), b"");
+                    return;
+                }
                 let channel = crate::attachment::Channel {
                     codec: context.codec,
                     rights: context.rights,
@@ -993,10 +1038,14 @@ fn control_failure(error: StreamError) -> Failure {
 }
 
 /// Loads the Server Identity key, creating it at the first start (§9.1).
-pub(crate) fn transport_key(config: &ServerConfig) -> Result<ServerKey, Error> {
+pub(crate) fn transport_key(
+    config: &ServerConfig,
+    _public_child: bool,
+) -> Result<ServerKey, Error> {
     #[cfg(any(windows, target_os = "linux"))]
     if let Some(signer) = &config.tls_signer {
-        return crate::tls_signer::transport_key(signer, config).map_err(Error::Certificate);
+        return crate::tls_signer::transport_key(signer, config, _public_child)
+            .map_err(Error::Certificate);
     }
     server_key(config)
 }
@@ -1006,20 +1055,17 @@ pub(crate) fn server_key(config: &ServerConfig) -> Result<ServerKey, Error> {
         .identity_key
         .clone()
         .unwrap_or_else(|| config::server_directory().join("server_key"));
+    let algorithm = config.signature_algorithm().map_err(Error::Certificate)?;
     let (key, created) = if let Some(chain) = &config.certificate_chain {
-        if config.identity_algorithm != crate::identity::ServerAlgorithm::Ed25519 {
+        let key = crate::identity::load(&path)?;
+        if key.public_key().server_algorithm() != Some(algorithm) {
             return Err(Error::Certificate(std::io::Error::other(
-                "X.509 Server identity requires Ed25519",
+                "Server certificate key conflicts with transport_profile",
             )));
         }
-        (
-            crate::identity::load(&path)?
-                .with_chain(chain)
-                .map_err(Error::Certificate)?,
-            false,
-        )
+        (key.with_chain(chain).map_err(Error::Certificate)?, false)
     } else {
-        ServerKey::load_or_create(&path, config.identity_algorithm)?
+        ServerKey::load_or_create(&path, algorithm)?
     };
     let fingerprint = key.public_key().fingerprint();
     if created {
@@ -1186,7 +1232,7 @@ mod tests {
                 stored: Some(server_key.clone()),
                 fingerprint: None,
             });
-            let connection = quic::connect(&endpoint, addr, "localhost", check, false)
+            let connection = quic::connect(&endpoint, addr, "localhost", check)
                 .await
                 .unwrap();
             Self {
@@ -1840,14 +1886,14 @@ mod tests {
 
     #[tokio::test]
     async fn auth_request_format_error_closes_but_invalid_proof_allows_retry() {
-        for method in [crate::hello::AUTH_PUBLICKEY_ED25519, auth::FIDO2] {
+        {
             let peer = Peer::start(FAST_FAILURES).await;
             let (mut send, mut recv) = peer.hello().await;
             let exporter = auth::exporter(&peer.connection).unwrap();
             let mut request = peer.user.request(&exporter, "alice");
-            request.method = method;
-            request.signature = [0; 64];
-            request.authenticator = (method == auth::FIDO2).then_some([0; 37]);
+
+            request.signature.fill(0);
+
             send.write_all(&frame(&request.to_message().encode()))
                 .await
                 .unwrap();
@@ -1864,61 +1910,10 @@ mod tests {
             let peer = Peer::start(FAST_FAILURES).await;
             let (mut send, _recv) = peer.hello().await;
             let mut malformed = request.to_message();
-            let required = if method == auth::FIDO2 { 4 } else { 3 };
+            let required = 3;
             malformed.body.retain(|(k, _)| *k != Value::Uint(required));
             send.write_all(&frame(&malformed.encode())).await.unwrap();
             assert_eq!(peer.closed_with().await, Some(Code::ProtocolViolation));
-        }
-    }
-
-    #[tokio::test]
-    async fn auth_request_fido2_retry_same_connection() {
-        use aws_lc_rs::{
-            digest::{SHA256, digest},
-            rand::SystemRandom,
-            signature::{Ed25519KeyPair, KeyPair},
-        };
-        let peer = Peer::start(FAST_FAILURES).await;
-        let der = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
-        let signer = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
-        let key = signer.public_key().as_ref().try_into().unwrap();
-        crate::authorized::test_support::keys_file(
-            peer.keys_dir.as_ref().unwrap(),
-            "alice",
-            &format!("fido2:{} test\n", auth::ed25519_spki(&key).to_base64()),
-        );
-        let (mut send, mut recv) = peer.hello().await;
-        let exporter = auth::exporter(&peer.connection).unwrap();
-        let hash = digest(
-            &SHA256,
-            &auth::signed_data(&exporter, auth::FIDO2, "alice", &key),
-        );
-        for valid in [false, true] {
-            let mut data = [0; 37];
-            data[..32].copy_from_slice(digest(&SHA256, auth::FIDO_RP.as_bytes()).as_ref());
-            data[32] = 1;
-            data[36] = if valid { 2 } else { 1 };
-            let signed = [data.as_slice(), hash.as_ref()].concat();
-            let mut signature: [u8; 64] = signer.sign(&signed).as_ref().try_into().unwrap();
-            if !valid {
-                signature[0] ^= 1;
-            }
-            let req = AuthRequest {
-                method: auth::FIDO2,
-                account: "alice".into(),
-                key,
-                signature,
-                authenticator: Some(data),
-                chain: vec![],
-            };
-            send.write_all(&frame(&req.to_message().encode()))
-                .await
-                .unwrap();
-            let result = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(result, auth::result_message(valid));
         }
     }
 
@@ -1960,7 +1955,7 @@ mod tests {
         let answer = ServerHello::from_message(&message).unwrap();
         answer.check(&offer).unwrap();
         assert_eq!(answer.version, WIRE_VERSION);
-        assert_eq!(answer.auth_methods, [1, auth::FIDO2]);
+        assert_eq!(answer.auth_methods, [crate::hello::AUTH_PUBLICKEY_ML_DSA]);
         assert_eq!(peer.closed_with().await, Some(Code::Timeout));
     }
 
@@ -2192,6 +2187,113 @@ mod tests {
                 command: Some(Command::Line(line.to_owned())),
                 ..Open::default()
             }
+        }
+
+        async fn covered_peer(peer: Peer) -> Authenticated {
+            use crate::cover;
+            let (mut send, mut recv) = peer.connection.open_bi().await.unwrap();
+            let mut hello = ClientHello::ours();
+            hello.capabilities.push(cover::OFFER);
+            send.write_all(&hello_frame(&hello)).await.unwrap();
+            let answer = ServerHello::from_message(
+                &wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(cover::selected(&answer.capabilities));
+            send.write_all(&peer.request(&peer.user, &peer.account))
+                .await
+                .unwrap();
+            assert!(auth_result(&mut recv).await);
+            Authenticated {
+                peer,
+                control: (send, recv),
+            }
+        }
+
+        #[tokio::test]
+        async fn rj005_rejected_takeover_preserves_pipe() {
+            let a = authenticated().await;
+            let (mut send, mut recv) = a.open(&command("read x; echo got-$x", false)).await;
+            let created = attached(&mut recv).await;
+            let b = covered_peer(a.peer.again().await).await;
+            let (_request, mut rejected) = b
+                .attach(Open {
+                    cover: true,
+                    takeover: Some(true),
+                    ..attach_to(created.session)
+                })
+                .await;
+            assert_eq!(reset(&mut rejected).await, Code::ChannelRejected);
+            write(&mut send, &terminal::data(wire::TERMINAL_DATA, b"abc\n")).await;
+            let (out, _, exit) = output(&mut recv).await;
+            assert_eq!(exit, Exit::Code(0));
+            assert!(out.contains("got-abc"));
+        }
+
+        #[tokio::test]
+        async fn rj005_detach_and_wrong_mode() {
+            let a = covered_peer(Peer::start_with(FAST, &me()).await).await;
+            let (mut send, mut recv) = a
+                .open(&Open {
+                    cover: true,
+                    ..command(LOOP, true)
+                })
+                .await;
+            let created = attached(&mut recv).await;
+            let b = covered_peer(a.peer.again().await).await;
+            let (mut other, mut second) = b
+                .attach(Open {
+                    cover: true,
+                    ..attach_to(created.session)
+                })
+                .await;
+            attached(&mut second).await;
+            send.finish().unwrap();
+            while let Some(m) = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap()
+            {
+                crate::cover::data(&m, true).unwrap();
+            }
+            write(&mut other, &terminal::data(wire::TERMINAL_DATA, b"x")).await;
+            assert_eq!(b.peer.closed_with().await, Some(Code::ProtocolViolation));
+        }
+
+        #[tokio::test]
+        async fn rj005_real_pty() {
+            use crate::cover;
+            let auth = covered_peer(Peer::start_with(FAST, &me()).await).await;
+            let open = Open {
+                cover: true,
+                ..command("read value; echo rj005-$value", true)
+            };
+            let (mut input, mut output) = auth.open(&open).await;
+            attached(&mut output).await;
+            let idle = wire::read_message(&mut output, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(cover::data(&idle, true).unwrap().is_empty());
+            write(&mut input, &cover::cell(&[])).await;
+            write(&mut input, &cover::cell(b"ok\n")).await;
+            let mut result = Vec::new();
+            for _ in 0..100 {
+                let m = wire::read_message(&mut output, DEFAULT_MESSAGE_LIMIT)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if m.kind == wire::TERMINAL_EXIT {
+                    assert_eq!(Exit::from_message(&m).unwrap(), Exit::Code(0));
+                    input.finish().unwrap();
+                    assert!(String::from_utf8_lossy(&result).contains("rj005-ok"));
+                    return;
+                }
+                result.extend_from_slice(cover::data(&m, true).unwrap());
+            }
+            panic!("missing exit");
         }
 
         async fn attached(recv: &mut quinn::RecvStream) -> Attached {
@@ -2614,7 +2716,7 @@ mod tests {
             assert_eq!(session.name.as_deref(), Some("work"));
             assert_eq!((session.state, session.pty), (RUNNING, true));
             assert_eq!(session.command.as_deref(), Some(LOOP));
-            assert_eq!(session.key, a.peer.user.raw_public());
+            assert_eq!(session.key, a.peer.user.public_key().fingerprint().0);
             let ids: Vec<(u64, bool)> = session
                 .attachments
                 .iter()

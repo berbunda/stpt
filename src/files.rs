@@ -820,7 +820,7 @@ pub(crate) mod tests {
                 fingerprint: None,
             });
             let (outbound, inbound) = tokio::join!(
-                crate::quic::connect(&client, addr, "localhost", check, false),
+                crate::quic::connect(&client, addr, "localhost", check),
                 async { crate::quic::accept(server.accept().await.unwrap()).await }
             );
             let inbound = inbound.unwrap();

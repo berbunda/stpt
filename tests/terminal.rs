@@ -370,7 +370,25 @@ exit 1"#,
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            consent.wait_for("press Enter to refuse", 10);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !consent
+                .output
+                .lock()
+                .unwrap()
+                .contains("press Enter to refuse")
+            {
+                if client.try_wait().unwrap().is_some() {
+                    panic!(
+                        "mount client exited: {}",
+                        stderr(&client.wait_with_output().unwrap())
+                    );
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "mount request did not reach consent"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
             consent.type_text(&format!("{}\n", source.display()));
             consent.wait_for("to approve:", 10);
             let answer = consent
@@ -507,7 +525,16 @@ exit 1"#,
                     connection,
                 ]);
                 tracked.push(mount.pid);
-                tracked.push(fuse_worker(&mount.path).unwrap() as u32);
+                let worker = fuse_worker(&mount.path).unwrap();
+                let status = std::fs::read_to_string(format!("/proc/{worker}/status")).unwrap();
+                let custodian = status
+                    .lines()
+                    .find_map(|line| line.strip_prefix("PPid:"))
+                    .unwrap()
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap();
+                tracked.extend([worker as u32, custodian]);
             }
             let victim = s.server.worker_pids(role)[0];
             kill(Pid::from_raw(victim as i32), Signal::SIGKILL).unwrap();
@@ -744,7 +771,18 @@ touch '{}'
         let cmd = std::fs::read(format!("/proc/{parent}/cmdline")).unwrap();
         assert_eq!(
             cmd.split(|b| *b == 0).nth(1),
-            Some(b"__stpt-session-os-broker".as_slice())
+            Some(b"__stpt-mount-custodian".as_slice())
+        );
+        let parent_status = std::fs::read_to_string(format!("/proc/{parent}/status")).unwrap();
+        let broker_pid = parent_status
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:"))
+            .unwrap()
+            .trim();
+        assert!(
+            s.server
+                .worker_pids("Session OS broker ready")
+                .contains(&broker_pid.parse().unwrap())
         );
         let namespace = std::fs::read_link(format!("/proc/{pid}/ns/mnt")).unwrap();
         assert_eq!(
@@ -1271,17 +1309,35 @@ touch '{}'
     #[test]
     #[ignore = "takes more than a minute"]
     fn connect_attaches_again_after_a_lost_connection() {
-        let s = Setup::new("terminal-reattach");
+        resume_after_outage(false);
+    }
+
+    #[test]
+    #[ignore = "takes more than a minute"]
+    fn rj005_covered_resume_after_outage() {
+        resume_after_outage(true);
+    }
+
+    fn resume_after_outage(cover: bool) {
+        let s = Setup::new(if cover {
+            "terminal-reattach-cover"
+        } else {
+            "terminal-reattach"
+        });
         let relay = Relay::to(s.server.port);
         let dest = format!("{}@127.0.0.1:{}", account(), relay.port);
-        let args = ["connect", &dest, "--fingerprint", &s.fingerprint];
+        let mut args = vec!["connect", &dest, "--fingerprint", &s.fingerprint];
+        if cover {
+            args.push("--terminal-cover");
+        }
         let mut client = Interactive::start(&s, &args);
         client.type_text("echo one-$((1 + 1))\n");
         client.wait_for("one-2", 10);
 
-        // Output produced during the outage waits in the buffer of the Server.
-        client.type_text("(sleep 2; echo two-$((1 + 1))) &\n");
-        std::thread::sleep(Duration::from_millis(500));
+        // The marker and the first UTF-8 byte precede the outage. The two
+        // continuation bytes arrive through replay on the new Attachment.
+        client.type_text("printf 'split-%d\\342' 17; sleep 3; printf '\\202\\254two-%d\\n' 2\n");
+        client.wait_for("split-17", 10);
         relay.set_cut(true);
         client.wait_for("connection lost", 80);
         // Typed during the outage: dropped, not run later.
@@ -1289,7 +1345,7 @@ touch '{}'
         relay.set_cut(false);
 
         client.wait_for("attached again", 40);
-        client.wait_for("two-2", 10);
+        client.wait_for("€two-2", 10);
         let text = client.output.lock().unwrap().clone();
         assert_eq!(text.matches("one-2").count(), 1, "replayed twice: {text}");
         assert!(!text.contains("bytes of output were lost"), "{text}");

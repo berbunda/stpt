@@ -284,6 +284,86 @@ fn hash_prefix(file: &mut File, mut remaining: u64, hash: &mut p::Hash) -> Resul
     Ok(())
 }
 
+fn download(
+    q: &Request,
+    path: &storage::Target,
+    r: &mut impl Read,
+    w: &mut impl Write,
+    limit: u64,
+    max_size: u64,
+) -> Result<(), Error> {
+    let mut hash = p::Hash::new(q.algorithm).ok_or(Error::Status(Status::Unsupported))?;
+    let mut file = storage::read(path)?;
+    let metadata = file.metadata()?;
+    let length = metadata.len();
+    if length > max_size || length > p::MAX_SIZE {
+        return Err(Error::Status(Status::Limit));
+    }
+    let mut count = 0;
+    let mut acceptance = p::accepted(q.id, length, q.algorithm);
+    if let Some(a) = q.resume.as_ref().and_then(Value::as_array) {
+        if a[0].as_uint() != Some(2) {
+            return Err(Error::Status(Status::Unsupported));
+        }
+        count = a[2].as_uint().unwrap();
+        if a[1].as_uint() != Some(length) {
+            return Err(Error::Status(Status::ResumeUnavailable));
+        }
+        hash_prefix(&mut file, count, &mut hash)?;
+        if a[3] != Value::Bytes(hash.clone().finish().to_vec()) {
+            return Err(Error::Status(Status::ResumeUnavailable));
+        }
+        acceptance
+            .body
+            .push((Value::Uint(3), Value::Array(vec![Value::Uint(count)])));
+    }
+    send(w, &acceptance, limit)?;
+    let mut buffer = vec![0; p::CHUNK];
+    let mut status = Status::Ok;
+    while count < length {
+        let wanted = ((length - count).min(buffer.len() as u64)) as usize;
+        match file.read(&mut buffer[..wanted]) {
+            Ok(0) | Err(_) => {
+                status = Status::Io;
+                break;
+            }
+            Ok(n) => {
+                hash.update(&buffer[..n]);
+                send(w, &p::data(q.id, count, buffer[..n].to_vec()), limit)?;
+                count += n as u64;
+            }
+        }
+    }
+    send(
+        w,
+        &p::end(
+            q.id,
+            status,
+            count,
+            (status == Status::Ok).then(|| hash.finish()),
+        ),
+        limit,
+    )?;
+    let receipt = next(r)?;
+    let status = download_result(q.id, status, &receipt)?;
+    send(w, &p::result(q.id, status, None), limit)
+}
+
+fn download_result(id: u64, sender: Status, receipt: &Message) -> Result<Status, Failure> {
+    if receipt.kind != p::RECEIVED {
+        return Err(Failure::violation("expected FILE_RECEIVED"));
+    }
+    p::id(receipt, id)?;
+    let received = p::status(receipt)?;
+    Ok(if received == Status::Integrity {
+        received
+    } else if sender != Status::Ok {
+        sender
+    } else {
+        received
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,83 +448,4 @@ mod tests {
         }
         std::fs::remove_dir(dir).unwrap();
     }
-}
-fn download(
-    q: &Request,
-    path: &storage::Target,
-    r: &mut impl Read,
-    w: &mut impl Write,
-    limit: u64,
-    max_size: u64,
-) -> Result<(), Error> {
-    let mut hash = p::Hash::new(q.algorithm).ok_or(Error::Status(Status::Unsupported))?;
-    let mut file = storage::read(path)?;
-    let metadata = file.metadata()?;
-    let length = metadata.len();
-    if length > max_size || length > p::MAX_SIZE {
-        return Err(Error::Status(Status::Limit));
-    }
-    let mut count = 0;
-    let mut acceptance = p::accepted(q.id, length, q.algorithm);
-    if let Some(a) = q.resume.as_ref().and_then(Value::as_array) {
-        if a[0].as_uint() != Some(2) {
-            return Err(Error::Status(Status::Unsupported));
-        }
-        count = a[2].as_uint().unwrap();
-        if a[1].as_uint() != Some(length) {
-            return Err(Error::Status(Status::ResumeUnavailable));
-        }
-        hash_prefix(&mut file, count, &mut hash)?;
-        if a[3] != Value::Bytes(hash.clone().finish().to_vec()) {
-            return Err(Error::Status(Status::ResumeUnavailable));
-        }
-        acceptance
-            .body
-            .push((Value::Uint(3), Value::Array(vec![Value::Uint(count)])));
-    }
-    send(w, &acceptance, limit)?;
-    let mut buffer = vec![0; p::CHUNK];
-    let mut status = Status::Ok;
-    while count < length {
-        let wanted = ((length - count).min(buffer.len() as u64)) as usize;
-        match file.read(&mut buffer[..wanted]) {
-            Ok(0) | Err(_) => {
-                status = Status::Io;
-                break;
-            }
-            Ok(n) => {
-                hash.update(&buffer[..n]);
-                send(w, &p::data(q.id, count, buffer[..n].to_vec()), limit)?;
-                count += n as u64;
-            }
-        }
-    }
-    send(
-        w,
-        &p::end(
-            q.id,
-            status,
-            count,
-            (status == Status::Ok).then(|| hash.finish()),
-        ),
-        limit,
-    )?;
-    let receipt = next(r)?;
-    let status = download_result(q.id, status, &receipt)?;
-    send(w, &p::result(q.id, status, None), limit)
-}
-
-fn download_result(id: u64, sender: Status, receipt: &Message) -> Result<Status, Failure> {
-    if receipt.kind != p::RECEIVED {
-        return Err(Failure::violation("expected FILE_RECEIVED"));
-    }
-    p::id(receipt, id)?;
-    let received = p::status(receipt)?;
-    Ok(if received == Status::Integrity {
-        received
-    } else if sender != Status::Ok {
-        sender
-    } else {
-        received
-    })
 }

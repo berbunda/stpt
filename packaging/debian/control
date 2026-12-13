@@ -1,0 +1,14 @@
+Source: stpt
+Section: net
+Priority: optional
+Maintainer: STPT contributors <stpt@localhost.invalid>
+Build-Depends: debhelper-compat (= 13)
+Rules-Requires-Root: no
+Homepage: https://github.com/berbunda/stpt
+
+Package: stpt
+Architecture: amd64
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Description: STPT terminal client and server
+ Encrypted remote terminal sessions and file transfers over QUIC.
+ The optional systemd service is disabled on initial installation.

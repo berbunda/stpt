@@ -15,9 +15,44 @@ fn keygen_validates_label_before_creating_custom_identity() {
     }
     let out = stpt_in(&home, &["keygen", "-i", identity]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(stdout(&out).len(), 60);
+    assert_eq!(stdout(&out).len(), 2632);
     assert!(path.is_file());
-    assert!(!home.join("stpt/id_ed25519").exists());
+    assert!(!home.join("stpt/id_ml_dsa").exists());
+}
+
+#[test]
+fn user_key_parameter_sets_and_legacy_refusal() {
+    use common::{dir, stderr, stdout, stpt_in};
+    let home = dir("auth-user-parameters");
+    for (algorithm, encoded_len) in [
+        ("ml-dsa-44", 1780),
+        ("ml-dsa-65", 2632),
+        ("ml-dsa-87", 3488),
+    ] {
+        let path = home.join(algorithm);
+        let args = [
+            "keygen",
+            "--algorithm",
+            algorithm,
+            "-i",
+            path.to_str().unwrap(),
+        ];
+        let out = stpt_in(&home, &args);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(stdout(&out).len(), encoded_len);
+        let before = std::fs::read(&path).unwrap();
+        assert!(!stpt_in(&home, &args).status.success());
+        assert!(std::fs::read(&path).unwrap() == before);
+    }
+    let path = common::user_key(&home);
+    std::fs::write(&path,"-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIPSgAC0ev0Odcs+ZVkJmGoVuFuG4QdHWbwBYaB3GW1Qp\n-----END PRIVATE KEY-----\n").unwrap();
+    let out = stpt_in(&home, &["sessions", "alice@127.0.0.1:1"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("expected an ML-DSA user key"),
+        "{}",
+        stderr(&out)
+    );
 }
 
 #[cfg(unix)]
@@ -45,6 +80,8 @@ mod server {
         );
         let fingerprint = stdout(&out);
         let server = RunningServer::start(&["--listen", "127.0.0.1:0", "--config", &config]);
+        #[cfg(target_os = "linux")]
+        server.assert_server_sandbox();
         let account = account();
         let dest = format!("{account}@127.0.0.1:{}", server.port);
         let home = dir("auth-home");
@@ -60,7 +97,7 @@ mod server {
         assert!(generated.status.success(), "{}", stderr(&generated));
         let line = stdout(&generated);
         let encoded = line.strip_suffix(" test key").unwrap();
-        let key = home.join("stpt/id_ed25519");
+        let key = home.join("stpt/id_ml_dsa");
         assert!(!stpt_in(&home, &["keygen"]).status.success());
         let err = stderr(&login());
         assert!(

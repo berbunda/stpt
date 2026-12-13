@@ -17,8 +17,8 @@ pub const EXIT_STPT_ERROR: u8 = 255;
 
 #[derive(Debug)]
 pub enum Error {
+    CliOutput(io::Error),
     Audit(io::Error),
-    Fido(io::Error),
     Certificate(io::Error),
     Rotation(&'static str),
     Forwarding(crate::forwarding::runtime::Error),
@@ -109,7 +109,7 @@ impl fmt::Display for Error {
             Self::Forwarding(e) => write!(f, "forward: {e}"),
             Self::Rotation(reason) => write!(f, "Server key rotation: {reason}"),
             Self::Certificate(e) => write!(f, "certificate: {e}"),
-            Self::Fido(e) => write!(f, "FIDO2: {e}"),
+            Self::CliOutput(e) => write!(f, "CLI output: {e}"),
             Self::Audit(e) => write!(f, "audit: {e}"),
             Self::SessionLocal(e) => write!(f, "session: {e}"),
             Self::Files(e) => write!(f, "fs: {e}"),
@@ -223,7 +223,7 @@ impl std::error::Error for Error {
             Self::ServerKey(e) => Some(e),
             Self::Trust(e) => Some(e),
             Self::Resolve { source, .. } => Some(source),
-            Self::Terminal(e) => Some(e),
+            Self::CliOutput(e) | Self::Terminal(e) => Some(e),
             Self::UserKey(e) => Some(e),
             Self::Signals(e) => Some(e),
             _ => None,

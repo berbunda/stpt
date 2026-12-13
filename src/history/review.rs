@@ -168,7 +168,7 @@ async fn history_scenarios(h: Arc<crate::history::Service>, cli: Option<std::ffi
     };
     h.apply(policy.clone());
     let key = crate::authorized::KeyInfo {
-        key: p.user.raw_public(),
+        key: p.user.public_key().fingerprint().0,
         label: None,
     };
     let create = |cmd| {
@@ -269,7 +269,7 @@ async fn history_scenarios(h: Arc<crate::history::Service>, cli: Option<std::ffi
         let dir = p.keys_dir.as_ref().unwrap();
         let key_path = dir.join("fixture-key.pem");
         let (key, _) =
-            ServerKey::load_or_create(&key_path, crate::identity::ServerAlgorithm::Ed25519)
+            ServerKey::load_or_create(&key_path, crate::identity::ServerAlgorithm::MlDsa65)
                 .unwrap();
         crate::authorized::test_support::keys_file(
             dir,

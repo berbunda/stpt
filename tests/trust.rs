@@ -60,7 +60,7 @@ fn ml_dsa_server_identity_and_downgrade_policy() {
     let home = dir("pq-trust-client");
     common::user_key(&home);
     let pq = server_config("pq-trust-server", "identity_algorithm = 'ml-dsa-65'");
-    let ed = server_config("pq-trust-classic", "");
+    let enhanced = server_config("pq-trust-enhanced", "transport_profile = 'enhanced'");
     let fingerprint = |config: &str| {
         let out = stpt_in(&home, &["server", "--config", config, "--fingerprint"]);
         assert!(out.status.success(), "{}", stderr(&out));
@@ -86,11 +86,11 @@ fn ml_dsa_server_identity_and_downgrade_policy() {
     }
     let pq_fp = fingerprint(&pq);
     assert_eq!(pq_fp, fingerprint(&pq));
-    let ed_fp = fingerprint(&ed);
+    let enhanced_fp = fingerprint(&enhanced);
     let start =
         |config: &str, addr: &str| RunningServer::start(&["--config", config, "--listen", addr]);
-    let classic = start(&ed, "127.0.0.1:0");
-    let address = format!("127.0.0.1:{}", classic.port);
+    let server = start(&pq, "127.0.0.1:0");
+    let address = format!("127.0.0.1:{}", server.port);
     let dest = format!("{account}@{address}");
     let login = |opts: &[&str]| {
         let mut args = vec!["sessions", &dest];
@@ -98,19 +98,8 @@ fn ml_dsa_server_identity_and_downgrade_policy() {
         stpt_in(&home, &args)
     };
     let pins = home.join("stpt/known_servers");
-    let denied = login(&["--require-ml-dsa-65", "--fingerprint", &ed_fp]);
-    assert!(!denied.status.success());
-    assert!(!pins.exists());
-    drop(classic);
-
-    let server = start(&pq, &address);
     for opts in [
-        &[
-            "--require-x25519mlkem768",
-            "--require-ml-dsa-65",
-            "--fingerprint",
-            pq_fp.as_str(),
-        ][..],
+        &["--require-ml-dsa-65", "--fingerprint", pq_fp.as_str()][..],
         &[],
     ] {
         let out = login(opts);
@@ -119,21 +108,50 @@ fn ml_dsa_server_identity_and_downgrade_policy() {
     let before = std::fs::read(&pins).unwrap();
     assert!(stdout(&stpt_in(&home, &["trust", "list"])).contains(&pq_fp));
     drop(server);
-    let _replacement = start(&ed, &address);
-    let denied = login(&["--fingerprint", &ed_fp]);
+    let _replacement = start(&enhanced, &address);
+    std::fs::write(
+        home.join("stpt/config.toml"),
+        "transport_profile = 'enhanced'",
+    )
+    .unwrap();
+    let denied = login(&["--fingerprint", &enhanced_fp]);
     assert!(!denied.status.success());
-    assert!(!stderr(&denied).contains("did not accept the key"));
-    assert_eq!(std::fs::read(pins).unwrap(), before);
+    assert_eq!(std::fs::read(&pins).unwrap(), before);
+    let migrate = |fp: &str| stpt_in(&home, &["trust", "migrate", &address, "--fingerprint", fp]);
+    assert!(!migrate(&pq_fp).status.success());
+    assert_eq!(std::fs::read(&pins).unwrap(), before);
+    let updated = migrate(&enhanced_fp);
+    assert!(updated.status.success(), "{}", stderr(&updated));
+    assert!(stdout(&stpt_in(&home, &["trust", "list"])).contains(&enhanced_fp));
+    assert!(!login(&["--require-ml-dsa-65"]).status.success());
+    // A legacy pin remains readable, but cannot authorize a Server handshake.
+    std::fs::write(
+        &pins,
+        format!(
+            "{address} {}\n",
+            "MCowBQYDK2VwAyEAk9YxouLpNL+A/ZjwtDwMeKhGGVbPOnq2vhNQXSwd7Q4="
+        ),
+    )
+    .unwrap();
+    assert!(!login(&["--fingerprint", &enhanced_fp]).status.success());
+    assert!(migrate(&enhanced_fp).status.success());
 }
 
 #[test]
 fn planned_rotation_requires_old_signature_and_live_successor() {
+    for profile in ["baseline", "enhanced"] {
+        check_rotation(profile);
+    }
+}
+
+fn check_rotation(profile: &str) {
     use common::{RunningServer, server_config};
     use std::path::Path;
 
-    let home = dir("rotation-client");
-    let old = server_config("rotation-old", "");
-    let new = server_config("rotation-new", "");
+    let settings = format!("transport_profile = '{profile}'");
+    let home = dir(&format!("rotation-client-{profile}"));
+    let old = server_config(&format!("rotation-old-{profile}"), &settings);
+    let new = server_config(&format!("rotation-new-{profile}"), &settings);
     let fp = |config: &str| {
         let out = stpt_in(&home, &["server", "--fingerprint", "--config", config]);
         assert!(out.status.success(), "{}", stderr(&out));
@@ -142,6 +160,7 @@ fn planned_rotation_requires_old_signature_and_live_successor() {
     let old_fp = fp(&old);
     let new_fp = fp(&new);
     let generated = stpt_in(&home, &["keygen", "--label", "rotation test"]);
+    std::fs::write(home.join("stpt/config.toml"), settings).unwrap();
     assert!(generated.status.success());
     #[cfg(windows)]
     let account = std::env::var("USERNAME").unwrap();
@@ -191,18 +210,7 @@ fn planned_rotation_requires_old_signature_and_live_successor() {
         stdout(&out)
     };
     let proof = issue(&address);
-    let rotate = |token: &str| {
-        stpt_in(
-            &home,
-            &[
-                "trust",
-                "rotate",
-                &address,
-                token,
-                "--require-x25519mlkem768",
-            ],
-        )
-    };
+    let rotate = |token: &str| stpt_in(&home, &["trust", "rotate", &address, token]);
     assert!(!rotate(&proof).status.success()); // empty store
     assert!(login(&["--fingerprint", &old_fp]).status.success());
     let pins = home.join("stpt/known_servers");

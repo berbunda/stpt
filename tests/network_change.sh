@@ -35,9 +35,7 @@ ip -n stptc addr add 10.77.0.2/24 dev vc
 ip -n stptc link set vc up
 ip -n stptc link set lo up
 
-openssl genpkey -algorithm ed25519 -out "$D/home/stpt/id_ed25519" 2>/dev/null
-chmod 600 "$D/home/stpt/id_ed25519"
-openssl pkey -in "$D/home/stpt/id_ed25519" -pubout | sed -n 2p > "$D/keys/root"
+"$BIN" keygen -i "$D/home/stpt/id_ml_dsa" > "$D/keys/root" || exit 1
 chmod 644 "$D/keys/root"
 cat > "$D/server.toml" <<EOF
 listen = "10.77.0.1:843"

@@ -24,7 +24,7 @@ use common::windows_security;
 #[path = "../src/wire.rs"]
 mod wire;
 mod hello {
-    pub const AUTH_PUBLICKEY_ED25519: u64 = 1;
+    pub const AUTH_PUBLICKEY_ML_DSA: u64 = 4;
 }
 use cbor::Value;
 use common::*;
@@ -170,19 +170,29 @@ impl Raw {
             s.server.port,
             &s.fp,
             &s.account,
-            &s.home.join("stpt/id_ed25519"),
+            &s.home.join("stpt/id_ml_dsa"),
         )
         .await
     }
 
     async fn login_as(port: u16, fingerprint: &str, account: &str, key_path: &Path) -> Self {
+        Self::login_profile(port, fingerprint, account, key_path, false).await
+    }
+
+    async fn login_profile(
+        port: u16,
+        fingerprint: &str,
+        account: &str,
+        key_path: &Path,
+        cover: bool,
+    ) -> Self {
         let address = ([127, 0, 0, 1], port).into();
         let endpoint = quic::client(address).unwrap();
         let check = tls::ServerKeyCheck::new(tls::Expected {
             stored: None,
             fingerprint: Some(fingerprint.parse().unwrap()),
         });
-        let connection = quic::connect(&endpoint, address, "localhost", check, false)
+        let connection = quic::connect(&endpoint, address, "localhost", check)
             .await
             .unwrap();
         let (mut send, mut recv) = connection.open_bi().await.unwrap();
@@ -192,13 +202,17 @@ impl Raw {
                 (0, Value::Array(vec![Value::Uint(0xff000001)])),
                 (
                     1,
-                    Value::Map(vec![(
-                        Value::Uint(1),
-                        Value::Map(vec![
-                            (Value::Uint(0), Value::Uint(1)),
-                            (Value::Uint(1), Value::Uint(8)),
-                        ]),
-                    )]),
+                    if cover {
+                        Value::Map(vec![(Value::Uint(6), Value::Bool(true))])
+                    } else {
+                        Value::Map(vec![(
+                            Value::Uint(1),
+                            Value::Map(vec![
+                                (Value::Uint(0), Value::Uint(1)),
+                                (Value::Uint(1), Value::Uint(8)),
+                            ]),
+                        )])
+                    },
                 ),
             ],
         );
@@ -1097,11 +1111,41 @@ fn server_process_exit_closes_job_and_kills_session_tree() {
 
 #[test]
 fn conpty_login_shell_accepts_commands_and_sets_utf8_terminal_environment() {
-    let s = Setup::new("win-login-shell");
+    conpty_shell(false);
+}
+
+#[test]
+fn rj005_conpty_shell() {
+    conpty_shell(true);
+}
+
+fn conpty_shell(cover: bool) {
+    let s = Setup::new(if cover {
+        "win-cover-shell"
+    } else {
+        "win-login-shell"
+    });
+    let input = |bytes: &[u8]| {
+        if !cover {
+            return terminal::data(wire::TERMINAL_DATA, bytes);
+        }
+        let mut field = vec![0; 255];
+        field[0] = bytes.len() as u8;
+        field[1..=bytes.len()].copy_from_slice(bytes);
+        Message::new(0x4040, vec![(0, Value::Bytes(field))])
+    };
     quic::runtime().unwrap().block_on(async {
         tokio::time::timeout(Duration::from_secs(20), async {
-            let client = Raw::login(&s).await;
+            let client = Raw::login_profile(
+                s.server.port,
+                &s.fp,
+                &s.account,
+                &s.home.join("stpt/id_ml_dsa"),
+                cover,
+            )
+            .await;
             let open = terminal::Open {
+                cover,
                 term: Some("xterm-256color".into()),
                 size: Some(terminal::Size {
                     columns: 100,
@@ -1114,10 +1158,7 @@ fn conpty_login_shell_accepts_commands_and_sets_utf8_terminal_environment() {
             let (mut send, mut recv, _) = client.open(open).await;
             wire::write_message(
                 &mut send,
-                &terminal::data(
-                    wire::TERMINAL_DATA,
-                    b"Write-Output ('TERM='+$env:TERM); Write-Output 'login-ready'; exit 0\r",
-                ),
+                &input(b"Write-Output ('TERM='+$env:TERM); Write-Output 'login-ready'; exit 0\r"),
                 65535,
             )
             .await
@@ -1133,16 +1174,21 @@ fn conpty_login_shell_accepts_commands_and_sets_utf8_terminal_environment() {
                     );
                     break;
                 }
-                output.extend_from_slice(terminal::data_of(&m).unwrap());
+                let bytes = terminal::data_of(&m).unwrap();
+                if cover {
+                    assert_eq!(m.kind, 0x4040);
+                    assert_eq!(bytes.len(), 255);
+                    let end = 1 + usize::from(bytes[0]);
+                    assert!(bytes[end..].iter().all(|&b| b == 0));
+                    output.extend_from_slice(&bytes[1..end]);
+                } else {
+                    output.extend_from_slice(bytes);
+                }
                 let queries = output.windows(4).filter(|w| *w == b"\x1b[6n").count();
                 while reports < queries {
-                    wire::write_message(
-                        &mut send,
-                        &terminal::data(wire::TERMINAL_DATA, b"\x1b[1;1R"),
-                        65535,
-                    )
-                    .await
-                    .unwrap();
+                    wire::write_message(&mut send, &input(b"\x1b[1;1R"), 65535)
+                        .await
+                        .unwrap();
                     reports += 1;
                 }
             }

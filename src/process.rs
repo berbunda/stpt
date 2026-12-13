@@ -367,14 +367,21 @@ pub fn spawn_in(
 /// process the Account could not signal itself (e.g. one started with sudo). As root,
 /// a child process takes the groups, group and user of the Account and signals; it
 /// runs no program, so it makes system calls only.
+#[cfg(any(test, not(target_os = "linux")))]
 pub async fn signal_group(account: &Account, group: Pid, signal: Signal) -> io::Result<()> {
+    let account = account.clone();
+    tokio::task::spawn_blocking(move || signal_group_sync(&account, group, signal)).await?
+}
+
+// The broker runs on its own OS thread and may wait directly for this short-lived child.
+pub(crate) fn signal_group_sync(account: &Account, group: Pid, signal: Signal) -> io::Result<()> {
     let target = Pid::from_raw(-group.as_raw());
     if !nix::unistd::geteuid().is_root() {
         // A Server not running as root runs as the Account itself (`spawn`).
         return Ok(kill(target, signal)?);
     }
     let (uid, gid, groups) = (account.uid, account.gid, account.groups.clone());
-    tokio::task::spawn_blocking(move || {
+    {
         // SAFETY: the child makes system calls only, allocates nothing and ends with
         // _exit; everything it needs is prepared before the fork.
         match unsafe { nix::unistd::fork() }? {
@@ -393,12 +400,12 @@ pub async fn signal_group(account: &Account, group: Pid, signal: Signal) -> io::
                 other => Err(io::Error::other(format!("signal helper: {other:?}"))),
             },
         }
-    })
-    .await?
+    }
 }
 
 /// The process groups that have processes in the session `session` (Linux: from
 /// /proc). A process that left it (`setsid`) is not counted.
+#[cfg(any(test, not(target_os = "linux")))]
 pub fn groups_in_session(session: Pid) -> Vec<Pid> {
     let mut groups = std::collections::BTreeSet::new();
     let Ok(dir) = std::fs::read_dir("/proc") else {

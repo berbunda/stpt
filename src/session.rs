@@ -278,7 +278,7 @@ impl Store {
             session: Some(id),
             actor: Some(Arc::new((
                 owner.to_owned(),
-                crate::auth::ed25519_spki(&session.creator.key).fingerprint(),
+                crate::identity::Fingerprint(session.creator.key),
             ))),
             ..Default::default()
         }

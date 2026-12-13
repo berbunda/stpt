@@ -103,13 +103,29 @@ fn forward_connected_status_and_socket_fields() {
     for malformed in [
         Bool(true),
         Array(vec![]),
-        Array(vec![Text("1".into()), Bytes(vec![127, 0, 0, 1]), Uint(80)]),
-        Array(vec![Uint(1), Text("127.0.0.1".into()), Uint(80)]),
-        Array(vec![Uint(1), Bytes(vec![127; 3]), Uint(80)]),
-        Array(vec![Uint(2), Bytes(vec![0; 15]), Uint(80)]),
-        Array(vec![Uint(3), Text("localhost".into()), Uint(80)]),
-        Array(vec![Uint(1), Bytes(vec![127, 0, 0, 1]), Text("80".into())]),
-        Array(vec![Uint(1), Bytes(vec![127, 0, 0, 1]), Uint(65536)]),
+        Array(vec![Uint(1), Bytes(vec![127, 0, 0, 1]), Uint(80)]),
+        Array(vec![
+            Array(vec![Text("1".into()), Bytes(vec![127, 0, 0, 1])]),
+            Uint(80),
+        ]),
+        Array(vec![
+            Array(vec![Uint(1), Text("127.0.0.1".into())]),
+            Uint(80),
+        ]),
+        Array(vec![Array(vec![Uint(1), Bytes(vec![127; 3])]), Uint(80)]),
+        Array(vec![Array(vec![Uint(2), Bytes(vec![0; 15])]), Uint(80)]),
+        Array(vec![
+            Array(vec![Uint(3), Text("localhost".into())]),
+            Uint(80),
+        ]),
+        Array(vec![
+            Array(vec![Uint(1), Bytes(vec![127, 0, 0, 1])]),
+            Text("80".into()),
+        ]),
+        Array(vec![
+            Array(vec![Uint(1), Bytes(vec![127, 0, 0, 1])]),
+            Uint(65536),
+        ]),
         socket_value("127.0.0.1:0".parse().unwrap()),
         socket_value("0.0.0.0:80".parse().unwrap()),
     ] {

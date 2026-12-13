@@ -37,7 +37,7 @@ pub(crate) struct Config {
 const DEADLINE: Duration = Duration::from_secs(3);
 const PREFIX: &[u8] = b"TLS 1.3, server CertificateVerify\0";
 const PUBLIC: u8 = 0;
-const MAX_REPLY: usize = 4096; // Both the ML-DSA-65 signature and SPKI fit.
+const MAX_REPLY: usize = 4627; // Maximum ML-DSA-87 signature size.
 
 fn invalid() -> io::Error {
     io::ErrorKind::InvalidData.into()
@@ -87,12 +87,6 @@ fn digest(message: &[u8]) -> Option<&[u8]> {
         .strip_prefix(PREFIX)
         .filter(|h| matches!(h.len(), 32 | 48))
 }
-fn scheme(algo: ServerAlgorithm) -> SignatureScheme {
-    match algo {
-        ServerAlgorithm::Ed25519 => SignatureScheme::ED25519,
-        ServerAlgorithm::MlDsa65 => SignatureScheme::ML_DSA_65,
-    }
-}
 async fn serve_one(
     mut pipe: impl AsyncRead + AsyncWrite + Unpin,
     key: &ServerKey,
@@ -105,7 +99,7 @@ async fn serve_one(
             pipe.read_exact(&mut hash).await?;
             key.certified()
                 .key
-                .choose_scheme(&[scheme(algo)])
+                .choose_scheme(&[algo.scheme()])
                 .ok_or_else(invalid)?
                 .sign(&transcript(&hash))
                 .map_err(io::Error::other)?
@@ -136,13 +130,26 @@ pub(crate) fn run(path: Option<&Path>, fingerprint: bool) -> Result<ExitCode, Er
     }
     runtime()
         .map_err(Error::Certificate)?
-        .block_on(native::serve(settings, &key, cfg.identity_algorithm))
+        .block_on(native::serve(
+            settings,
+            &key,
+            cfg.signature_algorithm().map_err(Error::Certificate)?,
+        ))
         .map_err(Error::Certificate)?;
     Ok(ExitCode::SUCCESS)
 }
 
-async fn exchange(c: &Config, request: &[u8]) -> io::Result<Vec<u8>> {
-    let mut pipe = native::connect(c).await?;
+async fn exchange(
+    c: &Config,
+    request: &[u8],
+    #[cfg(target_os = "linux")] peer_uid: u32,
+) -> io::Result<Vec<u8>> {
+    let mut pipe = native::connect(
+        c,
+        #[cfg(target_os = "linux")]
+        peer_uid,
+    )
+    .await?;
     pipe.write_all(request).await?;
     let n = pipe.read_u16().await? as usize;
     if !(1..=MAX_REPLY).contains(&n) {
@@ -180,20 +187,17 @@ impl SigningKey for Remote {
         Some(self.spki.as_slice().into())
     }
     fn algorithm(&self) -> SignatureAlgorithm {
-        match self.algo {
-            ServerAlgorithm::Ed25519 => SignatureAlgorithm::ED25519,
-            ServerAlgorithm::MlDsa65 => SignatureAlgorithm::Unknown(0),
-        }
+        SignatureAlgorithm::Unknown(0)
     }
     fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
         offered
-            .contains(&scheme(self.algo))
+            .contains(&self.algo.scheme())
             .then(|| Box::new(self.clone()) as Box<dyn Signer>)
     }
 }
 impl Signer for Remote {
     fn scheme(&self) -> SignatureScheme {
-        scheme(self.algo)
+        self.algo.scheme()
     }
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
         let h = digest(message).ok_or_else(|| {
@@ -201,12 +205,23 @@ impl Signer for Remote {
         })?;
         let mut request = vec![h.len() as u8];
         request.extend_from_slice(h);
-        self.call(request)
-            .map_err(|e| rustls::Error::General(e.to_string()))
+        let signature = self
+            .call(request)
+            .map_err(|e| rustls::Error::General(e.to_string()))?;
+        if signature.len() != self.algo.signature_len() {
+            return Err(rustls::Error::General(
+                "invalid TLS signer reply length".into(),
+            ));
+        }
+        Ok(signature)
     }
 }
 
-pub(crate) fn transport_key(settings: &Config, cfg: &ServerConfig) -> io::Result<ServerKey> {
+pub(crate) fn transport_key(
+    settings: &Config,
+    cfg: &ServerConfig,
+    _public_child: bool,
+) -> io::Result<ServerKey> {
     native::check_identity(settings, false)?;
     let path = key_path(cfg)?;
     let mut options = std::fs::OpenOptions::new();
@@ -225,12 +240,27 @@ pub(crate) fn transport_key(settings: &Config, cfg: &ServerConfig) -> io::Result
     let rt = runtime()?;
     let (queue, jobs) = mpsc::sync_channel::<Job>(16);
     let c = settings.clone();
+    #[cfg(target_os = "linux")]
+    let peer_uid = linux::uid(&c.signer_account)?.as_raw();
     std::thread::Builder::new()
         .name("stpt-tls-signing".into())
         .spawn(move || {
+            #[cfg(target_os = "linux")]
+            if _public_child && crate::transport_process::sandbox::install(true).is_err() {
+                return;
+            }
             while let Ok(job) = jobs.recv() {
                 let result = rt.block_on(async {
-                    tokio::time::timeout(DEADLINE, exchange(&c, &job.request)).await?
+                    tokio::time::timeout(
+                        DEADLINE,
+                        exchange(
+                            &c,
+                            &job.request,
+                            #[cfg(target_os = "linux")]
+                            peer_uid,
+                        ),
+                    )
+                    .await?
                 });
                 let _ = job.reply.send(result);
             }
@@ -238,15 +268,11 @@ pub(crate) fn transport_key(settings: &Config, cfg: &ServerConfig) -> io::Result
     let mut remote = Remote {
         queue,
         spki: Vec::new(),
-        algo: cfg.identity_algorithm,
+        algo: cfg.signature_algorithm()?,
     };
     remote.spki = remote.call(vec![PUBLIC])?;
     let pk = PublicKey::from_spki(&remote.spki);
-    let valid = match remote.algo {
-        ServerAlgorithm::Ed25519 => crate::auth::ed25519_raw(&pk).is_some(),
-        ServerAlgorithm::MlDsa65 => pk.is_ml_dsa_65(),
-    };
-    if !valid {
+    if pk.server_algorithm() != Some(remote.algo) {
         return Err(invalid());
     }
     let key = ServerKey::from_signer(remote.spki.clone(), Arc::new(remote));

@@ -1,5 +1,5 @@
 # Run from elevated Windows PowerShell in Windows Sandbox or a disposable Windows VM.
-param([string]$Binary = (Join-Path $PSScriptRoot 'stpt.exe'), [string]$TestBinary = (Join-Path $PSScriptRoot 'windows_server.exe'), [ValidateSet('ed25519','ml-dsa-65')][string]$Algorithm='ed25519')
+param([string]$Binary = (Join-Path $PSScriptRoot 'stpt.exe'), [string]$TestBinary = (Join-Path $PSScriptRoot 'windows_server.exe'), [ValidateSet('ml-dsa-65','ml-dsa-87')][string]$Algorithm='ml-dsa-65')
 $ErrorActionPreference = 'Stop'
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Elevated PowerShell required'}
@@ -62,7 +62,8 @@ try {
     Set-TestAcl @($private,'/inheritance:r','/grant:r','*S-1-5-32-544:(OI)(CI)F','*S-1-5-18:(OI)(CI)F')
     $key = "$private\server_key"
     $signerSid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    [IO.File]::WriteAllLines($config,@("identity_key='$key'","identity_algorithm='$Algorithm'","authorized_keys='$keys'","log_level='debug'",'[tls_signer]',"endpoint='$name'","signer_account='$signerSid'","transport_account='$sid'"))
+    $transportProfile = if ($Algorithm -eq 'ml-dsa-87') { 'enhanced' } else { 'baseline' }
+    [IO.File]::WriteAllLines($config,@("transport_profile='$transportProfile'","identity_key='$key'","identity_algorithm='$Algorithm'","authorized_keys='$keys'","log_level='debug'",'[tls_signer]',"endpoint='$name'","signer_account='$signerSid'","transport_account='$sid'"))
     foreach ($path in @($policy,$keys,$config)) {Set-TestAcl @($path,'/setowner','*S-1-5-32-544')}
     $fp = & $exe tls-signer --config $config --fingerprint
     if ($LASTEXITCODE) {throw "Signer identity setup failed: $LASTEXITCODE"}
@@ -91,7 +92,9 @@ try {
         $expected=if ($p.Id -eq $server.Id) {$sid} else {$signerSid}
         if ($actual -ne $expected) {throw "Unexpected process token SID $actual"}
     }
-    & $exe sessions "$account@127.0.0.1:$port" --fingerprint $fp
+    $clientConfig = "$root/client.toml"
+    [IO.File]::WriteAllText($clientConfig,"transport_profile='$transportProfile'")
+    & $exe sessions "$account@127.0.0.1:$port" --config $clientConfig --fingerprint $fp
     if ($LASTEXITCODE) {
         $clientExit = $LASTEXITCODE
         if (!$server.HasExited) {$server.Kill(); $server.WaitForExit()}
@@ -116,7 +119,7 @@ try {
     $result=$check.StandardOutput.ReadToEnd()
     if (!$result.Contains("transport=$sid key-open=ERROR_ACCESS_DENIED")) {throw 'Missing transport ACL result'}
     $signer.Kill(); $signer.WaitForExit()
-    $fresh=Start-Process $exe -ArgumentList @('sessions', "$account@127.0.0.1:$port",'--fingerprint',$fp) -WindowStyle Hidden -PassThru
+    $fresh=Start-Process $exe -ArgumentList @('sessions', "$account@127.0.0.1:$port",'--config',$clientConfig,'--fingerprint',$fp) -WindowStyle Hidden -PassThru
     if (!$fresh.WaitForExit(20000) -or $fresh.ExitCode -eq 0 -or $server.HasExited) {throw 'unexpected result after signer exit'}
     "PASS $Algorithm, signer SID $signerSid, transport SID $sid; authenticated QUIC, private key denied, fresh handshake refused after signer exit"
 } finally {

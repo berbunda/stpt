@@ -231,6 +231,28 @@ enum Part<'a> {
     Data(&'a [u8]),
     End(Status),
 }
+#[cfg(test)]
+pub(crate) fn check_vectors(get: impl Fn(u64) -> Message) {
+    for kind in [PENDING, APPROVED, START, DENIED] {
+        assert_eq!(get(kind), msg(kind));
+    }
+    assert_eq!(get(READY), nmsg(READY, 3));
+    let mut incoming = Incoming::new(3);
+    assert!(matches!(
+        incoming.accept(&get(DATA)),
+        Ok(Part::Data(b"abc"))
+    ));
+    assert!(matches!(
+        incoming.accept(&get(END)),
+        Ok(Part::End(Status::Ok))
+    ));
+    assert_eq!(get(RESULT), nmsg(RESULT, 0));
+    assert_eq!(get(MOUNT_READY), nmsg(MOUNT_READY, 0));
+    let call = get(mount_call::CALL);
+    assert!(mount_call::parse(&call).is_ok());
+    mount_call::validate_reply(&call, &get(mount_call::REPLY), 0).unwrap();
+}
+
 struct Incoming {
     count: u64,
     length: u64,

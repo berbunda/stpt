@@ -320,15 +320,35 @@ pub(super) async fn launch(
     ];
     let payload = cbor::encode(&Value::Array(fields));
     let (reader, writer) = std::io::pipe()?;
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(reader))
-        .kill_on_drop(true)
-        .spawn()?;
-    let pid = child.id().ok_or_else(invalid)?;
-    let mut ctrl = child.stdin.take().ok_or_else(invalid)?;
-    let mut out = child.stdout.take().ok_or_else(invalid)?;
+    #[cfg(target_os = "linux")]
+    let remote = if crate::server::launcher::active() {
+        use std::os::fd::AsRawFd;
+        let mount = mounts.as_ref().map(|(_, socket)| socket.as_raw_fd());
+        let local = env
+            .iter()
+            .find(|(k, _)| k == "STPT_LOCAL_FD")
+            .map(|(_, v)| v.parse::<i32>().map_err(error))
+            .transpose()?;
+        Some(crate::server::launcher::launch(&reader, mount, local).await?)
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let remote = None;
+    let (child, pid, mut ctrl, mut out) = if let Some((pid, ctrl, out)) = remote {
+        (None, pid, ctrl, out)
+    } else {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(reader))
+            .kill_on_drop(true)
+            .spawn()?;
+        let pid = child.id().ok_or_else(invalid)?;
+        let ctrl = child.stdin.take().ok_or_else(invalid)?;
+        let out = child.stdout.take().ok_or_else(invalid)?;
+        (Some(child), pid, ctrl, out)
+    };
     let leader = timeout(STARTUP, async {
         let first = out.read_u8().await?;
         #[cfg(test)]
@@ -370,9 +390,11 @@ pub(super) async fn launch(
     #[cfg(windows)]
     let membership = timeout(STARTUP, verifier.accept()).await??;
     tracing::info!(session=%id,account=?account.name,leader,pid,"Session OS broker ready");
-    tokio::spawn(async move {
-        let _ = child.wait().await;
-    });
+    if let Some(mut child) = child {
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+    }
     #[cfg(unix)]
     let fd: std::os::fd::OwnedFd = writer.into();
     #[cfg(windows)]
@@ -609,6 +631,9 @@ async fn feed(input: &SessionIo) -> io::Result<()> {
         use std::os::windows::io::AsHandle;
         io::stderr().as_handle().try_clone_to_owned()?
     };
+    #[cfg(target_os = "linux")]
+    let mut pipe = tokio::net::unix::pipe::Receiver::from_owned_fd(fd)?;
+    #[cfg(not(target_os = "linux"))]
     let mut pipe = tokio::fs::File::from_std(std::fs::File::from(fd));
     loop {
         let msg = Message::decode(&frame(&mut pipe).await?).map_err(error)?;
@@ -658,25 +683,123 @@ async fn deliver(
             if group.as_raw() <= 0 {
                 return Err(invalid());
             }
+            #[cfg(target_os = "linux")]
+            return process::signal_group_sync(account, group, signal);
+            #[cfg(not(target_os = "linux"))]
             return process::signal_group(account, group, signal).await;
         }
     }
     let groups = if all && matches!(input, SessionIo::Pty(_)) {
-        process::groups_in_session(leader)
+        #[cfg(target_os = "linux")]
+        {
+            broker_groups(leader)?
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            process::groups_in_session(leader)
+        }
     } else {
         vec![leader]
     };
     for group in groups {
+        #[cfg(target_os = "linux")]
+        process::signal_group_sync(account, group, signal)?;
+        #[cfg(not(target_os = "linux"))]
         process::signal_group(account, group, signal).await?;
     }
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn broker_groups(leader: Pid) -> io::Result<Vec<Pid>> {
+    let mut groups = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let Some(pid) = entry?
+            .file_name()
+            .to_str()
+            .and_then(|n| n.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let pid = Pid::from_raw(pid);
+        if let Ok(group) = nix::unistd::getpgid(Some(pid))
+            && nix::unistd::getsid(Some(pid)) == Ok(leader)
+        {
+            groups.insert(group);
+        }
+    }
+    Ok(groups.into_iter().collect())
+}
+
+#[cfg(target_os = "linux")]
+fn confine(all_threads: bool) -> io::Result<()> {
+    use nix::libc;
+    nix::sys::prctl::set_no_new_privs()?;
+    // Only enumeration of process ids. Session and group IDs come from the kernel.
+    crate::linux_sandbox::filesystem_rules([(std::path::Path::new("/proc"), 1 << 3)])?;
+    crate::linux_sandbox::filter_with_arguments(
+        &[
+            libc::SYS_read,
+            libc::SYS_write,
+            libc::SYS_readv,
+            libc::SYS_writev,
+            libc::SYS_close,
+            libc::SYS_fcntl,
+            libc::SYS_fstat,
+            libc::SYS_newfstatat,
+            libc::SYS_statx,
+            libc::SYS_openat,
+            libc::SYS_getdents64,
+            libc::SYS_getsid,
+            libc::SYS_getpgid,
+            libc::SYS_geteuid,
+            libc::SYS_getpid,
+            libc::SYS_gettid,
+            libc::SYS_epoll_ctl,
+            libc::SYS_epoll_pwait,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_epoll_wait,
+            libc::SYS_wait4,
+            libc::SYS_waitid,
+            libc::SYS_kill,
+            libc::SYS_pidfd_send_signal,
+            libc::SYS_setgroups,
+            libc::SYS_setgid,
+            libc::SYS_setuid,
+            libc::SYS_set_robust_list,
+            libc::SYS_rt_sigprocmask,
+            libc::SYS_rt_sigreturn,
+            libc::SYS_clock_gettime,
+            libc::SYS_futex,
+            libc::SYS_brk,
+            libc::SYS_mmap,
+            libc::SYS_munmap,
+            libc::SYS_mremap,
+            libc::SYS_madvise,
+            libc::SYS_mprotect,
+            libc::SYS_exit,
+            libc::SYS_exit_group,
+        ],
+        false,
+        all_threads,
+        &[
+            (libc::SYS_ioctl, 1, libc::TIOCGPGRP as u32),
+            (libc::SYS_ioctl, 1, libc::TIOCSWINSZ as u32),
+            (
+                libc::SYS_clone,
+                0,
+                (libc::CLONE_CHILD_SETTID | libc::CLONE_CHILD_CLEARTID | libc::SIGCHLD) as u32,
+            ),
+            (libc::SYS_clone, 0, libc::SIGCHLD as u32),
+        ],
+    )
+}
+
 async fn supervise(
     native: Native,
     launch: &Launch,
-    ctrl: &mut tokio::io::Stdin,
-    out: &mut tokio::io::Stdout,
+    ctrl: &mut (impl tokio::io::AsyncRead + Unpin),
+    out: &mut (impl tokio::io::AsyncWrite + Unpin),
 ) -> io::Result<()> {
     let Native {
         mut child,
@@ -763,7 +886,17 @@ async fn supervise(
 }
 
 async fn run() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsFd;
+    #[cfg(target_os = "linux")]
+    let mut ctrl =
+        tokio::net::unix::pipe::Receiver::from_owned_fd(io::stdin().as_fd().try_clone_to_owned()?)?;
+    #[cfg(target_os = "linux")]
+    let mut out =
+        tokio::net::unix::pipe::Sender::from_owned_fd(io::stdout().as_fd().try_clone_to_owned()?)?;
+    #[cfg(not(target_os = "linux"))]
     let mut ctrl = tokio::io::stdin();
+    #[cfg(not(target_os = "linux"))]
     let mut out = tokio::io::stdout();
     let nonce = SessionId::generate();
     out.write_u8(READY).await?;
@@ -790,24 +923,36 @@ async fn run() -> io::Result<()> {
         }
     };
     #[cfg(target_os = "linux")]
-    if let Some((socket, namespace)) = mounts {
-        let leader = native.child.id().ok_or_else(invalid)? as i32;
-        let target = crate::fuse_mount::Target::new(namespace, leader, launch.account.uid.as_raw());
-        return crate::fuse_mount::broker::serve(
-            socket,
-            target,
-            supervise(native, &launch, &mut ctrl, &mut out),
-        )
-        .await;
+    let mut custodian = mounts
+        .map(|(socket, ns)| {
+            crate::fuse_mount::broker::start_custodian(
+                socket,
+                ns,
+                native.child.id().ok_or_else(invalid)?,
+                launch.account.uid.as_raw(),
+            )
+        })
+        .transpose()?;
+    #[cfg(target_os = "linux")]
+    confine(true)?;
+    let result = supervise(native, &launch, &mut ctrl, &mut out).await;
+    #[cfg(target_os = "linux")]
+    if let Some(ref mut child) = custodian {
+        drop(child.stdin.take());
+        if !child.wait().await?.success() {
+            return Err(error("mount custodian failed"));
+        }
     }
-    supervise(native, &launch, &mut ctrl, &mut out).await
+    result
 }
 pub(crate) fn entry() -> std::process::ExitCode {
-    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-    else {
+    #[cfg(target_os = "linux")]
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    #[cfg(not(target_os = "linux"))]
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    #[cfg(not(target_os = "linux"))]
+    builder.worker_threads(2);
+    let Ok(rt) = builder.enable_all().build() else {
         return std::process::ExitCode::FAILURE;
     };
     let result = rt.block_on(run());
@@ -827,4 +972,43 @@ fn child_entry() {
     } else {
         1
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn broker_sandbox_denies_files_sockets_and_unrelated_ioctls() {
+    // Confine only this disposable thread in the shared test harness.
+    std::thread::spawn(|| {
+        std::fs::File::open("/proc/self/status").unwrap();
+        confine(false).unwrap();
+        assert!(std::fs::read_dir("/proc").unwrap().next().is_some());
+        assert_eq!(
+            std::fs::File::open("/proc/self/status")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(nix::libc::EACCES)
+        );
+        assert_eq!(
+            std::net::UdpSocket::bind("127.0.0.1:0")
+                .unwrap_err()
+                .raw_os_error(),
+            Some(nix::libc::EPERM)
+        );
+        assert_eq!(
+            unsafe {
+                nix::libc::ioctl(
+                    -1,
+                    nix::libc::TIOCGWINSZ,
+                    std::ptr::null_mut::<nix::libc::winsize>(),
+                )
+            },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(nix::libc::EPERM)
+        );
+    })
+    .join()
+    .unwrap();
 }

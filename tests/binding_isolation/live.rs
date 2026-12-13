@@ -19,8 +19,7 @@ async fn list(tx: &mut quinn::SendStream, rx: &mut quinn::RecvStream, id: u64) {
 async fn rule(conn: &quinn::Connection, port: u16) -> (quinn::SendStream, quinn::RecvStream) {
     let (mut tx, mut rx) = conn.open_bi().await.unwrap();
     let target = Value::Array(vec![
-        Value::Uint(1),
-        Value::Bytes(vec![127, 0, 0, 1]),
+        Value::Array(vec![Value::Uint(1), Value::Bytes(vec![127, 0, 0, 1])]),
         Value::Uint(port.into()),
     ]);
     let ready = exchange(
@@ -167,7 +166,7 @@ pub(super) async fn check() {
             stored: None,
             fingerprint: Some(pin),
         });
-        let conn = quic::connect(&endpoint, addr, "localhost", check, false)
+        let conn = quic::connect(&endpoint, addr, "localhost", check)
             .await
             .unwrap();
         let (mut tx, mut rx) = conn.open_bi().await.unwrap();

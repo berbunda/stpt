@@ -16,9 +16,10 @@ mod connection_worker;
 mod consent;
 mod console;
 mod control;
+mod cover;
 mod destination;
 mod error;
-mod fido;
+
 mod file_checkpoint;
 mod file_client;
 mod file_protocol;
@@ -37,6 +38,8 @@ mod fuse_mount;
 mod hello;
 mod history;
 mod identity;
+#[cfg(target_os = "linux")]
+mod linux_sandbox;
 mod listener_broker;
 mod listing;
 mod logging;
@@ -63,6 +66,8 @@ mod session_local;
 mod session_output;
 mod session_registry;
 mod terminal;
+mod terminal_filter;
+mod terminal_restoration;
 mod tls;
 #[cfg(any(windows, target_os = "linux"))]
 mod tls_signer;
@@ -73,6 +78,8 @@ mod windows_pipe;
 #[cfg(windows)]
 mod windows_security;
 #[cfg(windows)]
+mod windows_service;
+#[cfg(windows)]
 mod windows_session;
 mod wire;
 
@@ -80,10 +87,31 @@ mod wire;
 #[path = "wire/parser_fuzz.rs"]
 mod parser_fuzz;
 
+#[cfg(test)]
+#[path = "wire/vectors.rs"]
+mod protocol_vectors;
+
 use std::io::Write;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(server::launcher::ROLE)) {
+        return if server::launcher::run().is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__stpt-mount-custodian"))
+    {
+        return if fuse_mount::broker::custodian().is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     #[cfg(target_os = "linux")]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("__stpt-fuse-probe")) {
         return if fuse_mount::probe() {

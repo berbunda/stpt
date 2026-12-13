@@ -3,6 +3,20 @@ Secure terminal access over QUIC: a single program acting as client and server, 
 
 Status: early development. Terminals and Sessions work, and `connect` attaches again by itself after a lost connection.
 
+## Verifying signed releases
+
+For releases that include `SHA256SUMS.sig`, obtain the release public key
+through an independent trusted channel. With Python 3.11+ and OpenSSL 3.5+
+supporting ML-DSA-65, check all three downloads and the signed manifest
+before running or installing anything. Use a trusted copy of the verifier.
+
+```sh
+python packaging/release.py verify 0.7.30-0 downloads trusted-release.pem
+```
+
+Replace the example version with the version you expect. See the
+[release procedure](docs/RK004_RELEASE.md) for the file layout and rebuild checks.
+
 ## STPT 0.5.0-1 release binaries
 
 This release supports local, remote and dynamic (SOCKS) TCP forwarding. The
@@ -37,11 +51,32 @@ or `./linux-x86_64/stpt --version` to confirm `stpt 0.5.0-1`. If copying the
 Linux file dropped its execute bit, restore it with `chmod +x linux-x86_64/stpt`.
 The [release notes](docs/RELEASE.md) record build provenance and validation.
 
+## Manuals and shell completion
+
+The Debian package installs section 1 manuals and completion scripts for Bash
+(with `bash-completion`), Zsh and Fish. Try `man stpt`, `man stpt-connect` or
+`man stpt-trust-list`.
+
+With a standalone binary, run `stpt man ./man1` to create a new directory
+of manuals for this build. Read a page with `man -l ./man1/stpt-connect.1`.
+The parent directory must exist. An existing output directory is refused.
+
+`stpt completions SHELL` writes a script to standard output. Use the command
+for your shell and regenerate after upgrading the binary.
+
+| Shell | Load for this session or save for the next one |
+| --- | --- |
+| Bash | `source <(stpt completions bash)` |
+| PowerShell | `stpt completions powershell \| Out-String \| Invoke-Expression` |
+| Fish | `stpt completions fish \| source` |
+| Zsh | Save `stpt completions zsh > _stpt` in a directory on `$fpath` before running `compinit`. |
+| Elvish | `stpt completions elvish > stpt.elv`, then `eval (slurp < stpt.elv)`. |
+
 ## Commands
 
 ```
 stpt server [--listen ADDR:PORT] [--fingerprint]
-stpt connect ACCOUNT@HOST[:PORT] [--name NAME | --attach SESSION [--takeover] [--read-only]]
+stpt connect ACCOUNT@HOST[:PORT] [--terminal-cover] [--name NAME | --attach SESSION [--takeover] [--read-only]]
 stpt exec ACCOUNT@HOST[:PORT] [--no-shell] COMMAND...
 stpt sessions ACCOUNT@HOST[:PORT]
 stpt detach ACCOUNT@HOST[:PORT] SESSION (--all | --id ATTACHMENT)
@@ -66,6 +101,14 @@ Every command with `ACCOUNT@HOST` also accepts `--fingerprint SHA256:...` (see S
 - Stopping the Server (`systemctl stop`, TERM, or Ctrl+C in the foreground) ends all Sessions; the Clients report `closed by the peer: SERVER_SHUTDOWN`.
 - The Server starts the shell as the Account, so it must run as root (or as that Account). The environment is that of a login: `PATH` and the locale come from `/etc/environment` and `/etc/default/locale` (or `/etc/locale.conf`) on the Server. Of the Client's environment only `LANG` and `LC_*` reach the shell and replace the Server's locale; `STPT_SESSION` holds the Session ID.
 - If the Client's locale is not installed on the Server, programs fall back to ASCII and warn (`locale: Cannot set LC_CTYPE`), as with ssh: install it on the Server (`sudo locale-gen ru_RU.UTF-8` on Debian) or unset `LANG` on the Client.
+
+## Keystroke timing
+
+Use `stpt connect alice@host --terminal-cover` for a new interactive shell or `stpt connect alice@host --attach work --terminal-cover` to return to one. Both peers must support this option. It requires a writable PTY and conflicts with `--read-only`. Automatic reconnect keeps the requirement. Specify it again for each manual attach. If negotiation fails the Client stops without opening an uncovered terminal.
+
+Cover traffic reduces what a network observer can infer from the timing of input and echo. Both peers send fixed-size frames every 20 ms, even while idle. Budget about 13.25 kB/s per direction plus transport overhead. Terminal data is limited to 12.7 kB/s per direction. Large pastes, screen updates and replay can be slow, including for other viewers of the same Session.
+
+QUIC packet timing and sizes can still vary. Other Attachments, controls and command effects can reveal activity. The Server and remote program still receive the input. [Measurements and limitations](docs/RJ005_REVIEW.md)
 
 # Sessions
 A Session keeps running when its Client goes: after `Enter ~ .` (detach, as the escape of ssh), a closed window or a lost connection. Attach to it again from any computer with a key of the same Account.
@@ -153,16 +196,16 @@ Three different texts appear around keys. Do not mix them up.
 <details>
 <summary>What each one looks like and where it is</summary>
 
-**Private key** — a PEM PKCS#8 file. Secret: it never leaves its machine; never copy, send or paste it anywhere (also not into `--fingerprint`). Files: `/etc/stpt/server_key` on the Server, `id_ed25519` on the Client.
+**Private key** — a PEM PKCS#8 file. Secret: it never leaves its machine; never copy, send or paste it anywhere (also not into `--fingerprint`). Files: `/etc/stpt/server_key` on the Server, `id_ml_dsa` on the Client.
 ```
 -----BEGIN PRIVATE KEY-----
 MC4CAQAwBQYDK2VwBCIE…
 -----END PRIVATE KEY-----
 ```
 
-**Public key** — one line of 60 characters starting with `MCowBQYDK2VwAyEA`. Not secret. The user gives it to the administrator, who puts it into the authorized keys of the Account. `openssl pkey -in id_ed25519 -pubout` shows it as its second line.
+**User public key** — the complete Base64 DER SubjectPublicKeyInfo on one line. Give the administrator the line printed by `stpt keygen`. For an existing key with an ML-DSA capable OpenSSL build, recover the public line with
 ```
-MCowBQYDK2VwAyEAk9YxouLpNL+A/ZjwtDwMeKhGGVbPOnq2vhNQXSwd7Q4=
+openssl pkey -in id_ml_dsa -pubout -outform DER | openssl base64 -A
 ```
 
 **Fingerprint** — `SHA256:` and 43 characters, computed from a public key (this one from the public key above). Not secret. It is what you compare, in full, and what `--fingerprint` takes. `stpt server --fingerprint` prints the one of the Server key; `stpt trust list` and the Client messages show fingerprints too.
@@ -173,7 +216,9 @@ SHA256:mskzIR8pKPbyewk8I+WgXjvBQaQbFA9RwVO8MvQ0apc
 
 # Keeping a terminal through a transport restart
 
-Set `restartable_transport = true` at the top level of `server.toml` before starting the Server. The default is `false`. In this mode the log entry `QUIC transport ready` identifies the public listener process by PID. On Windows the supervisor binds the configured UDP address exclusively. On Unix a listener OS broker performs the bind. The Server retains that socket and gives each replacement transport a descriptor for it. The port stays reserved even when the configured port is zero and the OS chooses the number. The owner can authenticate again and attach to the same Session ID while retention permits. The shell, PTY, and retained output stay with the running Server instance. Stopping the parent `stpt server` ends that instance and its Sessions.
+Both Linux transport modes require seccomp and Landlock. The Server applies its profile before accepting connections. With forwarding disabled, the restartable supervisor keeps the original bound UDP socket and cannot open another Internet datagram socket. The combined Server can open datagram sockets for QUIC. Both modes permit IPv4 stream sockets for local Session file and mount requests. Account commands start through a separate Session broker launcher.
+
+Set `restartable_transport = true` at the top level of `server.toml` before starting the Server. The default is `false`. In this mode the log entry `QUIC transport ready` identifies the public listener process by PID. On Windows the supervisor binds the configured UDP address exclusively. On Unix a listener OS broker performs the bind. The Server retains that socket and gives each replacement transport a descriptor for it. The port stays reserved even when the configured port is zero and the OS chooses the number. The owner can authenticate again and attach to the same Session ID while retention permits. The shell, PTY, and retained output stay with the running Server instance. Stopping the parent `stpt server` ends that instance and its Sessions. Linux restartable transport requires enabled Landlock ABI 3 or later and seccomp filter support on x86-64 or little-endian AArch64. Each generation must enter both sandboxes before it reports readiness.
 
 Set the top-level `transport_account` to run the public listener under a dedicated OS identity on every launch. The Server and its Session brokers keep the launching identity. Provision the network account with read access to the Server configuration and access to its TLS identity (a local key or the configured signer). Protect the executable, configuration, policy and their parent directories against writes by the network account. Omitting `transport_account` retains the launching identity for the public transport.
 
@@ -192,11 +237,15 @@ signer_account = "stpt-key"
 transport_account = "stpt-net"
 ```
 
-Start `stpt tls-signer --config PATH` under the signing account before starting `stpt server --config PATH` under the transport account. Use `stpt tls-signer --config PATH --fingerprint` under the signing account to obtain the pin. The transport requires an OS permission denial when opening the key. Each new full TLS handshake needs a response from the signing service. Existing configurations without this table use the transport's local identity key.
+Start `stpt tls-signer --config PATH` under the signing account before starting `stpt server --config PATH` under the transport account. Use `stpt tls-signer --config PATH --fingerprint` under the signing account to obtain the pin. The transport requires an OS permission denial when opening the key. On Linux the signer requires Landlock ABI 3 or later and seccomp filter support. It loads the key and enters the sandbox before accepting requests. Each new full TLS handshake needs a response from the signing service. Existing configurations without this table use the transport's local identity key.
 
 # Authenticated Connection workers
 
 Set `authorization_account` in the Server configuration to run authorization under a separate OS account. Omitting it keeps the transport account. Changing it requires a Server restart. If the configured identity cannot start, the Server refuses to listen.
+
+On Linux each Session OS broker enters its seccomp and Landlock sandbox after launching the verified Account command and before reporting it ready. The command keeps its normal Account permissions. When FUSE is available, a per-Session helper owns the pinned mount namespace and releases its mounts when the broker exits.
+
+On Linux the authorization service requires seccomp filters and Landlock ABI 3 or later, including when it runs under the default identity. Its read scope includes the configuration directory, the authorized keys directory, and directories containing the initial user CA bundles. Publish replacement configuration files and bundles inside those trees. Restart the Server when provisioning a new policy directory outside them. OS permissions still apply to every file, including other files in a permitted tree. Account lookup can read the system libraries and the startup instances of `/etc/passwd`, `/etc/nsswitch.conf` and `/etc/ld.so.cache`. Restart after replacing those individual files if the lookup requires the replacement.
 
 On Linux, specify the login name of a provisioned non-root user, for example `authorization_account = "stpt-auth"`. The launcher needs permission to change UID and GID and clear supplementary groups. Give the service read access to root-owned policy files and search access to their directories. Keep policy directories administrator-writable. Restrict the private Server key to the signing account when using a separate signer, or to the transport account when using local signing.
 
@@ -204,10 +253,55 @@ On Windows, specify the SID of a local standard user. From the transport account
 
 The Server starts one authorization service before listening. It checks Account policy at login and decides whether the authenticated key permits a requested operation on that Connection. If the service exits, authenticated Connections close. Restart the Server to accept logins again.
 
-On Linux and Windows, each authenticated Connection has a separate process that parses control requests and Channel openings, decodes incoming Channel frames and encodes outgoing frames. The Server admits up to 128 such workers. If it cannot start an isolated worker, the Connection closes. Linux requires procfs, `close_range(CLOSE_RANGE_CLOEXEC)` (Linux 5.11 or later) and seccomp filter support. The filter supports little-endian x86-64 and AArch64. Windows uses restricted tokens, local named pipes and Job objects. [Server architecture](docs/ARCHITECTURE.md)
+On Linux and Windows, each authenticated Connection has a separate process that parses control requests and Channel openings, decodes incoming Channel frames and encodes outgoing frames. The Server admits up to 128 such workers. If it cannot start an isolated worker, the Connection closes. Linux requires procfs, `close_range(CLOSE_RANGE_CLOEXEC)`, Landlock ABI 3 or later and seccomp filter support. Activating both restrictions is required before the worker can process messages. The filter supports little-endian x86-64 and AArch64. Windows uses restricted tokens, local named pipes and Job objects. [Server architecture](docs/ARCHITECTURE.md)
 
 # Windows Server
 Windows 11 runs terminal Sessions through ConPTY and commands through built-in Windows PowerShell. By default the Server serves the canonical Account name returned by `[Environment]::UserName`. Commands for that Account use the transport token, including its elevation state.
+
+## Windows service
+
+STPT 0.7.32-0 can run under the Windows Service Control Manager (SCM).
+Use a dedicated **non-administrator local user** with the **Log on as a
+service** right. The default Session Account inherits this token. Only
+authorize keys whose owners may act as that user. The service refuses
+built-in system identities, domain accounts and active administrator tokens.
+
+1. Install `stpt.exe` under an administrator-controlled directory. Grant
+   the service user read and execute access. Keep the executable, parent
+   directories, configuration and authorized key files protected from
+   modification by ordinary users, including the service user.
+2. Provide an absolute path to an existing Server configuration. Use
+   absolute paths inside it too, since the SCM working directory can differ
+   from your console. Start with `listen = "127.0.0.1:843"`. Grant the
+   service user read access to the configuration and authorized keys.
+   For a local identity, generate and record the fingerprint with
+   `stpt server --config C:\ProgramData\stpt\server.toml --fingerprint`
+   before granting that user read access to the private key. Restrict key
+   access to that account, SYSTEM and Administrators. Use Administrators
+   as owner. The [VM test](tests/service_windows.ps1) shows example ACLs.
+3. Run the following in elevated PowerShell from the repository root.
+   Replace the paths and user name as needed. The password goes to SCM
+   through the credential object. Registration leaves the service stopped.
+   Omit `-Automatic` for manual startup.
+
+```powershell
+$paths = @{
+    Binary = 'C:\Program Files\STPT\stpt.exe'
+    Config = 'C:\ProgramData\stpt\server.toml'
+}
+$account = Get-Credential -UserName '.\stptsvc' -Message 'STPT service account'
+.\packaging\windows\service.ps1 @paths -Credential $account -Automatic
+Start-Service STPT
+Get-Service STPT
+```
+
+Use `Restart-Service STPT` after configuration changes. Stopping or
+restarting the service ends Sessions. To unregister it, run
+`.\packaging\windows\service.ps1 @paths -Remove` before deleting the
+installed files. The script preserves the account, its rights, keys and
+configuration. Use `sc.exe query STPT` to inspect service-specific exit
+codes. Code 1 indicates an unsuitable account, 2 a Server failure and 3
+an unexpected service exit. The `service` subcommand is for SCM only.
 
 ## Additional local Accounts
 
@@ -245,16 +339,18 @@ listen = '127.0.0.1:843'
 
 Run `stpt server --config PATH --fingerprint`, verify the fingerprint on the Client, then start `stpt server --config PATH`. Select a reachable listen address explicitly for remote access. Private keys are created with an owner/SYSTEM/Administrators DACL; unsafe key/configuration ACLs and final reparse points are refused. Keep installation/configuration ancestor directories under trusted control as well.
 
-Windows supports `connect`, `exec`, Sessions, detach/reattach, resize and termination. `--no-shell` transports arguments through a private single-binary helper so empty arguments, quotes and metacharacters reach a native executable unchanged. Batch files require an explicit shell command. ConPTY dimensions are limited by Win32 signed coordinates (32767 per dimension); oversized openings are refused. TERM/KILL/HUP map to owned Job termination; unsupported POSIX signals are ignored. Closing the Server, even forcibly, closes its kill-on-close Jobs and ends Session descendants. Windows service installation is still RK007. `stpt fs` is available for this same Account/token on local volume drives; file limits, explicit resume and private upload publication apply as described above. G3 is resolved. The [Tier RE scenario review](docs/RE_REVIEW.md) is complete in 0.4.1-2, including native Windows/Linux tests and real downloads above 4 GiB.
+Windows supports `connect`, `exec`, Sessions, detach/reattach, resize and termination. `--no-shell` transports arguments through a private single-binary helper so empty arguments, quotes and metacharacters reach a native executable unchanged. Batch files require an explicit shell command. ConPTY dimensions are limited by Win32 signed coordinates (32767 per dimension); oversized openings are refused. TERM/KILL/HUP map to owned Job termination; unsupported POSIX signals are ignored. Closing the Server, even forcibly, closes its kill-on-close Jobs and ends Session descendants. `stpt fs` is available for this same Account/token on local volume drives; file limits, explicit resume and private upload publication apply as described above. G3 is resolved. The [Tier RE scenario review](docs/RE_REVIEW.md) is complete in 0.4.1-2, including native Windows/Linux tests and real downloads above 4 GiB.
 
 # Server key
-Use `--require-x25519mlkem768` on a remote command to require hybrid TLS key exchange. For example, `stpt connect alice@host --require-x25519mlkem768` also applies the requirement to every automatic reattach. A peer offering only X25519 cannot complete the handshake. Without the option the Client prefers the hybrid group and permits X25519. The same option on `stpt trust rotate` applies to the live successor check. Combine the option on remote commands with `--require-ml-dsa-65` to also require an ML-DSA-65 Server signature.
+Set `transport_profile` at the top level of both the Client's `config.toml` and the Server's `server.toml`. The default `"baseline"` requires X25519MLKEM768. Set `transport_profile = "enhanced"` on both endpoints for SecP384r1MLKEM1024. Restart the Server after changing the setting. Both profiles negotiate AES-256-GCM or ChaCha20-Poly1305.
+
+A missing matching hybrid share or Server signature scheme results in zero UDP replies, including for fragmented ClientHello messages. The Client can time out. The profile also applies to reattach, migration and rotation. The compatibility flag `--require-ml-dsa-65` asserts baseline and conflicts with enhanced.
 
 ### Organizational certificates
 
 STPT supports two independent uses of an organizational CA. The Client can authenticate a Server by its X.509 certificate. The Server can accept short-lived user certificates for selected Accounts. Either can be deployed with the existing raw-key mechanism on the other side.
 
-**Server identity.** Provision an Ed25519 PEM PKCS#8 private key and its public PEM certificate chain. Put the leaf first, followed by intermediates in issuer order. Omit the trust anchor. The leaf needs digitalSignature key usage, serverAuth extended key usage and a DNS or IP subjectAltName matching the address the user actually enters.
+**Server identity.** Provision a profile-matching ML-DSA PEM PKCS#8 private key and its public PEM certificate chain. Put the leaf first, followed by intermediates in issuer order. Omit the trust anchor. The leaf needs digitalSignature key usage, serverAuth extended key usage and a DNS or IP subjectAltName matching the address the user actually enters.
 
 ```toml
 # server.toml
@@ -270,7 +366,7 @@ On each Client, bind the address and port to a local PEM bundle containing exact
 "terminal.example.org:843" = "/etc/stpt/trust/server-ca-and-crls.pem"
 ```
 
-Verify the CA independently before switching an address with a raw-key pin. Remove the old pin explicitly with `stpt trust remove HOST:PORT` and configure CA trust before connecting. CA mode uses the configured anchor, verifies the destination on every handshake and leaves `known_servers` untouched. It supports `--require-x25519mlkem768`. The CA profile uses Ed25519 Server signatures and rejects `--require-ml-dsa-65`.
+Verify the CA independently before switching an address with a raw-key pin. Remove the old pin explicitly with `stpt trust remove HOST:PORT` and configure CA trust before connecting. CA mode uses the configured anchor, verifies the destination on every handshake and leaves `known_servers` untouched. The Server leaf must match the transport profile. The CA issuer policy is unchanged.
 
 **User certificates.** Configure the user CA and explicit grants in the Server TOML. Each grant names one existing OS Account, the exact URI in the user certificate and a comma-separated list of rights from the per-key policy. For example, this grant permits listing Sessions:
 
@@ -283,7 +379,7 @@ uri = "urn:example:staff:alice"
 rights = "list"
 ```
 
-Issue an Ed25519 user leaf with digitalSignature, clientAuth and exactly one URI subjectAltName. The entire issued validity interval must be positive and at most 24 hours, including any backdating. URI matching is byte-for-byte and case-sensitive. Keep the user private key on the Client. Supply only the public leaf and intermediates in the chain file:
+Issue an ML-DSA user leaf with digitalSignature, clientAuth and exactly one URI subjectAltName. The entire issued validity interval must be positive and at most 24 hours, including any backdating. URI matching is byte-for-byte and case-sensitive. Keep the user private key on the Client. Supply only the public leaf and intermediates in the chain file:
 
 ```sh
 stpt sessions alice@terminal.example.org -i alice.key --user-certificate alice-chain.pem
@@ -293,14 +389,14 @@ The Client signs a fresh TLS exporter, Account, method, key and leaf digest. Rea
 
 **Revocation and renewal.** A chain can contain one leaf and up to three intermediates (48 KiB total DER). Publish complete direct issuer CRLs with both update times. Refresh them before `nextUpdate`. The Client rereads its Server CA bundle on every connection. The Server rereads `[[user_ca]]` and its bundles every two seconds. It installs the complete set of anchors, CRLs and grants together. A read, parse or policy error is logged and the last successfully loaded rules continue to apply. To remove all grants, publish a valid configuration with no `user_ca` entries. For a coordinated multi-file update, stage bundles under new names and atomically replace the configuration referencing them. Replacing the Server's own TLS chain requires a restart. Expiry and revocation are checked on new authentication; already authenticated Connections require separate termination for immediate withdrawal. CA private keys are used only by the issuer.
 
-From 0.7.7-1, STPT generates Ed25519 keys in PEM PKCS#8 v1. OpenSSL 3.0 can sign a certificate request directly with a new Server or Client key:
+Use an OpenSSL build supporting ML-DSA for user and Server certificate requests.
 
 ```sh
-openssl req -new -key id_ed25519 -subj "/CN=alice" -out alice.csr
+openssl req -new -key id_ml_dsa -subj "/CN=alice" -out alice.csr
 openssl req -in alice.csr -verify -noout
 ```
 
-For a key created by an earlier STPT release, run `stpt cert export-key id_ed25519 --out alice-csr.key` on the machine holding the key, then use `-key alice-csr.key`. The command creates a private copy of the same Ed25519 key in v1 format and requires a new output path. The fingerprint and existing certificates remain valid. Send only the CSR to the issuer.
+To export a private PKCS#8 v1 copy on the same machine, use `stpt cert export-key id_ml_dsa --out alice-csr.key`. The output path must be new. Send only the CSR to the issuer.
 
 Before deployment, check public chains against the staged configuration:
 
@@ -313,9 +409,9 @@ A successful check prints the leaf key fingerprint and earliest certificate or C
 
 ### Post-quantum Server authentication
 
-For an ML-DSA-65 Server Identity, set `identity_algorithm = "ml-dsa-65"` and select a fresh `identity_key` path in the Server TOML. Run `stpt server --config PATH --fingerprint` to generate the protected key and obtain its fingerprint. An existing key must match the configured algorithm. Ed25519 is the default.
+The Server generates ML-DSA-65 for `transport_profile = "baseline"` (default) and ML-DSA-87 for `"enhanced"`. Optional `identity_algorithm` must agree (`"ml-dsa-65"` or `"ml-dsa-87"`). A mismatched or legacy Ed25519 key stops startup and remains intact.
 
-On first contact use `stpt sessions ACCOUNT@HOST --require-ml-dsa-65 --fingerprint SHA256:...` with the independently verified fingerprint. Future connections to that pinned address automatically require ML-DSA-65. When migrating an existing pin, obtain the new fingerprint independently, run `stpt trust remove HOST[:PORT]`, then connect with both options. The signed rotation proof supports Ed25519-to-Ed25519 changes only.
+For a legacy deployment or profile change, select a fresh `identity_key` path and remove any obsolete `identity_algorithm` setting. Run `stpt server --config PATH --fingerprint` and distribute the new fingerprint through an independent trusted channel. Start the new Server and select the same profile on the Client. For an existing raw pin run `stpt trust migrate HOST:PORT --fingerprint SHA256:...`. The Client checks the live TLS identity before replacing the pin. A failed check leaves the old pin intact. For first contact use `stpt sessions ACCOUNT@HOST --fingerprint SHA256:...`.
 
 The Server proves its identity with a key, as an ssh host key. It creates the key at its first start, in `/etc/stpt/server_key` on Linux or `%PROGRAMDATA%\stpt\server_key` on Windows (setting `identity_key`), readable by its owner only; the Server refuses a key file that others can read.
 
@@ -327,11 +423,11 @@ The Server proves its identity with a key, as an ssh host key. It creates the ke
 The Client remembers the key of every Server it trusts, in `known_servers` next to its configuration file:
 - First connection: the Client shows the fingerprint and asks; type `yes` only if it equals, in full, the fingerprint you got from the administrator. Or pass that fingerprint with `--fingerprint`: then the Client checks it and does not ask. Without a terminal and without `--fingerprint` the Client refuses to connect.
 - Later connections: the key must be the remembered one.
-- Changed key: the Client refuses to connect and shows both fingerprints. Someone may be intercepting the connection, or the Server got a new key. For a planned rotation, use the signed transition below. For independent recovery, verify the new fingerprint with the administrator before removing the old entry and reconnecting with `--fingerprint`.
+- Changed key: the Client refuses to connect and shows both fingerprints. Someone may be intercepting the connection, or the Server got a new key. For a planned rotation, use the signed transition below. For independent recovery, verify the new fingerprint with the administrator and use `stpt trust migrate` as described above.
 
 #### Planned Server key rotation
 
-1. On the Server, prepare a fresh private key at a new path. For example, set `identity_key` in a separate Server configuration and run `stpt server --config NEW_CONFIG --fingerprint` to create it. Keep the current key available for signing.
+1. On the Server, prepare a fresh private key for the same transport profile at a new path. For example, set `identity_key` in a separate Server configuration and run `stpt server --config NEW_CONFIG --fingerprint` to create it. Keep the current key available for signing.
 2. Run `stpt rotation-proof HOST:PORT --old-key OLD_PATH --new-key NEW_PATH` on the Server. Give Clients the single public token printed on stdout. Issue a separate proof for each hostname or port that Clients have saved.
 3. Switch the Server configuration to the new key and restart the Server. Restarting ends its in-memory Sessions.
 4. On each Client run `stpt trust rotate HOST:PORT PROOF`. The Client verifies the old key's signature and confirms the running Server has the new private key before replacing its saved entry. Then connect as usual. A separately configured fingerprint must also be updated to the verified new fingerprint.
@@ -342,35 +438,32 @@ Use a fresh key for each transition. If the predecessor was compromised, verify 
 </details>
 
 # User key
-On Linux or Windows, run `stpt keygen --label "alice laptop"` on the Client. It creates an Ed25519 private key at `id_ed25519` in the Client configuration directory and prints one public line for the Server administrator. The label is optional. To select a new path, use `stpt keygen -i PATH`. An existing file is never overwritten. Existing OpenSSL Ed25519 PEM PKCS#8 keys also work.
+Run `stpt keygen --label "alice laptop"`. This creates an ML-DSA-65 private key at `id_ml_dsa` in the Client configuration directory. Choose `--algorithm ml-dsa-44`, `ml-dsa-65` or `ml-dsa-87` independently of the Server transport profile. Use `-i PATH` for another identity. Existing files are never overwritten.
 
 `-i PATH` uses another key file. On Linux the key file must be readable by you only. Windows key files must have a trusted owner and a DACL that prevents ordinary other users from reading or changing them; SYSTEM and Administrators are trusted.
 
 <details>
 <summary>Allowing a key to log in to an Account</summary>
 
-The administrator of the Server decides which keys may log in to which Account (an operating system account on the Server). Give the administrator the public line printed by `stpt keygen`. For an existing key, show your public key with `openssl pkey -in ~/.config/stpt/id_ed25519 -pubout` and give its second line (it starts with `MCowBQYDK2VwAyEA`) to the administrator; the Client also prints that line when the Server refuses the key.
+The administrator verifies the entire public line independently before authorizing it for a specific Account. The Client also prints its public line on raw-key refusal.
 
 On the Server, the keys of the Account `alice` are in `/etc/stpt/authorized_keys/alice`, one per line, optionally followed by a label:
 ```
-MCowBQYDK2VwAyEAk9YxouLpNL+A/ZjwtDwMeKhGGVbPOnq2vhNQXSwd7Q4= alice-laptop
+<complete-base64-ML-DSA-SPKI> alice-laptop
 ```
-To restrict one key, prefix its public line with an allowlist. For example, `allow=list MCow… observer` lets that key list Sessions and inspect their metadata. Replace `MCow…` with the complete public key printed by `stpt keygen`. Another key for the same Account may have different rights.
+To restrict one key, prefix its public line with an allowlist. For example, `allow=list <complete-base64-ML-DSA-SPKI> observer` lets that key list Sessions and inspect their metadata. Replace `<complete-base64-ML-DSA-SPKI>` with the complete public key printed by `stpt keygen`. Another key for the same Account may have different rights.
 
 The available rights are `create` (start a Session), `attach` (join an existing Session), `list`, `manage` (detach or terminate), `history`, `files`, `client-files` (reverse file access through this Attachment) and `forward`. Join rights with commas and no spaces. Use `allow=none` for authentication alone. Omit the prefix for the existing unrestricted behavior. Unknown rights or duplicate entries for a restricted key invalidate the entire Account file. Edits apply at the next login. Account policy, OS permissions and Client consent still apply. A key that can run arbitrary commands can use the OS privileges of the Account.
 
 Only root may change these files: the directory and the files must belong to root and must not be writable by group or others (`chmod 755` for the directory, `644` for the files), otherwise the Server ignores them. A refused login tells the Client nothing about the reason; the Server log has it.
 </details>
 
-### FIDO2 user keys
+### Migrating user credentials to 0.7.28
 
-On the Client, install the libfido2 command-line tools and select a CTAP2 device supporting Ed25519 with `fido2-token -L`. On Windows set `STPT_FIDO2_TOOLS` to the absolute directory containing `fido2-cred.exe` and `fido2-assert.exe`. Linux defaults to `/usr/bin` and accepts the same directory override.
-
-1. Run `stpt keygen -i CREDENTIAL --fido-device DEVICE --label laptop`. Follow the local token prompt. The new protected descriptor contains the credential ID and public key.
-2. Give the administrator the complete printed `fido2:...` line. Install it in the intended Account file, optionally prefixed with `allow=` rights. Keep the method prefix.
-3. Run `stpt sessions ACCOUNT@HOST -i CREDENTIAL --fido-device DEVICE` and confirm presence on the token. The same options work with `connect` and `exec`. Each new authentication, including reconnect, requires a new assertion.
-
-The profile supports external Ed25519 credentials with user presence. PIN handling during enrollment belongs to the local libfido2 tool. The server trusts the administrator's enrollment decision and does not certify token make or model.
+1. Keep administrative access during the upgrade. Generate a fresh identity on each Client. Existing Ed25519 keys and FIDO2 descriptors cannot sign ML-DSA proofs. The Client never falls back to those files.
+2. Stage a replacement authorized keys file per Account. Verify each new public line separately, explicitly grant the intended rights and retain the appropriate `allow=` prefixes. Remove all legacy and `fido2:` lines before installing the file atomically with the original owner and permissions. One invalid entry disables the whole file.
+3. For certificate login, issue a new ML-DSA leaf to the authorized principal. Check each Account mapping and revocation policy. Never reuse a Server identity as a user key.
+4. Upgrade both endpoints and test a fresh login. Session creator and attachment identifiers now use SHA-256 of the user SPKI. A new key has a different fingerprint. Session access still depends on Account and rights.
 
 # Configuration
 TOML files, optional; `--config PATH` uses another file.
@@ -388,6 +481,7 @@ Command line options override the file. Unknown keys and invalid values are erro
 <summary>Server settings</summary>
 
 ```toml
+transport_profile = "baseline"   # baseline or enhanced, must match the Client
 listen = "[::]:843"   # address and UDP port; IPv6 addresses in brackets; [::] also accepts IPv4
 log_level = "info"    # error, warn, info, debug or trace; -v and -q override it
 identity_key = "/etc/stpt/server_key"   # Server key file, created if missing
@@ -403,6 +497,7 @@ exit_grace = 1   # seconds output is still sent after the program of a Session e
 <summary>Client settings</summary>
 
 ```toml
+transport_profile = "baseline"   # baseline or enhanced, must match the Server
 detach_timeout = 3600   # seconds a new Session may stay without an Attachment, then it is terminated
 max_file_size = 8589934592   # bytes per transfer, default 8 GiB
 file_timeout = 60   # seconds without file-operation progress (1–86400)
@@ -414,13 +509,21 @@ reattach_timeout = 3600   # seconds `connect` keeps trying to attach again after
 </details>
 
 # Build
-Requires Rust 1.100 or newer, installed with rustup (distribution packages are usually older), and a C compiler: `build-essential` on Debian, the Visual Studio Build Tools (C++) on Windows. The cryptographic library (AWS-LC) is compiled from C.
+Requires Rust 1.100.1 or newer, installed with rustup (distribution packages are usually older), and a C compiler: `build-essential` on Debian, the Visual Studio Build Tools (C++) on Windows. The cryptographic library (AWS-LC) is compiled from C.
 
 ```
 cargo build --release --locked
 ```
 
 The program is `target/release/stpt` (`stpt.exe` on Windows).
+
+## Debian 13 amd64
+
+Install `debhelper` alongside the build prerequisites. From the repository root run `sh packaging/debian/build.sh` as a regular user. Install the printed path with `sudo apt install /absolute/path/to/package.deb`. The package includes both roles and leaves the Server disabled on first installation.
+
+For Server use, review `/etc/stpt/server.toml` (initially UDP on `127.0.0.1:843`) and provision public keys under `/etc/stpt/authorized_keys/`. Run `sudo stpt server --fingerprint` to create the host key and obtain its fingerprint. Then run `sudo systemctl enable --now stpt.service`. Check logs with `sudo journalctl -u stpt.service`. Restart the service after changing the listen address.
+
+On a disposable Debian system with systemd, iproute2 and no previous STPT installation, run `sudo sh packaging/debian/smoke.sh /absolute/path/to/package.deb` to test installation, startup, key permissions, restart and shutdown. It leaves the package installed and the service stopped.
 
 Roadmap of the program: `docs/ROADMAP.md`.
 
@@ -468,7 +571,11 @@ The Linux Server backend requires root, usable `/dev/fuse`, `fusectl` and permis
 Each Linux Session's OS broker owns its mount namespace and releases the affected mount on revocation, granting Attachment loss or Session termination. Other Sessions keep their mounts. If the Server's FUSE worker exits during a read, the pending read fails and the Client closes the grant. An open file descriptor cannot keep the mount readable. See the [Tier RF scenario review](docs/RF_REVIEW.md).
 
 
-## TCP port forwarding (0.5.0-1)
+## TCP port forwarding
+
+Upgrade both endpoints together for forwarding with 0.7.31-0. This release
+corrects the address encoding to match protocol §18.3. Earlier builds used
+flat addresses and cannot exchange forwarding rules and flows with this build.
 
 Forwarding runs without a terminal Session. A rule and its TCP connections end when their authenticated STPT Connection ends; there is no automatic reconnect or TCP replay. Ctrl+C stops the foreground command. QUIC migration preserves the existing Connection. The command prints the actual listener address, including an allocated port when `--bind` uses port 0.
 

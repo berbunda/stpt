@@ -33,7 +33,12 @@ public static class StptProbeBatchLogon {
         if (status != 0) throw new Win32Exception((int)LsaNtStatusToWinError(status));
     }
     public static void Set(SecurityIdentifier sid, bool grant) {
-        const string name = "SeBatchLogonRight";
+        SetRight(sid, grant, "SeBatchLogonRight");
+    }
+    public static void SetService(SecurityIdentifier sid, bool grant) {
+        SetRight(sid, grant, "SeServiceLogonRight");
+    }
+    static void SetRight(SecurityIdentifier sid, bool grant, string name) {
         var right = new Right { Buffer = name, Length = (ushort)(2 * name.Length),
                                 MaximumLength = (ushort)(2 * (name.Length + 1)) };
         var bytes = new byte[sid.BinaryLength];

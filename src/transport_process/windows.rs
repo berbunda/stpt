@@ -178,7 +178,7 @@ pub(super) async fn start(
     verify_transport_member(&job, pid)?;
     tracing::debug!(pid, "transport Job membership verified");
     for text in [listen.to_string(), key.public_key().to_base64()] {
-        pipe.write_u8(text.len().try_into().map_err(err)?).await?;
+        pipe.write_u16(text.len().try_into().map_err(err)?).await?;
         pipe.write_all(text.as_bytes()).await?;
     }
     pipe.write_all(&crate::listener_broker::export(listener, pid)?)
@@ -284,7 +284,10 @@ pub(crate) fn task_entry() -> io::Result<()> {
             pipe.write_u8(1).await?;
             let mut fields = Vec::new();
             for _ in 0..2 {
-                let n = pipe.read_u8().await?;
+                let n = pipe.read_u16().await?;
+                if n > 4096 {
+                    return Err(err("oversized transport field"));
+                }
                 let mut field = vec![0; usize::from(n)];
                 pipe.read_exact(&mut field).await?;
                 fields.push(String::from_utf8(field).map_err(err)?);

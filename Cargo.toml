@@ -1,7 +1,7 @@
 [package]
 name = "stpt"
 license = "GPL-3.0-only"
-version = "0.7.24-44"
+version = "0.7.33-0"
 edition = "2024"
 rust-version = "1.100.1"
 
@@ -13,6 +13,10 @@ harness = false
 name = "binding_prototype"
 harness = false
 
+[dev-dependencies]
+# RK005 reads the published PK002 JSON without a custom JSON parser.
+serde_json = "1"
+
 [dependencies]
 # PI006: use the rustls path/CRL validator and parse explicit leaf usages and URI SANs.
 webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std", "aws-lc-rs"] }
@@ -22,8 +26,11 @@ base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 # PE003 requires BLAKE3; use its maintained reference implementation.
 blake3 = { version = "1", default-features = false, features = ["std"] }
 clap = { version = "4.6", features = ["derive"] }
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
+# RK003 derives shell scripts and roff pages from the platform's clap tree.
+clap_complete = "4.6"
+clap_mangen = "0.3.4"
+quinn = { path = "vendor/quinn", version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["aws_lc_rs", "std"] }
 serde = { version = "1", features = ["derive"] }
 socket2 = "0.6"
 tokio = { version = "1.54", features = ["fs", "io-util", "io-std", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
@@ -35,7 +42,11 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 nix = { version = "0.31.4", default-features = false, features = ["dir", "fs", "ioctl", "process", "signal", "term", "user", "socket", "uio"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Console", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_System_Pipes", "Win32_System_WindowsProgramming", "Win32_Storage_FileSystem", "Wdk_Storage_FileSystem", "Wdk_Foundation", "Win32_System_IO", "Win32_Networking_WinSock"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Services", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_SystemServices", "Win32_System_Pipes", "Win32_System_WindowsProgramming", "Win32_Storage_FileSystem", "Wdk_Storage_FileSystem", "Wdk_Foundation", "Win32_System_IO", "Win32_Networking_WinSock"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.19.0", default-features = false }
+
+# RB011 requires separate QUIC Initial protection and RFC 10024 group 0x11ed.
+[patch.crates-io]
+rustls = { path = "vendor/rustls" }

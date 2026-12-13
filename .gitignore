@@ -2,3 +2,45 @@
 /mutants.out/
 /mutants.out.old/
 /docs/DENY_REVIEW.md
+
+# Python packaging tools
+__pycache__/
+*.py[cod]
+
+# Rust tooling
+**/*.rs.bk
+/coverage/
+*.profraw
+*.profdata
+
+# Local logs
+*.log
+
+# Private keys
+id_ml_dsa
+server_key
+release-key.pem
+*.key
+*.p12
+*.pfx
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
+*~
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+vm-creds.toml
