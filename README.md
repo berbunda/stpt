@@ -525,7 +525,7 @@ For Server use, review `/etc/stpt/server.toml` (initially UDP on `127.0.0.1:843`
 
 On a disposable Debian system with systemd, iproute2 and no previous STPT installation, run `sudo sh packaging/debian/smoke.sh /absolute/path/to/package.deb` to test installation, startup, key permissions, restart and shutdown. It leaves the package installed and the service stopped.
 
-Roadmap of the program: `docs/ROADMAP.md`.
+[Program roadmap](docs_en/ROADMAP.md) · [Дорожная карта программы](docs_ru/ROADMAP-RU.md)
 
 The Client keeps file permissions separate for each terminal Attachment (RF001, 0.4.2-0). Version 0.4.4-0 adds one-time approval for requests from inside a Session. Client-initiated transfers remain available with `stpt fs`.
 
