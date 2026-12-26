@@ -316,7 +316,7 @@ See the documentation of the CryptoProvider type for more information.
     /// (<https://www.rfc-editor.org/info/rfc9001#name-initial-secrets>).
     pub(crate) fn quic_initial(&self) -> Result<quic::Suite, Error> {
         for cs in &self.cipher_suites {
-            let Some(cs) = cs.tls13() else {
+            let SupportedCipherSuite::Tls13(cs) = cs else {
                 continue;
             };
 
@@ -325,15 +325,6 @@ See the documentation of the CryptoProvider type for more information.
                     return Ok(quic_suite);
                 }
             }
-        }
-
-        // STPT RB011: QUIC v1 Initial protection is independent of traffic suites.
-        #[cfg(feature = "aws_lc_rs")]
-        if let Some(initial) = aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
-            .tls13()
-            .and_then(|suite| suite.quic_suite())
-        {
-            return Ok(initial);
         }
 
         Err(Error::General(

@@ -1,6 +1,6 @@
 # RJ005 terminal cover review
 
-STPT 0.7.29-0, 2026-12-12. The opt-in profile implements [PJ005](https://github.com/berbunda/stpt-protocol/blob/main/specs/PROTOCOL.md#keystroke-timing-pj005-draft). Both sides require a writable PTY. The Client refuses a missing selection before opening the terminal and requests cover again on automatic resume.
+STPT 0.7.29-0, 2026-12-12. The opt-in profile implements [PJ005](https://github.com/berbunda/stpt-protocol/blob/main/specs_en/PROTOCOL.md#keystroke-timing-pj005-draft). Both sides require a writable PTY. The Client refuses a missing selection before opening the terminal and requests cover again on automatic resume.
 
 ## Loopback measurements
 

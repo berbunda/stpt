@@ -1,0 +1,113 @@
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -74,6 +74,12 @@
+ 
+ /// Events queued for one Attachment before the output task waits for it.
+ const EVENT_QUEUE: usize = 8;
++
++#[cfg(test)]
++pub(crate) static PAUSE_OUTPUT: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++#[cfg(test)]
++pub(crate) static OUTPUT_FULL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+ 
+ /// How often Retention Policy is applied.
+ const REAPER_TICK: Duration = Duration::from_secs(1);
+@@ -1112,6 +1118,11 @@
+     /// longer than the stall limit is ended with TIMEOUT (§15.9).
+     async fn deliver(&self, targets: Vec<(u64, mpsc::Sender<Event>)>, event: Event) {
+         for (id, events) in targets {
++            #[cfg(test)]
++            if PAUSE_OUTPUT.load(std::sync::atomic::Ordering::SeqCst) && events.capacity() == 0 {
++                assert_eq!(events.max_capacity(), 8);
++                OUTPUT_FULL.add_permits(1);
++            }
+             let sent = timeout(self.policy.stall_limit, events.send(event.clone())).await;
+             if sent.is_err() && self.end_attachment(id, Code::Timeout) {
+                 tracing::info!(session = %self.id, attachment = id, "Attachment stalled");
+--- a/src/attachment.rs
++++ b/src/attachment.rs
+@@ -534,6 +534,11 @@
+                         request_redraw();
+                     }
+                     if exit.is_some() {
++                        break;
++                    }
++                    // Preserve cover ticks and input while pausing live consumption.
++                    #[cfg(test)]
++                    if crate::session::PAUSE_OUTPUT.load(std::sync::atomic::Ordering::SeqCst) {
+                         break;
+                     }
+                     match attachment.events.try_recv() {
+--- a/src/forwarding/server_review.rs
++++ b/src/forwarding/server_review.rs
+@@ -51,9 +51,9 @@
+         let first = file().await.unwrap();
+         let (mut term, mut output) = p.connection.open_bi().await.unwrap();
+         let cmd = if cfg!(windows) {
+-            "[Console]::WriteLine('ready'); [Console]::WriteLine('live-'+[Console]::ReadLine())"
++            "[Console]::WriteLine('ready'); $n=[Console]::ReadLine(); 1..16 | ForEach-Object { [Console]::WriteLine('part-'+$_); Start-Sleep -Milliseconds 35 }; [Console]::WriteLine('live-'+$n)"
+         } else {
+-            "echo ready; read x; echo live-$x"
++            "echo ready; read x; for i in $(seq 16); do echo part-$i; sleep 0.035; done; echo live-$x"
+         };
+         let open_pty = crate::terminal::Open {
+             cover: true,
+@@ -135,6 +135,14 @@
+                     list(tx, 9116).await;
+                     list(tx, 9117).await;
+                     BLOCKED.acquire().await.unwrap().forget();
++                    use crate::session::{OUTPUT_FULL, PAUSE_OUTPUT};
++                    use std::sync::atomic::Ordering::SeqCst;
++                    PAUSE_OUTPUT.store(true, SeqCst);
++                    let input = if cfg!(windows) { b"317\r" } else { b"317\n" };
++                    wire::write_message(&mut term, &crate::cover::cell(input), DEFAULT_MESSAGE_LIMIT)
++                        .await
++                        .unwrap();
++                    OUTPUT_FULL.acquire().await.unwrap().forget();
+                     assert!(
+                         matches!(file().await,Err(StreamError::Reset(code)) if code==Code::LimitExceeded.varint())
+                     );
+@@ -175,11 +183,14 @@
+                         extra.stopped().await.unwrap(),
+                         Some(Code::LimitExceeded.varint())
+                     );
+-                    let input = if cfg!(windows) { b"317\r" } else { b"317\n" };
+-                    wire::write_message(&mut term, &crate::cover::cell(input), DEFAULT_MESSAGE_LIMIT)
+-                        .await
+-                        .unwrap();
+-                    marker(&mut output, b"live-317").await;
++                    PAUSE_OUTPUT.store(false, SeqCst);
++                    let data = marker(&mut output, b"live-317").await;
++                    let text = String::from_utf8_lossy(&data);
++                    let mut rest = text.as_ref();
++                    for i in 1..=16 {
++                        let part = format!("part-{i}\r");
++                        rest = rest.split_once(&part).expect("missing PTY line").1;
++                    }
+                     RELEASE.add_permits(1);
+                     let mut seen = std::collections::BTreeSet::new();
+                     for _ in 0..18 {
+@@ -227,7 +238,7 @@
+             }
+         }
+         assert_eq!(request(&mut tx, &mut rx, 103).await, Code::NoError);
+-        eprintln!("joint: writer=1 queued=16 admitted=16 excess=2 kinds=1..5 drained=18");
++        eprintln!("joint: pty=8 writer=1 queued=16 admitted=16 excess=2 kinds=1..5 drained=18");
+     }
+     async fn message(r: &mut quinn::RecvStream) -> Message {
+         wire::read_message(r, DEFAULT_MESSAGE_LIMIT)
+@@ -235,11 +246,12 @@
+             .unwrap()
+             .unwrap()
+     }
+-    async fn marker(r: &mut quinn::RecvStream, expected: &[u8]) {
++    async fn marker(r: &mut quinn::RecvStream, expected: &[u8]) -> Vec<u8> {
+         let mut bytes = Vec::new();
+         while !bytes.windows(expected.len()).any(|x| x == expected) {
+             bytes.extend_from_slice(crate::cover::data(&message(r).await, true).unwrap());
+         }
++        bytes
+     }
+     async fn list(s: &mut quinn::SendStream, id: u64) {
+         wire::write_message(

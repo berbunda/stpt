@@ -1,7 +1,5 @@
 [Русская версия](../docs_ru/ROADMAP-RU.md) · [Protocol roadmap](https://berbunda.github.io/stpt-protocol/docs_en/ROADMAP/)
 
-This roadmap includes work on unreleased builds. The RL criteria link to the release requirements. Some test reports and implementation changes are pending publication.
-
 This document answers for questions:"In which order is the STPT program implemented?"
 Realisation track (R) of the roadmap (RULES.md §1.4). The protocol track (P) is in `stpt-protocol/docs_en/ROADMAP.md`.
 `← Pxxxx` names the protocol items an item depends on; it starts only once they are at least draft.
@@ -57,7 +55,7 @@ STPT 1.0 targets Windows 11 amd64 and conventional Debian-based Linux amd64 with
 - [x] RE003  <a name="RE003"></a>resume of transfers ← PE004 ➕ 2026-10-13 ✅ 2026-11-22
 - [x] RE004  <a name="RE004"></a>metadata and Windows paths ← PE005 ➕ 2026-10-13 ✅ 2026-11-22 (Windows native file service completed in 0.4.1-0; G3 resolved)
 
-Tier RE scenario review completed ✅ 2026-11-22, program 0.4.1-2: [results and limits](../docs/RE_REVIEW.md).
+Tier RE scenario review completed ✅ 2026-11-22, program 0.4.1-2: [results and limits](RE_REVIEW.md).
 
 # 6	Tier RF — Client-side File Access
 - [x] RF001  <a name="RF001"></a>permission grants on the Client ← PF001 ➕ 2026-10-13 ✅ 2026-11-24
@@ -66,7 +64,7 @@ Tier RE scenario review completed ✅ 2026-11-22, program 0.4.1-2: [results and 
 - [x] RF004  <a name="RF004"></a>directory mount on Linux (FUSE) ← PF004 ➕ 2026-10-13 ✅ 2026-11-24
 - [x] RF005  <a name="RF005"></a>Migrate the Linux mount backend to `fuser` 0.19.0, remove the obsolete `abi-7-31` feature and port the mount and `Filesystem` APIs. Verify read-only access and revocation of pending reads and open descriptors on native Linux FUSE. ← PF004 ➕ 2026-11-25 ✅ 2026-11-25
 
-Tier RF scenario review ✅ 2026-11-24, program 0.4.5-1. [Results, fixes and coverage](../docs/RF_REVIEW.md).
+Tier RF scenario review ✅ 2026-11-24, program 0.4.5-1. [Results, fixes and coverage](RF_REVIEW.md).
 
 # 7	Tier RG — Port Forwarding
 - [x] RG001  <a name="RG001"></a>local forwarding ← PG001 ➕ 2026-10-13 ✅ 2026-11-25
@@ -74,14 +72,14 @@ Tier RF scenario review ✅ 2026-11-24, program 0.4.5-1. [Results, fixes and cov
 - [x] RG003  <a name="RG003"></a>dynamic forwarding (SOCKS) ← PG003 ➕ 2026-10-13 ✅ 2026-11-25
 - [x] RG004  <a name="RG004"></a>Server forwarding policy ← PG004 ➕ 2026-10-13 ✅ 2026-11-25
 
-Tier RG full scenario review completed ✅ 2026-11-25, program 0.5.0-1. [Evidence and coverage limits](../docs/RG_REVIEW.md).
+Tier RG full scenario review completed ✅ 2026-11-25, program 0.5.0-1. [Evidence and coverage limits](RG_REVIEW.md).
 
 # 8	Tier RH — Audit
 - [x] RH001  <a name="RH001"></a>Server audit log ← PH001, PH004 ➕ 2026-10-13 ✅ 2026-11-27
 - [x] RH002  <a name="RH002"></a>terminal I/O recording ← PH002 ➕ 2026-10-13 ✅ 2026-11-28
 - [x] RH003  <a name="RH003"></a>`stpt history` ← PH003 ➕ 2026-10-13 ✅ 2026-11-28
 
-Tier RH acceptance scenarios, platform evidence and coverage limits are in [RH_REVIEW.md](../docs/RH_REVIEW.md).
+Tier RH acceptance scenarios, platform evidence and coverage limits are in [RH_REVIEW.md](RH_REVIEW.md).
 
 # 9	Tier RI — Authentication / Identity
 - [x] RI001  <a name="RI001"></a>`stpt keygen`, user key storage ← PB008 ➕ 2026-10-13 ✅ 2026-11-28
@@ -96,18 +94,18 @@ Tier RH acceptance scenarios, platform evidence and coverage limits are in [RH_R
   - 0.7.7-0 adds live user CA/CRL and grant reload plus offline `stpt cert check`.
 
 # 10	Tier RJ — Hardening
-- [x] RJ001  <a name="RJ001"></a>Server privilege separation ← PJ001 ➕ 2026-10-13 ✅ 2026-12-05 ([native acceptance and scope](../docs/RJ001_DESIGN.md#acceptance-for-0724-1))
+- [x] RJ001  <a name="RJ001"></a>Server privilege separation ← PJ001 ➕ 2026-10-13 ✅ 2026-12-05 ([native acceptance and scope](RJ001_DESIGN.md#acceptance-for-0724-1))
   - 0.7.24-0 binds the Windows listener in the supervisor and contains each restartable transport in a kill-on-close Job.
   - 0.7.24-1 completes Linux FUSE worker cleanup on broker loss.
-- [x] RJ002  <a name="RJ002"></a>fuzzing of CBOR and protocol parsing ➕ 2026-10-13 ✅ 2026-12-06 ([39 message types and verification results](../docs/ARCHITECTURE.md#rj002-message-parsing-inventory))
+- [x] RJ002  <a name="RJ002"></a>fuzzing of CBOR and protocol parsing ➕ 2026-10-13 ✅ 2026-12-06 ([39 message types and verification results](ARCHITECTURE.md#rj002-message-parsing-inventory))
 - [x] RJ003  <a name="RJ003"></a>Client escape-sequence protection ← PJ003 ➕ 2026-10-13 ✅ 2026-12-09
-  - Completed in 0.7.24-51 on Windows and Ubuntu. [Interactive results, replay and resume regressions, and live emulator checks](../docs/RJ003_REVIEW.md).
+  - Completed in 0.7.24-51 on Windows and Ubuntu. [Interactive results, replay and resume regressions, and live emulator checks](RJ003_REVIEW.md).
 - [x] RJ004  <a name="RJ004"></a>sandboxing (seccomp, landlock) ➕ 2026-10-13 ✅ 2026-12-12
-  - Linux restartable public transport confined in 0.7.24-52. Linux authorization service confined in 0.7.24-53. Linux TLS signer confined in 0.7.24-54. Linux Session OS broker confined after command launch in 0.7.24-55. Linux Server / supervisor confined in both transport modes in 0.7.24-56. Linux Connection parser workers add Landlock to their seccomp profile in 0.7.28-1. [Linux regression results](../docs/RJ004_REVIEW.md)
-- [x] RJ005  <a name="RJ005"></a>keystroke timing obfuscation ← PJ005 ➕ 2026-10-13 ✅ 2026-12-12 ([0.7.29-0 measurements and checks](../docs/RJ005_REVIEW.md))
-- [x] RJ006  <a name="RJ006"></a>dependency audit ➕ 2026-10-13 ✅ 2026-11-29 ([0.7.7-2 results](../docs/RJ006_REVIEW.md))
-  - Run `cargo deny --locked check` with the repository's [deny.toml](../deny.toml) against the current lockfile for Windows and Linux. Record findings and the rationale for any exceptions. See the [earlier dependency review](../docs/DENY_REVIEW_1.md).
-- [x] RJ007  <a name="RJ007"></a>mutation testing with `cargo mutants` ➕ 2026-11-29 ✅ 2026-11-29 ([RI006–RI007 results](../docs/RJ007_REVIEW.md))
+  - Linux restartable public transport confined in 0.7.24-52. Linux authorization service confined in 0.7.24-53. Linux TLS signer confined in 0.7.24-54. Linux Session OS broker confined after command launch in 0.7.24-55. Linux Server / supervisor confined in both transport modes in 0.7.24-56. Linux Connection parser workers add Landlock to their seccomp profile in 0.7.28-1. [Linux regression results](RJ004_REVIEW.md)
+- [x] RJ005  <a name="RJ005"></a>keystroke timing obfuscation ← PJ005 ➕ 2026-10-13 ✅ 2026-12-12 ([0.7.29-0 measurements and checks](RJ005_REVIEW.md))
+- [x] RJ006  <a name="RJ006"></a>dependency audit ➕ 2026-10-13 ✅ 2026-11-29 ([0.7.7-2 results](RJ006_REVIEW.md))
+  - Run `cargo deny --locked check` with the repository's [deny.toml](../deny.toml) against the current lockfile for Windows and Linux. Record findings and the rationale for any exceptions. See the [earlier dependency review](DENY_REVIEW_1.md).
+- [x] RJ007  <a name="RJ007"></a>mutation testing with `cargo mutants` ➕ 2026-11-29 ✅ 2026-11-29 ([RI006–RI007 results](RJ007_REVIEW.md))
   - Start with Server identity verification and Account authorization (RI006–RI007). Record the revision, scope and surviving mutations. Add regression tests for observable behavior that the suite missed and rerun the affected mutations.
 
 # 11	Tier RK — Packaging / Deployment
@@ -125,21 +123,21 @@ Tier RH acceptance scenarios, platform evidence and coverage limits are in [RH_R
 Apply the [program release criteria](https://github.com/berbunda/stpt-protocol/blob/main/docs_en/RELEASE_CRITERIA.md) to the same candidate throughout. Repeat affected checks after changes.
 
 - [ ] RL001  <a name="RL001"></a>align the release candidate, defaults, help, configuration and packaging with the approved wire version ([A1](https://berbunda.github.io/stpt-protocol/docs_en/RELEASE_CRITERIA/#A1)) ← PL004, PL005, PL008 ➕ 2026-12-14
-- [ ] RL002  <a name="RL002"></a>verify both roles, profiles, gates and conformance across all four Windows 11 and Debian-based Linux Client/Server pairs ([A2](https://berbunda.github.io/stpt-protocol/docs_en/RELEASE_CRITERIA/#A2)) ← PK003, PL006 ➕ 2026-12-14
-- [x] RL003  <a name="RL003"></a>run failure, security and resource recovery regressions and resolve findings ([A3](https://berbunda.github.io/stpt-protocol/docs_en/RELEASE_CRITERIA/#A3)) ← PL007 ➕ 2026-12-14 ✅ 2026-12-19
+- [ ] RL002  <a name="RL002"></a>verify both roles, profiles, gates and conformance across all four Windows 11 and Debian-based Linux Client/Server pairs ([A2](RL002_REVIEW.md)) ← PK003, PL006 ➕ 2026-12-14
+- [x] RL003  <a name="RL003"></a>run failure, security and resource recovery regressions and resolve findings ([A3](RL003_REVIEW.md)) ← PL007 ➕ 2026-12-14 ✅ 2026-12-19
   - Verify global and per-source pre-authentication bounds, signer saturation and recovery in both transport modes ([PL007 finding](https://github.com/berbunda/stpt-protocol/blob/main/docs_en/PL007_REVIEW.md)).
-- [x] RL004  <a name="RL004"></a>verify installation, draft upgrade, trust and state migration, service recovery and rollback on both platforms ([A4](https://berbunda.github.io/stpt-protocol/docs_en/RELEASE_CRITERIA/#A4)) ← PL004 ➕ 2026-12-14 ✅ 2026-12-20
-- [ ] RL005  <a name="RL005"></a>reproduce builds, verify release signatures and tamper rejection and prepare distribution and upgrade documentation [(A5)](https://berbunda.github.io/stpt-protocol/docs_en/RELEASE_CRITERIA/#A5) ← PK004 ➕ 2026-12-14
+- [x] RL004  <a name="RL004"></a>verify installation, draft upgrade, trust and state migration, service recovery and rollback on both platforms ([A4](RL004_REVIEW.md)) ← PL004 ➕ 2026-12-14 ✅ 2026-12-20
+- [ ] RL005  <a name="RL005"></a>reproduce builds, verify release signatures and tamper rejection and prepare distribution and upgrade documentation [(A5)](RL005_REVIEW.md) ← PK004 ➕ 2026-12-14
 - [ ] RL006  <a name="RL006"></a>record the A1–A5 decision and publish approved STPT 1.0.0-0 artifacts and evidence (RL001–RL005) ← PL008 ➕ 2026-12-14
-- [x] RL007  <a name="RL007"></a>enforce REQUEST_RESULT error scope in the Client and parser tests. Verify close and continued use with a controlled peer on both wire versions before PL008 approval ([finding 1](https://github.com/berbunda/stpt-protocol/blob/main/docs_en/PL008_DECISION.md#finding-1--wrong-error-scope)) ← PL003, PL005 ➕ 2026-12-14 ✅ 2026-12-17 (`TESTS.md`)
+- [x] RL007  <a name="RL007"></a>enforce REQUEST_RESULT error scope in the Client and parser tests. Verify close and continued use with a controlled peer on both wire versions before PL008 approval ([finding 1](https://github.com/berbunda/stpt-protocol/blob/main/docs_en/PL008_DECISION.md#finding-1--wrong-error-scope)) ← PL003, PL005 ➕ 2026-12-14 ✅ 2026-12-17 ([results](TESTS.md#rl007-request-result-scope))
 
-- [x] RL008  <a name="RL008"></a>extend Quinn admission and ALPN regressions ← PB013, PL007 ➕ 2026-12-16 ✅ 2026-12-17
-- [x] RL009  <a name="RL009"></a>verify Connection isolation on a shared UDP address ← PL007 ➕ 2026-12-16 ✅ 2026-12-19
-- [x] RL010  <a name="RL010"></a>verify handshake cleanup and recovery with RL003 ← PL007 ➕ 2026-12-16 ✅ 2026-12-19
-- [x] RL011  <a name="RL011"></a>derive reproducible Quinn and rustls patches from published crates ← PK004 ➕ 2026-12-16 ✅ 2026-12-19
-- [x] RL012  <a name="RL012"></a>automate vendored source verification for RL005 ← PK004 ➕ 2026-12-16 ✅ 2026-12-19
-- [x] RL013  <a name="RL013"></a>document patch assumptions and dependency upgrades ← PL007, PK004 ➕ 2026-12-16 ✅ 2026-12-19
-- [x] RL014  <a name="RL014"></a>resolve confirmed transport patch findings from RL008–RL013 ← PL007, PK004 ➕ 2026-12-16 ✅ 2026-12-19
+- [x] RL008  <a name="RL008"></a>extend [Quinn admission and ALPN regressions](RL008_REVIEW.md#rl008) ← PB013, PL007 ➕ 2026-12-16 ✅ 2026-12-17
+- [x] RL009  <a name="RL009"></a>verify [Connection isolation on a shared UDP address](RL008_REVIEW.md#rl009) ← PL007 ➕ 2026-12-16 ✅ 2026-12-19
+- [x] RL010  <a name="RL010"></a>verify [handshake cleanup and recovery](RL008_REVIEW.md#rl010) with RL003 ← PL007 ➕ 2026-12-16 ✅ 2026-12-19
+- [x] RL011  <a name="RL011"></a>derive [reproducible Quinn and rustls patches](RL008_REVIEW.md#rl011) from published crates ← PK004 ➕ 2026-12-16 ✅ 2026-12-19
+- [x] RL012  <a name="RL012"></a>automate [vendored source verification](RL008_REVIEW.md#rl012) for RL005 ← PK004 ➕ 2026-12-16 ✅ 2026-12-19
+- [x] RL013  <a name="RL013"></a>document [patch assumptions and dependency upgrades](RL008_REVIEW.md#rl013) ← PL007, PK004 ➕ 2026-12-16 ✅ 2026-12-19
+- [x] RL014  <a name="RL014"></a>resolve [confirmed transport patch findings](RL008_REVIEW.md#rl014) from RL008–RL013 ← PL007, PK004 ➕ 2026-12-16 ✅ 2026-12-19
 
 # 13	After 1.0
 

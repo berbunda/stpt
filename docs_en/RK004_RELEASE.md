@@ -6,6 +6,8 @@ the byte comparison. The release key is independent of every STPT deployment.
 
 ## Two clean builds
 
+For RL005 run `python -B tools/verify_vendor.py` from the repository root in each checkout before building. Keep the output with the build records. On failure, stop release preparation and inspect the reported file. See [RL012](RL008_REVIEW.md#rl012) for prerequisites and archive selection.
+
 Use two clean checkouts of the same reviewed revision with identical source
 bytes, including `vendor/` and `Cargo.lock`. Keep the toolchain, SDK, package
 versions and environment fixed across builds. Start with empty target
@@ -14,11 +16,18 @@ scripts use the packaging epoch 1767225600 (2026-01-01 UTC) by default. If
 overriding `SOURCE_DATE_EPOCH`, record and reuse the same integer in both builds.
 The Debian changelog and package timestamps use this epoch.
 
-* On Windows x64 run `pwsh -NoProfile -File packaging/windows/build.ps1`
-  with Rust 1.100.1 MSVC and Visual Studio C++ Build Tools. Collect
-  `target/release/stpt.exe`. The linker uses `/Brepro`. Keep Rust and Cargo
-  installation paths identical, including short names. Compiler and native
-  AWS-LC diagnostics can embed them. Use neutral paths on release builders.
+* On Windows x64 install Rust 1.100.1 MSVC, Visual Studio C++ Build Tools
+  and Python 3.11+. Before populating the cache, set an absolute path
+  outside user profiles, e.g. `$env:CARGO_HOME = 'D:\stpt-cache'`. Keep the
+  path and short names fixed between builds. AWS-LC embeds native source
+  paths from the cache. The script remaps Rust's sysroot and checks the
+  finished executable for profile paths. For a new cache run
+  `cargo fetch --locked` with registry access and prepare both RL012 archives.
+  Then set `$env:CARGO_NET_OFFLINE = 'true'`, verify vendor and run
+  `pwsh -NoProfile -File packaging/windows/build.ps1`. Exclude the output
+  from release on any nonzero exit. Collect `target/release/stpt.exe`.
+  The linker uses `/Brepro`. To test line endings, repeat in another clean
+  tree with the opposite `core.autocrlf` setting at checkout and compare bytes.
 * On Debian amd64 run `sh packaging/debian/build.sh` with Rust 1.100.1,
   GCC, cmake, pkg-config, libfuse3-dev and debhelper. Use paths without
   whitespace. Collect `target/release/stpt` and the printed `.deb`. Rust and

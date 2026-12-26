@@ -1,0 +1,23 @@
+--- a/src/forwarding/review.rs
++++ b/src/forwarding/review.rs
+@@ -738,15 +738,16 @@
+ async fn zero_receive_credit_cancellation_interrupts_success_and_failure_ready() {
+     for allowed in [true, false] {
+         timeout(WAIT, async {
+-            let key = crate::identity::ServerKey::generate();
++            let profile = crate::tls::TransportProfile::Enhanced;
++            let key = crate::identity::ServerKey::generate_for(profile.algorithm());
+             let endpoint = crate::quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap();
+             let addr = endpoint.local_addr().unwrap();
+             let client_endpoint = crate::quic::client(addr).unwrap();
+-            let check = crate::tls::ServerKeyCheck::new(crate::tls::Expected {
++            let check = crate::tls::ServerKeyCheck::for_profile(crate::tls::Expected {
+                 stored: Some(key.public_key()),
+                 fingerprint: None,
+-            });
+-            let crypto = crate::quic::client_crypto(crate::tls::client_config(check));
++            }, profile);
++            let crypto = crate::quic::client_crypto(crate::tls::client_config_with(profile.provider(), check));
+             let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+             let mut transport = quinn::TransportConfig::default();
+             transport.stream_receive_window(0u32.into());

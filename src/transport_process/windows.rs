@@ -120,7 +120,7 @@ pub(super) async fn start(
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        include_str!("start_network.ps1"),
+        include_str!(concat!(env!("OUT_DIR"), "/start_network.ps1")),
     ])
     .env("STPT_SID", sid)
     .env("STPT_INSTANCE", instance.to_string())

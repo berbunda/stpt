@@ -1,11 +1,8 @@
-//! Destination of a Connection: `account@host[:port]`; Server address: `host[:port]`.
+//! Destination of a Connection: `account@host:port`; Server address: `host:port`.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr};
 use std::str::FromStr;
-
-/// Default STPT port (PROTOCOL.md §6.6).
-pub const DEFAULT_PORT: u16 = 843;
 
 /// Maximum length of an Account name in bytes (PROTOCOL.md §13.4).
 const MAX_ACCOUNT_LEN: usize = 256;
@@ -41,7 +38,7 @@ pub enum ParseError {
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::MissingAccount => "expected account@host[:port]",
+            Self::MissingAccount => "expected account@host:port",
             Self::AccountTooLong => "account name is longer than 256 bytes",
             Self::AccountControlChar => "account name contains a control character",
             Self::MissingHost => "host is empty",
@@ -118,7 +115,7 @@ impl FromStr for Address {
             return Err(ParseError::MissingHost);
         }
         let port = match port {
-            None => DEFAULT_PORT,
+            None => return Err(ParseError::InvalidPort),
             Some(p) => match p.parse::<u16>() {
                 Ok(n) if n != 0 => n,
                 _ => return Err(ParseError::InvalidPort),
@@ -159,11 +156,10 @@ mod tests {
     }
 
     #[test]
-    fn host_with_default_port() {
-        assert_eq!(
-            "alice@example.org".parse(),
-            Ok(dest("alice", "example.org", DEFAULT_PORT))
-        );
+    fn port_is_required() {
+        for s in ["alice@example.org", "alice@127.0.0.1", "alice@[::1]"] {
+            assert_eq!(s.parse::<Destination>(), Err(ParseError::InvalidPort));
+        }
     }
 
     #[test]
@@ -177,10 +173,6 @@ mod tests {
     #[test]
     fn ipv6_in_brackets() {
         assert_eq!(
-            "alice@[::1]".parse(),
-            Ok(dest("alice", "::1", DEFAULT_PORT))
-        );
-        assert_eq!(
             "alice@[fe80::1]:900".parse(),
             Ok(dest("alice", "fe80::1", 900))
         );
@@ -189,17 +181,17 @@ mod tests {
     #[test]
     fn account_with_at_sign() {
         assert_eq!(
-            "bob@corp@host".parse(),
-            Ok(dest("bob@corp", "host", DEFAULT_PORT))
+            "bob@corp@host:2222".parse(),
+            Ok(dest("bob@corp", "host", 2222))
         );
     }
 
     #[test]
     fn address_is_normalized() {
         let address = |s: &str| s.parse::<Address>().unwrap().to_string();
-        assert_eq!(address("Server.Example.ORG"), "server.example.org:843");
+        assert_eq!(address("Server.Example.ORG:843"), "server.example.org:843");
         assert_eq!(address("[0:0:0::1]:900"), "[::1]:900");
-        assert_eq!(address("[FE80::A]"), "[fe80::a]:843");
+        assert_eq!(address("[FE80::A]:843"), "[fe80::a]:843");
         assert_eq!(address("192.168.0.1:22"), "192.168.0.1:22");
     }
 
@@ -229,8 +221,8 @@ mod tests {
 
     #[test]
     fn account_length_limit() {
-        let ok = format!("{}@h", "a".repeat(MAX_ACCOUNT_LEN));
-        let long = format!("{}@h", "a".repeat(MAX_ACCOUNT_LEN + 1));
+        let ok = format!("{}@h:1", "a".repeat(MAX_ACCOUNT_LEN));
+        let long = format!("{}@h:1", "a".repeat(MAX_ACCOUNT_LEN + 1));
         assert!(ok.parse::<Destination>().is_ok());
         assert_eq!(long.parse::<Destination>(), Err(ParseError::AccountTooLong));
     }

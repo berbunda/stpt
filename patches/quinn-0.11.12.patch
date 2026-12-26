@@ -1,0 +1,127 @@
+diff --git a/examples/README.md b/examples/README.md
+index 4baf9333690a62f742f8e9d868645e16e136bfcb..3840494be7a221803b06ad577a5c21d7bac9d1c3 100644
+--- a/examples/README.md
++++ b/examples/README.md
+@@ -4,8 +4,8 @@ The `server` and `client` examples demonstrate fetching files using a HTTP-like
+ 
+ 1. Server (`server.rs`)
+ 
+-The server listens for any client requesting a file. 
+-If the file path is valid and allowed, it returns the contents. 
++The server listens for any client requesting a file.
++If the file path is valid and allowed, it returns the contents.
+ 
+ Open up a terminal and execute:
+ 
+@@ -15,8 +15,8 @@ $ cargo run --example server ./
+ 
+ 2. Client (`client.rs`)
+ 
+-The client requests a file and prints it to the console. 
+-If the file is on the server, it will receive the response. 
++The client requests a file and prints it to the console.
++If the file is on the server, it will receive the response.
+ 
+ In a new terminal execute:
+ 
+@@ -73,7 +73,7 @@ thousands of peers or if you have a
+ Additionally, QUIC servers and clients can both operate on the same UDP socket.
+ This example demonstrates how to make multiple outgoing connections on a single UDP socket.
+ 
+-```text 
++```text
+ $ cargo run --example single_socket
+ ```
+ 
+diff --git a/src/connection.rs b/src/connection.rs
+index ff449dd65a5627c916048292320de8e81f20e16b..eb7c807f4ca1c7dd1d219cdacf220f1318bb614c 100644
+--- a/src/connection.rs
++++ b/src/connection.rs
+@@ -271,6 +271,17 @@ impl Future for ConnectionDriver {
+         conn.forward_endpoint_events();
+         conn.forward_app_events(&self.conn.shared);
+ 
++        // A failed ALPN selection cannot produce successful handshake data.
++        // Only a local TLS error may release this close, never a peer close.
++        if conn.awaiting_client_hello
++            && matches!(&conn.error, Some(ConnectionError::TransportError(e))
++                if e.code == proto::TransportErrorCode::crypto(120))
++            && conn.socket.allow_alpn_close()
++        {
++            conn.awaiting_client_hello = false;
++            keep_going = true;
++        }
++
+         if !conn.inner.is_drained() {
+             if keep_going {
+                 // If the connection hasn't processed all tasks, schedule it again
+@@ -907,6 +918,7 @@ impl ConnectionRef {
+     ) -> Self {
+         Self(Arc::new(ConnectionInner {
+             state: Mutex::new(State {
++                awaiting_client_hello: conn.side().is_server() && socket.silent_until_client_hello(),
+                 inner: conn,
+                 driver: None,
+                 handle,
+@@ -1010,11 +1022,21 @@ pub(crate) struct State {
+     send_buffer: Vec<u8>,
+     /// We buffer a transmit when the underlying I/O would block
+     buffered_transmit: Option<proto::Transmit>,
++    awaiting_client_hello: bool,
+ }
+ 
+ impl State {
+     fn drive_transmit(&mut self, cx: &mut Context) -> io::Result<bool> {
+         let now = self.runtime.now();
++        if self.awaiting_client_hello {
++            let Some(data) = self.inner.crypto_session().handshake_data() else {
++                return Ok(false);
++            };
++            if !self.socket.accepts_handshake(data.as_ref()) {
++                return Ok(false);
++            }
++            self.awaiting_client_hello = false;
++        }
+         let mut transmits = 0;
+ 
+         let max_datagrams = self
+diff --git a/src/endpoint.rs b/src/endpoint.rs
+index 1bf82c0ed88f9af8b6b48a655f4a5b3a4140ce10..641a5c572048baaf872ab520350fa2f9065c4e14 100644
+--- a/src/endpoint.rs
++++ b/src/endpoint.rs
+@@ -561,6 +561,9 @@ impl Drop for State {
+ }
+ 
+ fn respond(transmit: proto::Transmit, response_buffer: &[u8], socket: &dyn AsyncUdpSocket) {
++    if socket.silent_until_client_hello() {
++        return;
++    }
+     // Send if there's kernel buffer space; otherwise, drop it
+     //
+     // As an endpoint-generated packet, we know this is an
+diff --git a/src/runtime.rs b/src/runtime.rs
+index c583affc100bb14c1ba0c31a44d47932c68b64cc..12543a7fd0467289370aeb761ae6344dfc261d19 100644
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -40,6 +40,21 @@ pub trait AsyncTimer: Send + Debug + 'static {
+ 
+ /// Abstract implementation of a UDP socket for runtime independence
+ pub trait AsyncUdpSocket: Send + Sync + Debug + 'static {
++    /// Suppress stateless responses and wait for TLS handshake data before replying.
++    fn silent_until_client_hello(&self) -> bool {
++        false
++    }
++
++    /// Decide whether the negotiated handshake data permits a first response.
++    fn accepts_handshake(&self, _data: &dyn std::any::Any) -> bool {
++        true
++    }
++
++    /// Allow a locally generated TLS no_application_protocol close after share validation.
++    fn allow_alpn_close(&self) -> bool {
++        false
++    }
++
+     /// Create a [`UdpPoller`] that can register a single task for write-readiness notifications
+     ///
+     /// A `poll_send` method on a single object can usually store only one [`Waker`] at a time,

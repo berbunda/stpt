@@ -160,7 +160,8 @@ impl SystemAccounts {
 impl Accounts for SystemAccounts {
     #[cfg(unix)]
     fn exists(&self, name: &str) -> bool {
-        matches!(nix::unistd::User::from_name(name), Ok(Some(user)) if !self.deny_root || !user.uid.is_root())
+        crate::authorization_service::account_uid(name)
+            .is_some_and(|uid| !self.deny_root || !uid.is_root())
     }
 
     /// Windows deliberately serves only its exact current process Account.

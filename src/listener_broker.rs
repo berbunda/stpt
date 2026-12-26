@@ -27,7 +27,11 @@ async fn bootstrap(addr: SocketAddr) -> io::Result<(u32, UdpSocket)> {
     #[cfg(not(target_os = "linux"))]
     let image = std::env::current_exe()?;
     let mut cmd = tokio::process::Command::new(image);
-    cmd.arg(ROLE).arg(addr.to_string()).kill_on_drop(true);
+    // The parent reports a single bind error, including in quiet mode.
+    cmd.arg(ROLE)
+        .arg(addr.to_string())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     let channel = {
         use std::os::{fd::OwnedFd, unix::net::UnixStream};
         let (reader, writer) = UnixStream::pair()?;

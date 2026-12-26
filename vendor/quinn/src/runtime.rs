@@ -50,6 +50,11 @@ pub trait AsyncUdpSocket: Send + Sync + Debug + 'static {
         true
     }
 
+    /// Allow a locally generated TLS no_application_protocol close after share validation.
+    fn allow_alpn_close(&self) -> bool {
+        false
+    }
+
     /// Create a [`UdpPoller`] that can register a single task for write-readiness notifications
     ///
     /// A `poll_send` method on a single object can usually store only one [`Waker`] at a time,

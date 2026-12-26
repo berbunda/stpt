@@ -1,0 +1,271 @@
+"""Check RL002 occurrence coverage against the sibling PL006 index and local results."""
+import csv
+import hashlib
+import itertools
+import json
+import re
+import subprocess
+import sys
+from collections import Counter
+from datetime import datetime
+from pathlib import Path, PureWindowsPath
+
+ROOT = Path(__file__).resolve().parents[1]
+DOCS = ROOT / "docs_en"
+PROTOCOL = ROOT.parent / "stpt-protocol" / "docs_en"
+
+
+def check(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def verify_matrix(result, folder, platforms, cells):
+    observed = [(r["client"], r["server"], r["profile"]) for r in result["matrix"]]
+    check(sorted(observed) == sorted(cells), "Missing or duplicate pairing")
+    for row in result["matrix"]:
+        check(row["cli"] == "PASS", row)
+    if "--logs" not in sys.argv:
+        return
+    for name, digest in result["tools_sha256"].items():
+        check(hashlib.sha256((ROOT / "tools" / name).read_bytes()).hexdigest() == digest, name)
+    for name, digest in result["sha256"].items():
+        with (folder / name).open("rb") as f:
+            check(hashlib.file_digest(f, "sha256").hexdigest() == digest, name)
+    for row in result["matrix"]:
+        log = (folder / row["log"]).read_text(encoding="utf-8-sig").splitlines()
+        for os, binary in zip(platforms, ("stpt.exe", "stpt")):
+            check(f"{os} stpt {result['version']} {result['sha256'][binary]}" in log, binary)
+        for marker in ("START", "PASS"):
+            check(log.count(marker + " {profile} {client} -> {server}".format(**row)) == 1, row)
+
+
+def verify_firewall(result, folder):
+    firewall = result["firewall"]
+    tags = ["before", "Windows-baseline", "Windows-enhanced", "Debian-baseline",
+            "Debian-enhanced", "after"]
+    expected = {f"fw-{tag}.json" for tag in tags} | {"fw-events.json", "udp-live.json"}
+    check(expected <= result["sha256"].keys(), "Incomplete firewall evidence")
+    if "--logs" not in sys.argv:
+        return
+    stamps = {}
+    events = json.loads((folder / "fw-events.json").read_text(encoding="utf-8-sig"))
+    live = json.loads((folder / "udp-live.json").read_text(encoding="utf-8-sig"))
+    for tag in tags:
+        name = f"fw-{tag}.json"
+        snap = json.loads((folder / name).read_text(encoding="utf-8-sig"))
+        check(events["exe"] == live["exe"] == snap["exe"], "Unexpected firewall program")
+        check(PureWindowsPath(snap["exe"]).as_posix().endswith("/target/rl002/bin22/stpt.exe"), name)
+        check(snap["sha256"] == result["sha256"]["stpt.exe"], name)
+        stamp = datetime.fromisoformat(snap["time"])
+        check(not stamps or stamp > max(stamps.values()), name)
+        stamps[tag] = stamp
+        for key in ("service", "networks", "profiles", "rules"):
+            check(snap[key] == firewall[key], f"{name} {key}")
+    for key, tag in (("start", "before"), ("end", "after")):
+        check(events[key] == firewall[key] and datetime.fromisoformat(events[key]) == stamps[tag],
+              "Firewall event window mismatch")
+    check(len(events["events"]) == events["count"] == firewall["matching_events"], "Event count")
+    check(stamps["before"] < datetime.fromisoformat(live["time"]) < stamps["Windows-baseline"],
+          "Unexpected UDP sample time")
+    check(any(s["LocalAddress"] == "127.0.0.1" and s["OwningProcess"] in live["ids"]
+              for s in live["udp"]), "Missing loopback socket")
+
+
+def verify_followup(history, folder):
+    logs = history["followup"]["logs"]
+    expected = {"clean-win.log", "clean-win-extra.log", "l-clean21.log"}
+    expected.update(f"{prefix}-{suffix}.log"
+                    for prefix in ("w", "l", "combined-w", "suite-l")
+                    for suffix in ("base", "plus"))
+    check(set(logs) == expected, "Incomplete followup inventory")
+    for name, entry in logs.items():
+        data = (folder / name).read_bytes()
+        check(hashlib.sha256(data).hexdigest() == entry["sha256"], name)
+        log = data.decode("utf-8-sig")
+        summaries = re.findall(r"^test result: (.*)$", log, re.M)
+        if name == "clean-win.log":
+            # Two child processes report before the parent suite finishes.
+            check(len(summaries) == 3 and all(
+                line.startswith("ok. 1 passed; 0 failed; 0 ignored;") for line in summaries[:2]
+            ), f"{name} child runs")
+            summaries = summaries[2:]
+        check(summaries and len(summaries) == len(entry["runs"]), f"{name} run count")
+        for summary, run in zip(summaries, entry["runs"]):
+            check(summary.startswith("ok. {passed} passed; 0 failed; {ignored} ignored;".format(**run)),
+                  f"{name} summary")
+        if name.endswith(("-base.log", "-plus.log")):
+            profile = "Baseline" if name.endswith("-base.log") else "Enhanced"
+            check(entry["profile"] == profile, f"{name} profile")
+            passed = re.findall(r"^test (\S+) \.\.\. ok\r?$", log, re.M)
+            check(len(passed) == sum(run["passed"] for run in entry["runs"])
+                  and Counter(passed) == Counter(entry["tests"]), f"{name} tests")
+    for section, count in (("reattach", 2), ("joint_native_cli", 6)):
+        digests = history[section]["logs_sha256"]
+        check(len(digests) == count, f"{section} log count")
+        for name, digest in digests.items():
+            check(hashlib.sha256((folder / name).read_bytes()).hexdigest() == digest, name)
+
+
+def integration_results(log):
+    targets = {"auth", "binding_prototype", "certificates", "cli_reference", "config",
+               "fido_cli", "forwarding", "fs", "logging", "roles", "terminal", "trust"}
+    parts = re.split(r"^ +Running tests/(\w+)\.rs .*?$", log, flags=re.M)
+    names = parts[1::2]
+    check(len(names) == len(targets) and set(names) == targets, "Integration target inventory")
+    failures = re.findall(r"^error: test failed, to rerun pass `--test (\w+)`$", log, re.M)
+    if failures:
+        listed = re.findall(r"^ +`--test (\w+)`$", log, re.M)
+        check(sorted(failures) == sorted(listed) and set(failures) <= targets and
+              f"error: {len(failures)} targets failed:" in log and "RL002_INTEGRATION_OK" not in log,
+              "Incomplete integration failure report")
+    else:
+        check(log.rstrip().endswith("RL002_INTEGRATION_OK") and "error:" not in log,
+              "Missing successful script exit")
+    results = {}
+    for name, section in zip(names, parts[2::2]):
+        if name in {"binding_prototype", "fido_cli"}:
+            if name == "binding_prototype" and name not in failures:
+                for role in ("server-isolation", "scenario"):
+                    check(f"RJ001: {role} passed" in section, role)
+            results[name] = "FAILED" if name in failures else "PASS"
+            continue
+        summaries = re.findall(
+            r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;",
+            section, re.M)
+        check(len(summaries) == 1, f"{name} summary count")
+        status, passed, failed, ignored = summaries[0]
+        check((status == "FAILED") == (name in failures) == (int(failed) > 0),
+              f"{name} status mismatch")
+        results[name] = dict(passed=int(passed), failed=int(failed), ignored=int(ignored))
+    return results
+
+
+def verify_linux(history, rows):
+    result = history["linux_22"]
+    check(result["version"] == history["handshake_22"]["version"], "Linux revision")
+    check(result["sha256"]["source.tar"] == history["handshake_22"]["sha256"]["source.tar"],
+          "Linux source archive")
+    expected = {"L441.1": "SHARED", "L448.1": "SAMPLE", "L502.1": "SHARED",
+                "L502.2": "SHARED", "L666.1": "SHARED", "L666.2": "SAMPLE"}
+    check({r[0]: r[7] for r in rows if r[0] in expected} == result["occurrences"] == expected,
+          "Linux HELLO ledger mismatch")
+    forwarding = {"L1574.1": "SOURCE", "L1636.1": "SAMPLE", "L1636.2": "SOURCE",
+                  "L1638.1": "SOURCE", "L1638.2": "SAMPLE", "L1638.3": "SHARED"}
+    reviewed = {r[0]: r for r in rows if r[0] in forwarding}
+    check({key: row[7] for key, row in reviewed.items()} == forwarding,
+          "Linux capability ledger mismatch")
+    suites = {"clean.log", "debian.log", "audit-root.log", "nonroot.log",
+              "extra.log", "native.log", "hello.log"}
+    check(set(result["suites"]) == suites and
+          suites | {"source.tar", "rl002-hello.rs", "packages.log"} <= result["sha256"].keys(),
+          "Incomplete Debian suite inventory")
+    if "--logs" not in sys.argv:
+        return
+    folder = ROOT / "target/rl002/linux22"
+    initial = result["integration"]
+    check(initial["log"] == "integration.log" and initial["log"] in result["sha256"],
+          "Missing original integration log")
+    original = integration_results((folder / initial["log"]).read_text(encoding="utf-8-sig"))
+    check(original == initial["targets"] and initial["failed_targets"] ==
+          sum(v == "FAILED" if isinstance(v, str) else v["failed"] > 0 for v in original.values()),
+          "Original integration result mismatch")
+    passed = set(re.findall(r"^test (\S+) \.\.\. ok$",
+                            (folder / "nonroot.log").read_text(encoding="utf-8"), re.M))
+    tests = {
+        "L1636.1": "forwarding::tests::negotiation_does_not_widen_authority",
+        "L1638.2": "forwarding::runtime::review::live_rule_and_flow_limits_are_enforced_at_connection_account_and_global_scope",
+        "L1638.3": "forwarding::runtime::review::stream_credit_starvation_is_bounded_and_rule_cancel_releases_listener",
+    }
+    for key, test in tests.items():
+        check(test in passed and reviewed[key][9] == test.split("::")[-1],
+              f"{key} missing forwarding test {test}")
+    for name, digest in result["sha256"].items():
+        check(hashlib.sha256((folder / name).read_bytes()).hexdigest() == digest, name)
+    check((ROOT / "tools/rl002-hello.rs").read_bytes() == (folder / "rl002-hello.rs").read_bytes(),
+          "HELLO fixture mismatch")
+    for name, summary in result["suites"].items():
+        check(name in result["sha256"], name)
+        log = (folder / name).read_text(encoding="utf-8")
+        summaries = re.findall(r"^test result: (.+)$", log, re.M)
+        check(summaries and summaries[-1].startswith(
+            "{status}. {passed} passed; {failed} failed; {ignored} ignored;".format(**summary)), name)
+        if summary["failed"]:
+            check("rh001_authenticated_event_review ... FAILED" in log and "Reset(7)" in log, name)
+        if name == "hello.log":
+            check("1024 offers, 2048 answers, largest payload 57" in log, name)
+            for test in ("version_width", "grease_only", "offer_subsets", "announced_limits"):
+                check(f"test hello::rl002_hello::{test} ... " in log, test)
+    print("Verified Debian -22 suites, root audit failure and HELLO evidence")
+
+
+def main():
+    subprocess.run([sys.executable, PROTOCOL / "check_pl006.py"], check=True)
+    index = (PROTOCOL / "PL006_INDEX.md").read_text(encoding="utf-8")
+    expected = []
+    for line, section, marks in re.findall(
+            r"^\| \[(\d+)\]\([^)]*\) \| (\S+) \| ([MN ]+) \|", index, re.M):
+        for ordinal, mark in enumerate(marks.split(), 1):
+            expected.append([f"L{line}.{ordinal}", mark, section])
+    with (DOCS / "RL002_PL006.csv").open(encoding="utf-8", newline="") as stream:
+        header, *rows = csv.reader(stream)
+    check(header == "id mark section C_baseline C_enhanced S_baseline S_enhanced evidence source test_or_route".split(),
+          "Unexpected columns")
+    check([row[:3] for row in rows] == expected and len(rows) == 446, "PL006 occurrence mismatch")
+    counts = Counter()
+    for row in rows:
+        key = row[0]
+        check(len(row) == 10 and all(row), key)
+        scope = row[7]
+        check(scope in {"ROUTE", "SOURCE", "SAMPLE", "V1", "SHARED", "BOTH"}, key)
+        verdict = "PASS" if scope in {"SHARED", "BOTH"} else "BLOCKED"
+        check(set(row[3:7]) <= {"-", verdict} and verdict in row[3:7], key)
+        for start in (3, 5):
+            check(row[start] == row[start + 1], key)
+        counts[scope] += 1
+    print(dict(counts))
+    history = json.loads((DOCS / "RL002_RESULTS.json").read_text(encoding="utf-8"))
+    results = history["rerun_21"]
+    handshake = history["handshake_22"]
+    reviewed = {row[0]: row[7] for row in rows
+                if row[0].split(".")[0] in {"L178", "L181", "L182", "L186", "L188", "L192"}
+                or row[0] in {"L174.1", "L514.2", "L514.3"}}
+    check(len(reviewed) == 15 and reviewed == handshake["occurrences"], "Handshake ledger mismatch")
+    platforms = ("Windows", "Debian")
+    cells = list(itertools.product(platforms, platforms, ("baseline", "enhanced")))
+    current = history["rerun_22"]
+    check(current["version"] == handshake["version"] == "0.7.33-22", "Revision mismatch")
+    check(current["sha256"]["source.tar"] == handshake["sha256"]["source.tar"], "Source mismatch")
+    verify_matrix(results, ROOT / "target/rl002/bin21", platforms, cells)
+    verify_matrix(current, ROOT / "target/rl002/bin22", platforms, cells)
+    verify_firewall(current, ROOT / "target/rl002/bin22")
+    verify_linux(history, rows)
+    if "--logs" in sys.argv:
+        verify_followup(history, ROOT / "target/rl002")
+        print("Verified 11 followup logs and 8 reattach and joint_native_cli digests")
+        folder = ROOT / "target/rl002/bin21"
+        for name, count in results["tests"].items():
+            check(f"test result: ok. {count} passed; 0 failed; 0 ignored;" in
+                  (folder / name).read_text(encoding="utf-8"), name)
+        print("Verified local hashes, both 8-cell CLI matrices, firewall snapshots and 6 test summaries")
+        folder = ROOT / "target/rl002/auth22"
+        for name, digest in handshake["sha256"].items():
+            with (folder / name).open("rb") as f:
+                check(hashlib.file_digest(f, "sha256").hexdigest() == digest, name)
+        for name, digest in handshake["tools_sha256"].items():
+            check(hashlib.sha256((ROOT / "tools" / name).read_bytes()).hexdigest() == digest, name)
+        for name, count in handshake["tests"].items():
+            log = (folder / name).read_text(encoding="utf-8")
+            check(f"test result: ok. {count} passed; 0 failed;" in log, name)
+            if name in ("wfinal.log", "lfinal.log"):
+                for profile in ("Baseline", "Enhanced"):
+                    check(f"{profile} 4 full TLS handshakes" in log, name)
+                    check(f"{profile} trust, two logins, five refusals" in log, name)
+        red = (folder / "red2.log").read_text(encoding="utf-8")
+        check("left: Some(NoError)" in red and "right: Some(ProtocolViolation)" in red,
+              "Missing -21 regression")
+        print("Verified -21 regression and -22 handshake evidence")
+
+
+if __name__ == "__main__":
+    main()

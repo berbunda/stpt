@@ -1,0 +1,191 @@
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -1463,6 +1463,33 @@
+         .unwrap();
+     }
+ 
++    #[tokio::test]
++    async fn rl002_live_resume() {
++        timeout(
++            Duration::from_secs(30),
++            crate::auth::pl006::SHORT_IDLE.scope((), async {
++                #[cfg(windows)]
++                let account = crate::process::Account::current_name().unwrap();
++                #[cfg(target_os = "linux")]
++                let account = nix::unistd::User::from_uid(nix::unistd::geteuid())
++                    .unwrap()
++                    .unwrap()
++                    .name;
++                let mut p = Peer::start_as(Deadlines::DEFAULT, &account).await;
++                let user = std::mem::replace(&mut p.user, Arc::new(UserKey::generate()));
++                crate::client::tests::live_resume(
++                    &account,
++                    p.addr,
++                    &p.server_key,
++                    Arc::try_unwrap(user).ok().unwrap(),
++                )
++                .await;
++            }),
++        )
++        .await
++        .unwrap();
++    }
++
+     const SHORT: Deadlines = Deadlines {
+         hello: Duration::from_millis(300),
+         auth: Duration::from_millis(300),
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -2298,7 +2298,151 @@
+ mod restoration_tests;
+ 
+ #[cfg(test)]
+-mod tests {
++pub(crate) mod tests {
++    pub(crate) async fn live_resume(account: &str, addr: SocketAddr, key: &PublicKey, user: UserKey) {
++        use crate::tls::TransportProfile;
++        let profile = [TransportProfile::Baseline, TransportProfile::Enhanced]
++            .into_iter()
++            .find(|p| Some(p.algorithm()) == key.server_algorithm())
++            .unwrap();
++        let path = store_path("live-resume");
++        let mut store = TrustStore::load(path.clone()).unwrap();
++        let remote = Remote {
++            destination: format!("{account}@{addr}").parse().unwrap(),
++            fingerprint: Some(key.fingerprint()),
++            identity: None,
++            require_ml_dsa_65: false,
++            user_certificate: None,
++            server_ca: None,
++            transport_profile: profile,
++        };
++        let user = LoginKey::Software(user);
++        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++        let relay = async {
++            let mut buf = vec![0; 65536];
++            let mut client = None;
++            loop {
++                let (n, from) = socket.recv_from(&mut buf).await.unwrap();
++                let to = if from == addr {
++                    client.unwrap()
++                } else {
++                    client = Some(from);
++                    addr
++                };
++                socket.send_to(&buf[..n], to).await.unwrap();
++            }
++        };
++        #[cfg(windows)]
++        let (cmd, input) = (
++            "[Console]::WriteLine('before-41'); Start-Sleep -Milliseconds 800; [Console]::WriteLine('during-42'); [Console]::WriteLine('after-'+[Console]::ReadLine()); exit 5",
++            b"43\r".as_slice(),
++        );
++        #[cfg(target_os = "linux")]
++        let (cmd, input) = (
++            "echo before-41; sleep 0.8; echo during-42; read x; echo after-$x; exit 5",
++            b"43\n".as_slice(),
++        );
++        let start = async {
++            let mut first = login_to_offer(
++                &remote,
++                socket.local_addr().unwrap(),
++                &mut store,
++                &user,
++                never_asked,
++                (false, false, false, true),
++                None,
++            )
++            .await
++            .unwrap();
++            let mut ch = first
++                .open_terminal(&Open {
++                    term: Some("xterm".into()),
++                    size: Some(DEFAULT_SIZE),
++                    command: Some(terminal::Command::Line(cmd.into())),
++                    cover: true,
++                    detach_timeout: Some(20),
++                    ..Open::default()
++                })
++                .await
++                .unwrap();
++            let mut bytes = Vec::new();
++            while !bytes.windows(9).any(|s| s == b"before-41") {
++                let frame = wire::read_message(&mut ch.recv, DEFAULT_MESSAGE_LIMIT)
++                    .await
++                    .unwrap()
++                    .unwrap();
++                bytes.extend_from_slice(crate::cover::data(&frame, true).unwrap());
++            }
++            assert!(!bytes.windows(9).any(|s| s == b"during-42"));
++            (first, ch, bytes.len() as u64)
++        };
++        // Keep the UDP port bound while neither direction is serviced.
++        let (first, ch, offset) = tokio::select! {_=relay=>unreachable!(),v=start=>v};
++        let reason = first.connection.closed().await;
++        assert!(matches!(reason, quinn::ConnectionError::TimedOut));
++        let mut login = Login {
++            remote: &remote,
++            store: &mut store,
++            key: &user,
++            reattach: Duration::from_secs(10),
++            reverse_policy: (0, Duration::ZERO),
++            consent: None,
++        };
++        let (sender, inputs) = mpsc::channel(16);
++        let mut local = LocalInput {
++            inputs,
++            escape: Escape::new(),
++        };
++        let mut state = Terminal {
++            display: DisplayOutput::local().unwrap(),
++            session: ch.attached.session,
++            mode: InputMode {
++                cover: true,
++                pty: true,
++                read_only: false,
++            },
++            input: sender,
++            modes: Modes::new(),
++            offset,
++            terminated: Box::pin(std::future::pending()),
++        };
++        let (_conn, mut next) = state
++            .reattach(&mut login, &mut local, ch.attached.attachment, reason)
++            .await
++            .unwrap();
++        assert_ne!(ch.attached.attachment, next.attached.attachment);
++        assert_eq!(next.attached.session, ch.attached.session);
++        assert_eq!(next.attached.offset, offset);
++        wire::write_message(
++            &mut next.send,
++            &crate::cover::cell(input),
++            DEFAULT_MESSAGE_LIMIT,
++        )
++        .await
++        .unwrap();
++        let mut output = Vec::new();
++        let exit = receive_output_to(
++            &mut next.recv,
++            (true, true),
++            &mut state.modes,
++            &mut state.offset,
++            &mut state.display,
++            |b| {
++                output.extend_from_slice(b);
++                Ok(())
++            },
++            |_| unreachable!(),
++        )
++        .await;
++        let output = String::from_utf8_lossy(&output);
++        eprintln!("{profile:?} resumed at {offset}, output={output:?}");
++        assert!(matches!(exit, Ok(Exit::Code(5))));
++        assert!(!output.contains("before-41"));
++        assert_eq!(output.matches("during-42").count(), 1);
++        assert_eq!(output.matches("after-43").count(), 1);
++        let _ = std::fs::remove_dir_all(path.parent().unwrap());
++    }
++
+     include!("pl006_client.rs");
+     include!("pl009_client.rs");
+     include!("rl007.rs");

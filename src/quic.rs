@@ -82,21 +82,12 @@ pub fn runtime() -> Result<tokio::runtime::Runtime, Error> {
         .map_err(Error::Runtime)
 }
 
-// RFC 9001 §5.2 fixes the Initial suite independently of TLS negotiation.
-fn initial_suite() -> rustls::quic::Suite {
-    rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
-        .tls13()
-        .unwrap()
-        .quic_suite()
-        .unwrap()
-}
-
 pub(crate) fn server_crypto(config: rustls::ServerConfig) -> QuicServerConfig {
-    QuicServerConfig::with_initial(Arc::new(config), initial_suite()).expect("QUIC v1 Initial")
+    QuicServerConfig::try_from(config).expect("QUIC v1 Initial")
 }
 
 pub(crate) fn client_crypto(config: rustls::ClientConfig) -> QuicClientConfig {
-    QuicClientConfig::with_initial(Arc::new(config), initial_suite()).expect("QUIC v1 Initial")
+    QuicClientConfig::try_from(config).expect("QUIC v1 Initial")
 }
 
 #[cfg(test)]
@@ -140,7 +131,11 @@ pub(crate) fn listen_on(
 
 /// Completes the handshake of an incoming Connection.
 pub async fn accept(incoming: Incoming) -> Result<Connection, Error> {
-    incoming.await.map_err(Error::Connection)
+    // Bound elapsed time even if packets keep resetting the QUIC idle timer.
+    tokio::time::timeout(IDLE_TIMEOUT, incoming)
+        .await
+        .unwrap_or(Err(quinn::ConnectionError::TimedOut))
+        .map_err(Error::Connection)
 }
 
 /// Client Endpoint for Connections to `server`: the unspecified address of its
@@ -208,7 +203,7 @@ pub async fn connect_profile(
     .await
 }
 
-async fn connect_tls(
+pub(crate) async fn connect_tls(
     endpoint: &Endpoint,
     addr: SocketAddr,
     server_name: &str,
@@ -238,6 +233,10 @@ pub(crate) fn transport(bidi_streams: u32) -> TransportConfig {
     transport.max_idle_timeout(Some(
         IDLE_TIMEOUT.try_into().expect("idle timeout in range"),
     ));
+    #[cfg(test)]
+    if crate::auth::pl006::SHORT_IDLE.try_with(|_| ()).is_ok() {
+        transport.max_idle_timeout(Some(Duration::from_secs(3).try_into().unwrap()));
+    }
     // §6.1: no unreliable datagrams.
     transport.datagram_receive_buffer_size(None);
     transport
@@ -261,6 +260,10 @@ fn endpoint_on(
     if server.is_some() {
         socket = Arc::new(ListenerSocket(socket));
     }
+    #[cfg(all(feature = "rl010", debug_assertions, not(test)))]
+    if server.is_some() {
+        return crate::rl010::observe(config, server, socket, "public").map_err(error);
+    }
     Endpoint::new_with_abstract_socket(config, server, socket, runtime).map_err(error)
 }
 
@@ -278,6 +281,12 @@ impl quinn::AsyncUdpSocket for ListenerSocket {
     fn accepts_handshake(&self, data: &dyn std::any::Any) -> bool {
         data.downcast_ref::<quinn::crypto::rustls::HandshakeData>()
             .is_some_and(|hello| hello.protocol.as_deref() == Some(tls::ALPN))
+    }
+
+    // In the pinned rustls TLS 1.3 Server, process_common checks ALPN in
+    // EncryptedExtensions only after emit_server_hello completes the exchange.
+    fn allow_alpn_close(&self) -> bool {
+        true
     }
 
     fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
@@ -306,7 +315,14 @@ impl quinn::AsyncUdpSocket for ListenerSocket {
     }
 
     fn max_receive_segments(&self) -> usize {
-        self.0.max_receive_segments()
+        let segments = self.0.max_receive_segments();
+        // quinn-udp 0.5.16 enables GRO on the inherited socket, but probes
+        // capacity by binding a second socket. The supervisor's seccomp
+        // policy denies that probe. Allow a full Linux UDP_GRO_CNT_MAX batch
+        // even when the probe reports one, or the second Initial is truncated.
+        #[cfg(target_os = "linux")]
+        let segments = segments.max(64);
+        segments
     }
 
     fn may_fragment(&self) -> bool {
@@ -350,7 +366,7 @@ pub(crate) fn bind_udp(addr: SocketAddr, _exclusive: bool) -> io::Result<UdpSock
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::identity::PublicKey;
     use crate::tls::Expected;
@@ -381,7 +397,7 @@ mod tests {
         });
     }
 
-    async fn accept_one(server: &Endpoint) -> Result<Connection, Error> {
+    pub(crate) async fn accept_one(server: &Endpoint) -> Result<Connection, Error> {
         accept(server.accept().await.unwrap()).await
     }
 
@@ -389,7 +405,7 @@ mod tests {
         server.local_addr().unwrap().port()
     }
 
-    fn handshake(connection: &Connection) -> Box<HandshakeData> {
+    pub(crate) fn handshake(connection: &Connection) -> Box<HandshakeData> {
         connection.handshake_data().unwrap().downcast().unwrap()
     }
 
@@ -529,7 +545,24 @@ mod tests {
             Arc::make_mut(&mut offer)
                 .kx_groups
                 .push(server.provider().kx_groups[0]);
-            assert_silent(server, offer, true, true, server.algorithm().scheme()).await;
+            assert_silent(
+                server,
+                offer.clone(),
+                true,
+                true,
+                server.algorithm().scheme(),
+            )
+            .await;
+            // A simultaneous ALPN mismatch must not bypass admission.
+            assert_silent_with_alpn(
+                server,
+                offer,
+                true,
+                true,
+                server.algorithm().scheme(),
+                false,
+            )
+            .await;
         }
     }
 
@@ -585,6 +618,17 @@ mod tests {
         missing_share: bool,
         scheme: rustls::SignatureScheme,
     ) {
+        assert_silent_with_alpn(profile, provider, fragmented, missing_share, scheme, true).await;
+    }
+
+    async fn assert_silent_with_alpn(
+        profile: TransportProfile,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+        fragmented: bool,
+        missing_share: bool,
+        scheme: rustls::SignatureScheme,
+        compatible: bool,
+    ) {
         use tokio::{net::UdpSocket, time::timeout};
         let key = ServerKey::generate_for(profile.algorithm());
         let server = listen_profile("127.0.0.1:0".parse().unwrap(), &key, profile).unwrap();
@@ -594,6 +638,9 @@ mod tests {
         let mut check = trusting(key.public_key());
         Arc::get_mut(&mut check).unwrap().scheme = scheme;
         let mut config = tls::client_config_with(provider, check);
+        if !compatible {
+            config.alpn_protocols.clear();
+        }
         if fragmented {
             // Fill the ALPN list so CRYPTO spans several QUIC Initial datagrams.
             config.alpn_protocols.extend((0..10).map(|i| vec![i; 240]));
@@ -648,19 +695,5 @@ mod tests {
         );
     }
 
-    #[test]
-    fn client_without_alpn_is_rejected() {
-        with_server("127.0.0.1:0", |server, key| async move {
-            let addr = SocketAddr::from(([127, 0, 0, 1], port(&server)));
-            let mut tls = tls::client_config(trusting(key));
-            tls.alpn_protocols.clear();
-            let endpoint = client(addr).unwrap();
-            let (silent, accepted) = tokio::join!(
-                blocks(connect_tls(&endpoint, addr, "localhost", tls)),
-                accept_one(&server)
-            );
-            assert!(silent);
-            assert!(accepted.is_err(), "{accepted:?}");
-        });
-    }
+    include!("pl007.rs");
 }

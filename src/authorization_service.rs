@@ -24,6 +24,21 @@ use tokio::{
 #[cfg(target_os = "linux")]
 mod sandbox;
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod passwd;
+
+#[cfg(unix)]
+pub(crate) fn account_uid(name: &str) -> Option<nix::unistd::Uid> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if passwd::needs_refresh() {
+        return passwd::lookup(name);
+    }
+    nix::unistd::User::from_name(name)
+        .ok()
+        .flatten()
+        .map(|u| u.uid)
+}
+
 pub(crate) const ROLE: &str = "__stpt-authorization-service";
 const BROKER_LAUNCH: u8 = 5;
 const REGISTRY: u8 = 4;
@@ -429,8 +444,21 @@ pub(crate) struct Service {
     offers_ca: Arc<AtomicBool>,
 }
 
-async fn reply(input: &mut tokio::process::ChildStdout) -> io::Result<Vec<u8>> {
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+type Replies = tokio::net::UnixStream;
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+type Replies = tokio::process::ChildStdout;
+
+async fn reply(input: &mut Replies, _op: Option<&u8>) -> io::Result<Vec<u8>> {
     let n = input.read_u32().await? as usize;
+    // At most one fixed-path lookup inside the original RPC deadline.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let n = if n == 0 && matches!(_op.copied(), Some(LOGIN | BROKER_LAUNCH)) {
+        passwd::provide(input)?;
+        input.read_u32().await? as usize
+    } else {
+        n
+    };
     if !(1..=LIMIT).contains(&n) {
         return Err(invalid());
     }
@@ -580,10 +608,39 @@ impl Service {
                 nix::sys::prctl::set_no_new_privs().map_err(io::Error::from)
             });
         }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        let mut input = {
+            let (parent, child) = std::os::unix::net::UnixStream::pair()?;
+            cmd.stdout(Stdio::from(std::os::fd::OwnedFd::from(child)));
+            parent.set_nonblocking(true)?;
+            Replies::from_std(parent)?
+        };
         let mut child = cmd.spawn()?;
+        drop(cmd);
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
         let mut input = child.stdout.take().unwrap();
         let mut output = child.stdin.take().unwrap();
-        let ready = tokio::time::timeout(DEADLINE, reply(&mut input)).await??;
+        let ready = tokio::time::timeout(DEADLINE, reply(&mut input, None)).await?;
+        #[cfg(windows)]
+        let ready = match ready {
+            Err(e) if account.is_some() && e.kind() == io::ErrorKind::UnexpectedEof => {
+                // A failed Windows logon child may close the pipe before its
+                // readiness frame. Never retry under the transport identity.
+                let status =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+                let detail = match status {
+                    Ok(Ok(status)) if status.code().is_some() => {
+                        format!("exit 0x{:08X}", status.code().unwrap() as u32)
+                    }
+                    _ => "closed startup pipe".to_owned(),
+                };
+                return Err(io::Error::other(format!(
+                    "authorization service failed before readiness ({detail}). Check the Windows logon session and account permissions"
+                )));
+            }
+            result => result,
+        };
+        let ready = ready?;
         let (offers, pid, broker_key) = match ready.as_slice() {
             [1, enabled @ 0..=1, a, b, c, d, key @ ..] if key.len() == 32 => (
                 *enabled != 0,
@@ -612,7 +669,7 @@ impl Service {
                     output.write_u32(job.request.len() as u32).await?;
                     output.write_all(&job.request).await?;
                     output.flush().await?;
-                    reply(&mut input).await
+                    reply(&mut input, job.request.first()).await
                 };
                 let Ok(Ok(bytes)) = tokio::time::timeout(DEADLINE, exchange).await else {
                     break;
@@ -839,7 +896,7 @@ fn windows_launcher(
         let trailing = arg.len() - arg.trim_end_matches('\\').len();
         line.push(format!("\u{22}{arg}{}\u{22}", "\\".repeat(trailing)));
     }
-    let script = include_str!("authorization_launcher.ps1");
+    let script = include_str!(concat!(env!("OUT_DIR"), "/authorization_launcher.ps1"));
     let encoded = STANDARD.encode(
         script
             .encode_utf16()

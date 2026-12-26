@@ -115,7 +115,7 @@ mod rg_review {
     }
     use super::*;
     use crate::forwarding as f;
-    async fn peer() -> Peer {
+    pub(super) async fn peer() -> Peer {
         #[cfg(unix)]
         let account = nix::unistd::User::from_uid(nix::unistd::geteuid())
             .unwrap()

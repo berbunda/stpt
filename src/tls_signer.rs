@@ -34,6 +34,7 @@ pub(crate) struct Config {
     transport_account: String,
 }
 
+const QUEUE_SIZE: usize = 16;
 const DEADLINE: Duration = Duration::from_secs(3);
 const PREFIX: &[u8] = b"TLS 1.3, server CertificateVerify\0";
 const PUBLIC: u8 = 0;
@@ -163,6 +164,7 @@ async fn exchange(
 }
 #[derive(Debug)]
 struct Job {
+    expires: std::time::Instant,
     request: Vec<u8>,
     reply: mpsc::Sender<io::Result<Vec<u8>>>,
 }
@@ -172,13 +174,34 @@ struct Remote {
     spki: Vec<u8>,
     algo: ServerAlgorithm,
 }
+impl Job {
+    fn execute(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        work: impl Future<Output = io::Result<Vec<u8>>>,
+    ) {
+        // Queue time consumes the caller's budget. Never start stale IPC.
+        let result = rt.block_on(async {
+            if std::time::Instant::now() >= self.expires {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            tokio::time::timeout_at(self.expires.into(), work).await?
+        });
+        let _ = self.reply.send(result);
+    }
+}
 impl Remote {
     fn call(&self, request: Vec<u8>) -> io::Result<Vec<u8>> {
+        let expires = std::time::Instant::now() + DEADLINE;
         let (reply, rx) = mpsc::channel();
         self.queue
-            .try_send(Job { request, reply })
+            .try_send(Job {
+                expires,
+                request,
+                reply,
+            })
             .map_err(|_| io::Error::other("TLS signer unavailable or busy"))?;
-        rx.recv_timeout(DEADLINE)
+        rx.recv_timeout(expires.saturating_duration_since(std::time::Instant::now()))
             .map_err(|_| io::Error::other("TLS signer deadline"))?
     }
 }
@@ -236,9 +259,22 @@ pub(crate) fn transport_key(
         Err(e) => return Err(e),
         Ok(_) => return Err(io::Error::other("QUIC transport can read the Server key")),
     }
+    let remote = signing_worker(settings, cfg.signature_algorithm()?, _public_child)?;
+    let key = ServerKey::from_signer(remote.spki.clone(), Arc::new(remote));
+    match &cfg.certificate_chain {
+        Some(path) => key.with_chain(path),
+        None => Ok(key),
+    }
+}
+
+fn signing_worker(
+    settings: &Config,
+    algo: ServerAlgorithm,
+    _public_child: bool,
+) -> io::Result<Remote> {
     // rustls invokes Signer synchronously, including on Tokio runtime threads.
     let rt = runtime()?;
-    let (queue, jobs) = mpsc::sync_channel::<Job>(16);
+    let (queue, jobs) = mpsc::sync_channel::<Job>(QUEUE_SIZE);
     let c = settings.clone();
     #[cfg(target_os = "linux")]
     let peer_uid = linux::uid(&c.signer_account)?.as_raw();
@@ -250,34 +286,105 @@ pub(crate) fn transport_key(
                 return;
             }
             while let Ok(job) = jobs.recv() {
-                let result = rt.block_on(async {
-                    tokio::time::timeout(
-                        DEADLINE,
-                        exchange(
-                            &c,
-                            &job.request,
-                            #[cfg(target_os = "linux")]
-                            peer_uid,
-                        ),
-                    )
-                    .await?
-                });
-                let _ = job.reply.send(result);
+                job.execute(
+                    &rt,
+                    exchange(
+                        &c,
+                        &job.request,
+                        #[cfg(target_os = "linux")]
+                        peer_uid,
+                    ),
+                );
             }
         })?;
     let mut remote = Remote {
         queue,
         spki: Vec::new(),
-        algo: cfg.signature_algorithm()?,
+        algo,
     };
     remote.spki = remote.call(vec![PUBLIC])?;
     let pk = PublicKey::from_spki(&remote.spki);
     if pk.server_algorithm() != Some(remote.algo) {
         return Err(invalid());
     }
-    let key = ServerKey::from_signer(remote.spki.clone(), Arc::new(remote));
-    match &cfg.certificate_chain {
-        Some(path) => key.with_chain(path),
-        None => Ok(key),
+    Ok(remote)
+}
+
+#[cfg(test)]
+pub(crate) mod ipc_tests;
+
+#[test]
+fn rl003_signer_saturation() {
+    let rt = runtime().unwrap();
+    let (queue, jobs) = mpsc::sync_channel::<Job>(QUEUE_SIZE);
+    let remote = Remote {
+        queue,
+        spki: Vec::new(),
+        algo: ServerAlgorithm::default(),
+    };
+    let (started, ready) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let active = jobs.recv().unwrap();
+        active.execute(&rt, async {
+            started.send(()).unwrap();
+            std::future::pending().await
+        });
+        for _ in 0..QUEUE_SIZE {
+            jobs.recv()
+                .unwrap()
+                .execute(&rt, async { panic!("expired request reached IPC") });
+        }
+        for algo in [ServerAlgorithm::MlDsa65, ServerAlgorithm::MlDsa87] {
+            let key = ServerKey::generate_for(algo);
+            let fresh = jobs.recv().unwrap();
+            fresh.execute(&rt, async {
+                let (mut client, server) = tokio::io::duplex(128);
+                let read = async {
+                    client.write_all(&fresh.request).await?;
+                    let mut signature = vec![0; client.read_u16().await? as usize];
+                    client.read_exact(&mut signature).await?;
+                    client.write_u8(1).await?;
+                    Ok(signature)
+                };
+                let (signature, ()) = tokio::try_join!(read, serve_one(server, &key, algo))?;
+                Ok(signature)
+            });
+        }
+    });
+    let (reply, rx) = mpsc::channel();
+    let expires = std::time::Instant::now() + Duration::from_millis(500);
+    for i in 0..=QUEUE_SIZE {
+        remote
+            .queue
+            .try_send(Job {
+                expires,
+                request: vec![PUBLIC],
+                reply: reply.clone(),
+            })
+            .unwrap();
+        if i == 0 {
+            ready.recv_timeout(DEADLINE).unwrap();
+        }
     }
+    assert!(
+        remote
+            .call(vec![PUBLIC])
+            .unwrap_err()
+            .to_string()
+            .contains("busy")
+    );
+    for _ in 0..=QUEUE_SIZE {
+        assert_eq!(
+            rx.recv_timeout(DEADLINE).unwrap().unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+    for (algo, n) in [
+        (ServerAlgorithm::MlDsa65, 32),
+        (ServerAlgorithm::MlDsa87, 48),
+    ] {
+        let reply = remote.call(vec![n; n as usize + 1]).unwrap();
+        assert_eq!(reply.len(), algo.signature_len());
+    }
+    worker.join().unwrap();
 }

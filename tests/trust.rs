@@ -23,12 +23,12 @@ fn trust_list_and_remove() {
     assert!(lines[0].starts_with("host.example:843 SHA256:"), "{list}");
     assert!(lines[1].starts_with("[::1]:900 SHA256:"), "{list}");
 
-    let out = stpt_in(&home, &["trust", "remove", "HOST.example"]);
+    let out = stpt_in(&home, &["trust", "remove", "HOST.example:843"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let out = stpt_in(&home, &["trust", "list"]);
     assert_eq!(stdout(&out), lines[1]);
 
-    let out = stpt_in(&home, &["trust", "remove", "host.example"]);
+    let out = stpt_in(&home, &["trust", "remove", "host.example:843"]);
     assert_eq!(out.status.code(), Some(255));
     assert_eq!(
         stderr(&out),

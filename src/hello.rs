@@ -11,6 +11,21 @@ pub const WIRE_VERSION: u64 = 0xFF00_0001;
 /// Wire versions this implementation supports.
 const SUPPORTED_VERSIONS: &[u64] = &[WIRE_VERSION];
 
+// PL005 can give two peers distinct enabled sets without changing another test
+// or exposing candidate versions through a runtime flag.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_VERSIONS: &'static [u64];
+}
+
+pub(crate) fn supported_versions() -> &'static [u64] {
+    #[cfg(test)]
+    if let Ok(versions) = TEST_VERSIONS.try_with(|versions| *versions) {
+        return versions;
+    }
+    SUPPORTED_VERSIONS
+}
+
 /// User authentication method `publickey-ml-dsa` (§12.1).
 pub const AUTH_PUBLICKEY_ML_DSA: u64 = 4;
 
@@ -100,7 +115,7 @@ impl ClientHello {
             .fill(&mut nibble)
             .expect("system random generator");
         let digit = u64::from(nibble[0] & 0x0F);
-        let mut versions = SUPPORTED_VERSIONS.to_vec();
+        let mut versions = supported_versions().to_vec();
         versions.push(digit * 0x1010_1010 + 0x0A0A_0A0A);
         Self {
             versions,
@@ -130,8 +145,12 @@ impl ClientHello {
                 message.kind
             )));
         }
+        let versions = uint_list(message.field(0), "wire versions")?;
+        if versions.iter().any(|&v| v > u64::from(u32::MAX)) {
+            return Err(Failure::violation("wire version exceeds 32 bits"));
+        }
         Ok(Self {
-            versions: uint_list(message.field(0), "wire versions")?,
+            versions,
             capabilities: capabilities(message.field(1))?,
             limits: Limits::from_value(message.field(2))?,
         })
@@ -147,7 +166,7 @@ impl ServerHello {
 
     /// Select the file capability only for a valid offer and enabled policy.
     pub fn answer_with_files(hello: &ClientHello, file_cap: u32) -> Result<Self, Failure> {
-        let version = select_version(&hello.versions, SUPPORTED_VERSIONS).ok_or_else(|| {
+        let version = select_version(&hello.versions, supported_versions()).ok_or_else(|| {
             Failure::new(
                 Code::VersionNegotiationFailed,
                 format!("no common wire version in {:x?}", hello.versions),
@@ -198,7 +217,8 @@ impl ServerHello {
         let version = message
             .field(0)
             .and_then(Value::as_uint)
-            .ok_or_else(|| Failure::violation("selected wire version missing or not a uint"))?;
+            .filter(|&v| v <= u64::from(u32::MAX))
+            .ok_or_else(|| Failure::violation("selected wire version missing or not a uint32"))?;
         Ok(Self {
             version,
             capabilities: capabilities(message.field(1))?,
@@ -209,9 +229,11 @@ impl ServerHello {
 
     /// Client check of the answer against its CLIENT_HELLO (§10.2, §11.1, §11.2).
     pub fn check(&self, offered: &ClientHello) -> Result<(), Failure> {
-        if !offered.versions.contains(&self.version) || is_grease_version(self.version) {
+        if !offered.versions.contains(&self.version)
+            || select_version(&[self.version], supported_versions()).is_none()
+        {
             return Err(Failure::violation(format!(
-                "selected wire version {:#x} was not offered",
+                "selected wire version {:#x} was not offered or permitted",
                 self.version
             )));
         }

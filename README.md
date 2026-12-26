@@ -3,6 +3,8 @@ Secure terminal access over QUIC: a single program acting as client and server, 
 
 Status: early development. Terminals and Sessions work, and `connect` attaches again by itself after a lost connection.
 
+На русском языке · [Архитектура](docs_ru/ARCHITECTURE-RU.md) · [Дорожная карта](docs_ru/ROADMAP-RU.md) · [Тесты](docs_ru/TESTS-RU.md)
+
 ## Verifying signed releases
 
 For releases that include `SHA256SUMS.sig`, obtain the release public key
@@ -15,7 +17,7 @@ python packaging/release.py verify 0.7.30-0 downloads trusted-release.pem
 ```
 
 Replace the example version with the version you expect. See the
-[release procedure](docs/RK004_RELEASE.md) for the file layout and rebuild checks.
+[release procedure](docs_en/RK004_RELEASE.md) for the file layout and rebuild checks.
 
 ## STPT 0.5.0-1 release binaries
 
@@ -49,7 +51,7 @@ platform directories and the local distribution's `SHA256SUMS`, `sha256sum -c SH
 checks both binaries. After verification, run `.\windows-x86_64\stpt.exe --version`
 or `./linux-x86_64/stpt --version` to confirm `stpt 0.5.0-1`. If copying the
 Linux file dropped its execute bit, restore it with `chmod +x linux-x86_64/stpt`.
-The [release notes](docs/RELEASE.md) record build provenance and validation.
+The [release notes](docs_en/RELEASE.md) record build provenance and validation.
 
 ## Manuals and shell completion
 
@@ -76,26 +78,26 @@ for your shell and regenerate after upgrading the binary.
 
 ```
 stpt server [--listen ADDR:PORT] [--fingerprint]
-stpt connect ACCOUNT@HOST[:PORT] [--terminal-cover] [--name NAME | --attach SESSION [--takeover] [--read-only]]
-stpt exec ACCOUNT@HOST[:PORT] [--no-shell] COMMAND...
-stpt sessions ACCOUNT@HOST[:PORT]
-stpt detach ACCOUNT@HOST[:PORT] SESSION (--all | --id ATTACHMENT)
-stpt terminate ACCOUNT@HOST[:PORT] SESSION [--force]
+stpt connect ACCOUNT@HOST:PORT [--terminal-cover] [--name NAME | --attach SESSION [--takeover] [--read-only]]
+stpt exec ACCOUNT@HOST:PORT [--no-shell] COMMAND...
+stpt sessions ACCOUNT@HOST:PORT
+stpt detach ACCOUNT@HOST:PORT SESSION (--all | --id ATTACHMENT)
+stpt terminate ACCOUNT@HOST:PORT SESSION [--force]
 stpt trust list
-stpt trust remove HOST[:PORT]
+stpt trust remove HOST:PORT
 ```
-Every command with `ACCOUNT@HOST` also accepts `--fingerprint SHA256:...` (see Server key) and `-i PATH` (see User key).
+Every command with `ACCOUNT@HOST:PORT` also accepts `--fingerprint SHA256:...` (see Server key) and `-i PATH` (see User key).
 
-- The default port is 843 (UDP). IPv6 addresses go in brackets: `alice@[2001:db8::1]:843`.
+- From 0.7.33-23, specify the UDP port on both ends. Set `--listen ADDR:PORT` or `listen` in server.toml. The command `server --fingerprint` needs no listener. Replace PORT with the actual number. For a local test with an available port, run `stpt server --listen 127.0.0.1:50843` and use `stpt connect alice@127.0.0.1:50843`. The number 50843 is an example for local testing only. Bracket IPv6 addresses, as in `alice@[2001:db8::1]:PORT`. Both transport profiles use ALPN `stpt`.
 - `SESSION` is a Session ID, a unique prefix of it, or a Session name.
 - `stpt server` runs the Server, every other command the Client. Server mode is available on Linux and Windows 11 (ConPTY). Windows supports additional local Accounts for interactive and pipe-based Sessions through provisioned S4U tasks. File operations use the transport Account on local volume drives (G3 resolved).
 - `stpt help COMMAND` shows the options of a command.
 - Messages go to standard error. `-v` shows more (`-vv`, `-vvv` even more), `-q` errors only. The Server logs to standard error, which systemd keeps in the journal.
 
 # Terminal
-`stpt connect alice@host` starts the login shell of the Account `alice` on the Server in a new Session, with a terminal. `stpt exec alice@host COMMAND...` runs a command without a terminal: its output and error output arrive separately, and `stpt` exits with the exit code of the command.
+`stpt connect alice@host:PORT` starts the login shell of the Account `alice` on the Server in a new Session, with a terminal. `stpt exec alice@host:PORT COMMAND...` runs a command without a terminal: its output and error output arrive separately, and `stpt` exits with the exit code of the command.
 
-- As with ssh, the arguments of `exec` form one command line for the shell of the Account: `stpt exec alice@host 'ls *.log'` expands `*` on the Server. `--no-shell` passes each argument unchanged.
+- As with ssh, the arguments of `exec` form one command line for the shell of the Account: `stpt exec alice@host:PORT 'ls *.log'` expands `*` on the Server. `--no-shell` passes each argument unchanged.
 - On Unix Servers, Ctrl+C during `exec` interrupts the remote command; a command that ignores it keeps running, and pressing Ctrl+C three times ends `stpt` itself. In `connect` Ctrl+C goes to the remote shell, including Windows ConPTY. A Windows command without ConPTY has no isolated console INT equivalent and ignores that signal; use `terminate` to end its Session.
 - Exit code 255: an STPT or connection error, the remote program was killed by a signal (`stpt` names it), or `stpt` was interrupted.
 - Stopping the Server (`systemctl stop`, TERM, or Ctrl+C in the foreground) ends all Sessions; the Clients report `closed by the peer: SERVER_SHUTDOWN`.
@@ -104,11 +106,11 @@ Every command with `ACCOUNT@HOST` also accepts `--fingerprint SHA256:...` (see S
 
 ## Keystroke timing
 
-Use `stpt connect alice@host --terminal-cover` for a new interactive shell or `stpt connect alice@host --attach work --terminal-cover` to return to one. Both peers must support this option. It requires a writable PTY and conflicts with `--read-only`. Automatic reconnect keeps the requirement. Specify it again for each manual attach. If negotiation fails the Client stops without opening an uncovered terminal.
+Use `stpt connect alice@host:PORT --terminal-cover` for a new interactive shell or `stpt connect alice@host:PORT --attach work --terminal-cover` to return to one. Both peers must support this option. It requires a writable PTY and conflicts with `--read-only`. Automatic reconnect keeps the requirement. Specify it again for each manual attach. If negotiation fails the Client stops without opening an uncovered terminal.
 
 Cover traffic reduces what a network observer can infer from the timing of input and echo. Both peers send fixed-size frames every 20 ms, even while idle. Budget about 13.25 kB/s per direction plus transport overhead. Terminal data is limited to 12.7 kB/s per direction. Large pastes, screen updates and replay can be slow, including for other viewers of the same Session.
 
-QUIC packet timing and sizes can still vary. Other Attachments, controls and command effects can reveal activity. The Server and remote program still receive the input. [Measurements and limitations](docs/RJ005_REVIEW.md)
+QUIC packet timing and sizes can still vary. Other Attachments, controls and command effects can reveal activity. The Server and remote program still receive the input. [Measurements and limitations](docs_en/RJ005_REVIEW.md)
 
 # Sessions
 A Session keeps running when its Client goes: after `Enter ~ .` (detach, as the escape of ssh), a closed window or a lost connection. Attach to it again from any computer with a key of the same Account.
@@ -116,11 +118,11 @@ A Session keeps running when its Client goes: after `Enter ~ .` (detach, as the 
 **Closing the window does not end the Session, it only detaches.** Its programs keep running and detached Sessions accumulate on the Server until you end them with `exit` or `stpt terminate`, or set `detach_timeout` (see Configuration).
 
 ```
-stpt sessions alice@host                       # list the Sessions of the Account
-stpt connect alice@host --name work            # a new Session named work
-stpt connect alice@host --attach work          # attach to it again
-stpt detach alice@host work --all              # detach all Attachments (from another window)
-stpt terminate alice@host work                 # end it: HUP, KILL after 5 s (--force: at once)
+stpt sessions alice@host:PORT                       # list the Sessions of the Account
+stpt connect alice@host:PORT --name work            # a new Session named work
+stpt connect alice@host:PORT --attach work          # attach to it again
+stpt detach alice@host:PORT work --all              # detach all Attachments (from another window)
+stpt terminate alice@host:PORT work                 # end it: HUP, KILL after 5 s (--force: at once)
 ```
 - `SESSION` is the Session ID, its name, or a unique beginning of the ID as `stpt sessions` shows it.
 - Several Clients may be attached to one Session at once; all see the output, all may type. `--read-only` only watches; `--takeover` detaches the others first. The size of the window that typed last applies.
@@ -142,13 +144,13 @@ A lost connection in `connect` is repaired automatically: the Client notices it 
 `stpt fs` transfers regular files and manages files on Linux and Windows Servers under the Account's filesystem permissions. It needs no terminal or Session. Linux Server paths are absolute POSIX paths; Windows Server paths are absolute local-volume drive paths. Local paths use the Client's native syntax. The Windows file service uses the transport Account/token; G3 is resolved in 0.4.1-0.
 
 ```
-stpt fs push alice@host ./local.bin /home/alice/remote.bin
-stpt fs pull alice@host /home/alice/remote.bin ./copy.bin
-stpt fs stat alice@host /home/alice/remote.bin
-stpt fs list alice@host /home/alice
-stpt fs mkdir alice@host /home/alice/new-directory
-stpt fs rename alice@host /home/alice/old-name /home/alice/new-name
-stpt fs remove alice@host /home/alice/empty-directory
+stpt fs push alice@host:PORT ./local.bin /home/alice/remote.bin
+stpt fs pull alice@host:PORT /home/alice/remote.bin ./copy.bin
+stpt fs stat alice@host:PORT /home/alice/remote.bin
+stpt fs list alice@host:PORT /home/alice
+stpt fs mkdir alice@host:PORT /home/alice/new-directory
+stpt fs rename alice@host:PORT /home/alice/old-name /home/alice/new-name
+stpt fs remove alice@host:PORT /home/alice/empty-directory
 ```
 
 - Every operation accepts `--fingerprint` and `-i` as the terminal commands do. `stpt fs help COMMAND` describes its arguments. Success exits with 0; file or Connection errors with 255.
@@ -166,8 +168,8 @@ The remote path chooses its own kind independently of the Client OS. `/home/alic
 Windows paths reject UNC, device/extended namespaces, drive-relative paths, ADS, empty components, `.`/`..`, control/reserved characters, trailing ASCII dots/spaces and reserved device names (including extensions and COM/LPT superscript variants). A drive root may be used for stat/list only. POSIX roots have the same operation restriction. Native filesystem name/length/permission checks still apply on the Server. Windows resolves actual local drive roots to volume GUIDs, refuses network and substituted drive aliases, and opens one component at a time relative to pinned directory handles. It inspects final links for stat/remove/rename without following them. Uploads use protected owner/SYSTEM/Administrators ACLs, delete-on-close staging and atomic no-replace hard-link publication. Filesystems must support the required native ACL, handle identity and hard-link operations; unsupported operations are refused. Pinned directories cannot be moved or deleted until the operation or retained upload ends. Ordinary Windows sharing conflicts can cause ACCESS_DENIED.
 
 ```
-stpt fs stat alice@host /home/alice/a --metadata
-stpt fs list alice@host /home/alice --metadata
+stpt fs stat alice@host:PORT /home/alice/a --metadata
+stpt fs list alice@host:PORT /home/alice --metadata
 ```
 
 The usual columns remain unchanged; `--metadata` appends `mtime`, `mode`, `readonly`, separated by tabs. Missing/inapplicable values are `-`. Mtime is UTC epoch `[seconds,nanoseconds]` with nine fractional digits: `[-1,500000000]` denotes half a second before 1970. POSIX mode is three octal rwx digits, with no set-ID/sticky bits; Windows read-only is `true`/`false`. Linux stat and directory listings inspect final links as entries and report their own metadata, not the target's. Stat sizes may exceed the configured transfer limit. Unknown entry kinds display as `other` without inferred attributes.
@@ -178,8 +180,8 @@ Listing names are validated for their remote path kind and escaped for terminal 
 Add `--resume-state DIRECTORY` to push or pull to opt in. After a lost Connection or file timeout, rerun the **same command** with the same directory to request resume explicitly:
 
 ```
-stpt fs push alice@host ./local.bin /home/alice/remote.bin --resume-state ./upload-state
-stpt fs pull alice@host /home/alice/remote.bin ./copy.bin --resume-state ./download-state
+stpt fs push alice@host:PORT ./local.bin /home/alice/remote.bin --resume-state ./upload-state
+stpt fs pull alice@host:PORT /home/alice/remote.bin ./copy.bin --resume-state ./download-state
 ```
 
 The directory belongs to one transfer: it binds the verified Server Identity, Account, remote path, local path, algorithm and replacement policy. Use a dedicated private directory; STPT requires mode 0700 and the current owner on Unix, and restricts its Windows DACL to the owner and SYSTEM. Existing state files must also belong to the current user and remain private. Windows creates state directories/files atomically with a private descriptor and explicit current owner, checks the opened object before writing, and refuses unsafe existing state. Concurrent use is locked. Download state must be on a filesystem that can publish to the chosen local destination using the requested native operation; choosing a directory beside that destination is recommended. Both endpoints reread and hash the prefix, then verify the whole file including that prefix. A changed download length/prefix is refused; a changed upload prefix cancels the attempt. A changed suffix is not an immutable historical snapshot.
@@ -214,6 +216,10 @@ SHA256:mskzIR8pKPbyewk8I+WgXjvBQaQbFA9RwVO8MvQ0apc
 ```
 </details>
 
+# Connection limits
+
+Each Server listener accepts up to 64 simultaneous attempts through authentication, including up to eight from one IP. Clients behind a shared NAT share those eight slots. Excess attempts receive no reply and may time out. Retry after other attempts complete. Authenticated Connections no longer occupy these slots.
+
 # Keeping a terminal through a transport restart
 
 Both Linux transport modes require seccomp and Landlock. The Server applies its profile before accepting connections. With forwarding disabled, the restartable supervisor keeps the original bound UDP socket and cannot open another Internet datagram socket. The combined Server can open datagram sockets for QUIC. Both modes permit IPv4 stream sockets for local Session file and mount requests. Account commands start through a separate Session broker launcher.
@@ -237,7 +243,7 @@ signer_account = "stpt-key"
 transport_account = "stpt-net"
 ```
 
-Start `stpt tls-signer --config PATH` under the signing account before starting `stpt server --config PATH` under the transport account. Use `stpt tls-signer --config PATH --fingerprint` under the signing account to obtain the pin. The transport requires an OS permission denial when opening the key. On Linux the signer requires Landlock ABI 3 or later and seccomp filter support. It loads the key and enters the sandbox before accepting requests. Each new full TLS handshake needs a response from the signing service. Existing configurations without this table use the transport's local identity key.
+Start `stpt tls-signer --config PATH` under the signing account before starting `stpt server --config PATH` under the transport account. Use `stpt tls-signer --config PATH --fingerprint` under the signing account to obtain the pin. The transport requires an OS permission denial when opening the key. On Linux the signer requires Landlock ABI 3 or later and seccomp filter support. It loads the key and enters the sandbox before accepting requests. Each new full TLS handshake needs a response from the signing service. The transport allows one active signing request and 16 queued requests. The three-second deadline includes queue time. A full queue or timeout fails the handshake. Existing configurations without this table use the transport's local identity key.
 
 # Authenticated Connection workers
 
@@ -245,15 +251,15 @@ Set `authorization_account` in the Server configuration to run authorization und
 
 On Linux each Session OS broker enters its seccomp and Landlock sandbox after launching the verified Account command and before reporting it ready. The command keeps its normal Account permissions. When FUSE is available, a per-Session helper owns the pinned mount namespace and releases its mounts when the broker exits.
 
-On Linux the authorization service requires seccomp filters and Landlock ABI 3 or later, including when it runs under the default identity. Its read scope includes the configuration directory, the authorized keys directory, and directories containing the initial user CA bundles. Publish replacement configuration files and bundles inside those trees. Restart the Server when provisioning a new policy directory outside them. OS permissions still apply to every file, including other files in a permitted tree. Account lookup can read the system libraries and the startup instances of `/etc/passwd`, `/etc/nsswitch.conf` and `/etc/ld.so.cache`. Restart after replacing those individual files if the lookup requires the replacement.
+On Linux the authorization service requires seccomp filters and Landlock ABI 3 or later, including when it runs under the default identity. Its read scope includes the configuration directory, the authorized keys directory, and directories containing the initial user CA bundles. Publish replacement configuration files and bundles inside those trees. Restart the Server when provisioning a new policy directory outside them. OS permissions still apply to every file, including other files in a permitted tree. Account lookup can read the system libraries and the startup instances of `/etc/passwd`, `/etc/nsswitch.conf` and `/etc/ld.so.cache`. On GNU/Linux, replacing `/etc/passwd` no longer requires a restart for local Accounts when NSS lists `files` first without action overrides. The replacement must be a regular, root-owned, world-readable file of at most 8 MiB without group or other write access. Symlinks are refused. If the sandbox cannot open the replacement, only verified local entries can authorize a login or Session launch. For other NSS configurations, or after replacing the other startup files, restart if lookup needs the new files. Plan for loss of retained Sessions on full restart. [Regression](docs_en/RL003_REVIEW.md)
 
 On Linux, specify the login name of a provisioned non-root user, for example `authorization_account = "stpt-auth"`. The launcher needs permission to change UID and GID and clear supplementary groups. Give the service read access to root-owned policy files and search access to their directories. Keep policy directories administrator-writable. Restrict the private Server key to the signing account when using a separate signer, or to the transport account when using local signing.
 
-On Windows, specify the SID of a local standard user. From the transport account on the Server machine, export a PowerShell credential for `COMPUTER\local-user` with `Export-Clixml` to `authorization-<SID>.xml` beside the configuration. Protect this file with an administrator-controlled ACL. Grant the service read/execute access to the installed executable and its runtime libraries, read access to policy, and no access to the private Server key. The authorized-keys filename still names the Account served by the transport.
+On Windows, specify the SID of a local standard user. From the transport account on the Server machine, export a PowerShell credential for `COMPUTER\local-user` with `Export-Clixml` to `authorization-<SID>.xml` beside the configuration. Protect this file with an administrator-controlled ACL. Grant the service read/execute access to the installed executable and its runtime libraries, read access to policy, and no access to the private Server key. The authorized-keys filename still names the Account served by the transport. Run the separate-account Windows test from an elevated interactive session. A child started with alternate credentials from an SSH session can fail during Windows initialization (0xC0000142). The Server then refuses startup.
 
 The Server starts one authorization service before listening. It checks Account policy at login and decides whether the authenticated key permits a requested operation on that Connection. If the service exits, authenticated Connections close. Restart the Server to accept logins again.
 
-On Linux and Windows, each authenticated Connection has a separate process that parses control requests and Channel openings, decodes incoming Channel frames and encodes outgoing frames. The Server admits up to 128 such workers. If it cannot start an isolated worker, the Connection closes. Linux requires procfs, `close_range(CLOSE_RANGE_CLOEXEC)`, Landlock ABI 3 or later and seccomp filter support. Activating both restrictions is required before the worker can process messages. The filter supports little-endian x86-64 and AArch64. Windows uses restricted tokens, local named pipes and Job objects. [Server architecture](docs/ARCHITECTURE.md)
+On Linux and Windows, each authenticated Connection has a separate process that parses control requests and Channel openings, decodes incoming Channel frames and encodes outgoing frames. The Server admits up to 128 such workers. If it cannot start an isolated worker, the Connection closes. Linux requires procfs, `close_range(CLOSE_RANGE_CLOEXEC)`, Landlock ABI 3 or later and seccomp filter support. Activating both restrictions is required before the worker can process messages. The filter supports little-endian x86-64 and AArch64. Windows uses restricted tokens, local named pipes and Job objects. [Server architecture](docs_en/ARCHITECTURE.md)
 
 # Windows Server
 Windows 11 runs terminal Sessions through ConPTY and commands through built-in Windows PowerShell. By default the Server serves the canonical Account name returned by `[Environment]::UserName`. Commands for that Account use the transport token, including its elevation state.
@@ -272,7 +278,7 @@ built-in system identities, domain accounts and active administrator tokens.
    modification by ordinary users, including the service user.
 2. Provide an absolute path to an existing Server configuration. Use
    absolute paths inside it too, since the SCM working directory can differ
-   from your console. Start with `listen = "127.0.0.1:843"`. Grant the
+   from your console. Start with `listen = "127.0.0.1:50843"`. Grant the
    service user read access to the configuration and authorized keys.
    For a local identity, generate and record the fingerprint with
    `stpt server --config C:\ProgramData\stpt\server.toml --fingerprint`
@@ -334,15 +340,15 @@ Put the authorized public-key line in `authorized_keys\ACCOUNT`. Create `server.
 ```toml
 identity_key = 'C:\Users\Alice\AppData\Local\stpt-server\server_key'
 authorized_keys = 'C:\Users\Alice\AppData\Local\stpt-server\authorized_keys'
-listen = '127.0.0.1:843'
+listen = '127.0.0.1:50843'
 ```
 
 Run `stpt server --config PATH --fingerprint`, verify the fingerprint on the Client, then start `stpt server --config PATH`. Select a reachable listen address explicitly for remote access. Private keys are created with an owner/SYSTEM/Administrators DACL; unsafe key/configuration ACLs and final reparse points are refused. Keep installation/configuration ancestor directories under trusted control as well.
 
-Windows supports `connect`, `exec`, Sessions, detach/reattach, resize and termination. `--no-shell` transports arguments through a private single-binary helper so empty arguments, quotes and metacharacters reach a native executable unchanged. Batch files require an explicit shell command. ConPTY dimensions are limited by Win32 signed coordinates (32767 per dimension); oversized openings are refused. TERM/KILL/HUP map to owned Job termination; unsupported POSIX signals are ignored. Closing the Server, even forcibly, closes its kill-on-close Jobs and ends Session descendants. `stpt fs` is available for this same Account/token on local volume drives; file limits, explicit resume and private upload publication apply as described above. G3 is resolved. The [Tier RE scenario review](docs/RE_REVIEW.md) is complete in 0.4.1-2, including native Windows/Linux tests and real downloads above 4 GiB.
+Windows supports `connect`, `exec`, Sessions, detach/reattach, resize and termination. `--no-shell` transports arguments through a private single-binary helper so empty arguments, quotes and metacharacters reach a native executable unchanged. Batch files require an explicit shell command. ConPTY dimensions are limited by Win32 signed coordinates (32767 per dimension); oversized openings are refused. TERM/KILL/HUP map to owned Job termination; unsupported POSIX signals are ignored. Closing the Server, even forcibly, closes its kill-on-close Jobs and ends Session descendants. `stpt fs` is available for this same Account/token on local volume drives; file limits, explicit resume and private upload publication apply as described above. G3 is resolved. The [Tier RE scenario review](docs_en/RE_REVIEW.md) is complete in 0.4.1-2, including native Windows/Linux tests and real downloads above 4 GiB.
 
 # Server key
-Set `transport_profile` at the top level of both the Client's `config.toml` and the Server's `server.toml`. The default `"baseline"` requires X25519MLKEM768. Set `transport_profile = "enhanced"` on both endpoints for SecP384r1MLKEM1024. Restart the Server after changing the setting. Both profiles negotiate AES-256-GCM or ChaCha20-Poly1305.
+Set `transport_profile` at the top level of both the Client's `config.toml` and the Server's `server.toml`. The default `"baseline"` requires X25519MLKEM768. Set `transport_profile = "enhanced"` on both endpoints for SecP384r1MLKEM1024. Restart the Server after changing the setting. Both profiles offer AES-256-GCM, ChaCha20-Poly1305 and AES-128-GCM in that order.
 
 A missing matching hybrid share or Server signature scheme results in zero UDP replies, including for fragmented ClientHello messages. The Client can time out. The profile also applies to reattach, migration and rotation. The compatibility flag `--require-ml-dsa-65` asserts baseline and conflicts with enhanced.
 
@@ -363,7 +369,7 @@ On each Client, bind the address and port to a local PEM bundle containing exact
 ```toml
 # Client config.toml
 [server_ca]
-"terminal.example.org:843" = "/etc/stpt/trust/server-ca-and-crls.pem"
+"terminal.example.org:50843" = "/etc/stpt/trust/server-ca-and-crls.pem"
 ```
 
 Verify the CA independently before switching an address with a raw-key pin. Remove the old pin explicitly with `stpt trust remove HOST:PORT` and configure CA trust before connecting. CA mode uses the configured anchor, verifies the destination on every handshake and leaves `known_servers` untouched. The Server leaf must match the transport profile. The CA issuer policy is unchanged.
@@ -401,7 +407,7 @@ To export a private PKCS#8 v1 copy on the same machine, use `stpt cert export-ke
 Before deployment, check public chains against the staged configuration:
 
 ```sh
-stpt cert check server-chain.pem --server terminal.example.org:843 --config client.toml
+stpt cert check server-chain.pem --server terminal.example.org:50843 --config client.toml
 stpt cert check alice-chain.pem --account alice --right list --config server.toml
 ```
 
@@ -411,7 +417,7 @@ A successful check prints the leaf key fingerprint and earliest certificate or C
 
 The Server generates ML-DSA-65 for `transport_profile = "baseline"` (default) and ML-DSA-87 for `"enhanced"`. Optional `identity_algorithm` must agree (`"ml-dsa-65"` or `"ml-dsa-87"`). A mismatched or legacy Ed25519 key stops startup and remains intact.
 
-For a legacy deployment or profile change, select a fresh `identity_key` path and remove any obsolete `identity_algorithm` setting. Run `stpt server --config PATH --fingerprint` and distribute the new fingerprint through an independent trusted channel. Start the new Server and select the same profile on the Client. For an existing raw pin run `stpt trust migrate HOST:PORT --fingerprint SHA256:...`. The Client checks the live TLS identity before replacing the pin. A failed check leaves the old pin intact. For first contact use `stpt sessions ACCOUNT@HOST --fingerprint SHA256:...`.
+For a legacy deployment or profile change, select a fresh `identity_key` path and remove any obsolete `identity_algorithm` setting. Run `stpt server --config PATH --fingerprint` and distribute the new fingerprint through an independent trusted channel. Start the new Server and select the same profile on the Client. For an existing raw pin run `stpt trust migrate HOST:PORT --fingerprint SHA256:...`. The Client checks the live TLS identity before replacing the pin. A failed check leaves the old pin intact. For first contact use `stpt sessions ACCOUNT@HOST:PORT --fingerprint SHA256:...`.
 
 The Server proves its identity with a key, as an ssh host key. It creates the key at its first start, in `/etc/stpt/server_key` on Linux or `%PROGRAMDATA%\stpt\server_key` on Windows (setting `identity_key`), readable by its owner only; the Server refuses a key file that others can read.
 
@@ -424,6 +430,14 @@ The Client remembers the key of every Server it trusts, in `known_servers` next 
 - First connection: the Client shows the fingerprint and asks; type `yes` only if it equals, in full, the fingerprint you got from the administrator. Or pass that fingerprint with `--fingerprint`: then the Client checks it and does not ask. Without a terminal and without `--fingerprint` the Client refuses to connect.
 - Later connections: the key must be the remembered one.
 - Changed key: the Client refuses to connect and shows both fingerprints. Someone may be intercepting the connection, or the Server got a new key. For a planned rotation, use the signed transition below. For independent recovery, verify the new fingerprint with the administrator and use `stpt trust migrate` as described above.
+
+#### Changing the destination port
+
+Before upgrading, add the verified previous port to bare hosts in commands, automation, hand-written `known_servers` entries and `[server_ca]` keys. Older drafts inferred UDP 843. Use explicit `:843` to retain that destination. STPT never tries a fallback port.
+
+Run `stpt trust list` before changing a destination. The Client identifies each Server by the host you specify and its effective UDP port. When a gateway translates ports, use the public port in Client commands, CA configuration and rotation proofs. Set the internal port in the Server's `listen` setting. Update UDP firewall rules and any service overrides. Restarting the Server ends its in-memory Sessions.
+
+For a new raw-key address, verify the full fingerprint independently and run `stpt sessions ACCOUNT@HOST:PORT --fingerprint SHA256:FULL_FINGERPRINT`. Keep the old entry during the transition. A proof for the old port cannot enroll the new one. For CA trust, configure the exact new `HOST:PORT` in `[server_ca]` before connecting. A missing entry selects raw-key mode. Stop if a CA deployment unexpectedly prompts for a raw key.
 
 #### Planned Server key rotation
 
@@ -482,7 +496,7 @@ Command line options override the file. Unknown keys and invalid values are erro
 
 ```toml
 transport_profile = "baseline"   # baseline or enhanced, must match the Client
-listen = "[::]:843"   # address and UDP port; IPv6 addresses in brackets; [::] also accepts IPv4
+listen = "[::]:50843"   # address and UDP port; IPv6 addresses in brackets; [::] also accepts IPv4
 log_level = "info"    # error, warn, info, debug or trace; -v and -q override it
 identity_key = "/etc/stpt/server_key"   # Server key file, created if missing
 authorized_keys = "/etc/stpt/authorized_keys"   # directory of authorized user keys, one file per Account
@@ -521,7 +535,7 @@ The program is `target/release/stpt` (`stpt.exe` on Windows).
 
 Install `debhelper` alongside the build prerequisites. From the repository root run `sh packaging/debian/build.sh` as a regular user. Install the printed path with `sudo apt install /absolute/path/to/package.deb`. The package includes both roles and leaves the Server disabled on first installation.
 
-For Server use, review `/etc/stpt/server.toml` (initially UDP on `127.0.0.1:843`) and provision public keys under `/etc/stpt/authorized_keys/`. Run `sudo stpt server --fingerprint` to create the host key and obtain its fingerprint. Then run `sudo systemctl enable --now stpt.service`. Check logs with `sudo journalctl -u stpt.service`. Restart the service after changing the listen address.
+For Server use, set `listen` in `/etc/stpt/server.toml` (the package leaves it unset) and provision public keys under `/etc/stpt/authorized_keys/`. Run `sudo stpt server --fingerprint` to create the host key and obtain its fingerprint. Then run `sudo systemctl enable --now stpt.service`. Check logs with `sudo journalctl -u stpt.service`. Restart the service after changing the listen address.
 
 On a disposable Debian system with systemd, iproute2 and no previous STPT installation, run `sudo sh packaging/debian/smoke.sh /absolute/path/to/package.deb` to test installation, startup, key permissions, restart and shutdown. It leaves the package installed and the service stopped.
 
@@ -568,7 +582,7 @@ Select the absolute directory in the Client's second terminal and enter the disp
 
 The Linux Server backend requires root, usable `/dev/fuse`, `fusectl` and permission to create and enter private mount namespaces. The Linux Client uses `openat2` for confined access. If these requirements cannot be met the request fails. Windows retains individual read/create requests.
 
-Each Linux Session's OS broker owns its mount namespace and releases the affected mount on revocation, granting Attachment loss or Session termination. Other Sessions keep their mounts. If the Server's FUSE worker exits during a read, the pending read fails and the Client closes the grant. An open file descriptor cannot keep the mount readable. See the [Tier RF scenario review](docs/RF_REVIEW.md).
+Each Linux Session's OS broker owns its mount namespace and releases the affected mount on revocation, granting Attachment loss or Session termination. Other Sessions keep their mounts. If the Server's FUSE worker exits during a read, the pending read fails and the Client closes the grant. An open file descriptor cannot keep the mount readable. See the [Tier RF scenario review](docs_en/RF_REVIEW.md).
 
 
 ## TCP port forwarding
@@ -580,9 +594,9 @@ flat addresses and cannot exchange forwarding rules and flows with this build.
 Forwarding runs without a terminal Session. A rule and its TCP connections end when their authenticated STPT Connection ends; there is no automatic reconnect or TCP replay. Ctrl+C stops the foreground command. QUIC migration preserves the existing Connection. The command prints the actual listener address, including an allocated port when `--bind` uses port 0.
 
 ```
-stpt forward alice@server --mode local --bind 127.0.0.1:15432 --target db.internal:5432
-stpt forward alice@server --mode remote --bind 127.0.0.1:8080 --target 127.0.0.1:3000
-stpt forward alice@server --mode dynamic --bind 127.0.0.1:1080
+stpt forward alice@server:PORT --mode local --bind 127.0.0.1:15432 --target db.internal:5432
+stpt forward alice@server:PORT --mode remote --bind 127.0.0.1:8080 --target 127.0.0.1:3000
+stpt forward alice@server:PORT --mode dynamic --bind 127.0.0.1:1080
 ```
 
 Local mode listens on the Client and connects from the Server; remote mode listens on the Server and connects to the exact locally configured Client target. Dynamic mode is a restricted SOCKS5 CONNECT proxy with domain resolution on the Server. Applications must request proxy-side DNS themselves (for example, a SOCKS hostname mode); local application DNS is not prevented. SOCKS BIND, UDP, local Unix sockets and SOCKS authentication methods other than no-authentication are unsupported.
@@ -610,7 +624,7 @@ Server target filters apply to local/dynamic mode. Remote mode delegates the des
 
 The CLI currently runs one rule per command/Connection. Protocol/runtime budgets support several rules on a Connection. Defaults: 8 rules/64 flows per Connection, 32/256 per Account, 256/2048 per Server, and 64 concurrent native DNS/socket helpers. Rule/flow opening and SOCKS handshake have 10-second deadlines; blocked data work has a 60-second progress deadline. Healthy idle TCP flows have no service idle timeout. Queues and admissions are bounded; cancellation does not retry a target connection.
 
-The [Tier RG scenario review](docs/RG_REVIEW.md) records 0.5.0-1 cancellation, quota and timeout fixes, foreground route monitoring and all 41 acceptance scenarios. DNS permissions reject disallowed ports before resolution; exact name allowlists use canonical lowercase ASCII names (one optional final root dot is normalized).
+The [Tier RG scenario review](docs_en/RG_REVIEW.md) records 0.5.0-1 cancellation, quota and timeout fixes, foreground route monitoring and all 41 acceptance scenarios. DNS permissions reject disallowed ports before resolution; exact name allowlists use canonical lowercase ASCII names (one optional final root dot is normalized).
 
 ## Server audit
 
@@ -629,7 +643,7 @@ On Windows, put only `[audit]` and `mandatory = true` in the ordinary Server's c
 stpt audit-collector --server-pid <PID> --directory C:\ProgramData\STPT-audit --segment-bytes 8388608
 ```
 
-The writer retains the current segment (`events`) and one previous segment (`events.previous`). Each defaults to 8 MiB, with a minimum configured limit of 4096 bytes. Keep the Server's diagnostic output in a protected service destination to receive journal failure notifications. Omit the audit table to disable the facility. With the table present, `mandatory` defaults to false. Startup checks the sink in either mode. During operation, mandatory mode refuses new audited actions when persistence cannot be confirmed. Revocation, detach and termination still proceed. See the [record format and failure behavior](docs/ARCHITECTURE.md#24-server-audit-rh001).
+The writer retains the current segment (`events`) and one previous segment (`events.previous`). Each defaults to 8 MiB, with a minimum configured limit of 4096 bytes. Keep the Server's diagnostic output in a protected service destination to receive journal failure notifications. Omit the audit table to disable the facility. With the table present, `mandatory` defaults to false. Startup checks the sink in either mode. During operation, mandatory mode refuses new audited actions when persistence cannot be confirmed. Revocation, detach and termination still proceed. See the [record format and failure behavior](docs_en/ARCHITECTURE.md#24-server-audit-rh001).
 
 ## Terminal recording
 
@@ -658,7 +672,7 @@ The writer retains a single segment up to 8 MiB by default (minimum 64 KiB). It 
 
 ## Session command history
 
-Use `stpt history alice@host SESSION` to read retained commands without attaching. Supply a Session ID, unique prefix or name. The Client prints an entry ID followed by escaped text. A multiline command occupies one output line.
+Use `stpt history alice@host:PORT SESSION` to read retained commands without attaching. Supply a Session ID, unique prefix or name. The Client prints an entry ID followed by escaped text. A multiline command occupies one output line.
 
 **Keep secrets out of submitted commands.** Use the program's private password prompt or its secret-input facility. A literal password, token or API key in an ordinary visible argument can appear verbatim in history. STPT has no automatic secret redaction. The shell integration must omit the entire command if it is private, history-suppressed, contains any input entered with echo off, or lacks affirmative evidence for the whole line.
 

@@ -2,6 +2,7 @@
 /mutants.out/
 /mutants.out.old/
 /docs/DENY_REVIEW.md
+/docs_en/DENY_REVIEW.md
 
 # Python packaging tools
 __pycache__/

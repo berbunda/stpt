@@ -1,0 +1,57 @@
+diff --git a/src/crypto/aws_lc_rs/mod.rs b/src/crypto/aws_lc_rs/mod.rs
+index 8f912e9a56671a48fee84e9c7955bf91df6cd0ec..b2e21ff8fcb3c30228398e822d0470119ea17c1d 100644
+--- a/src/crypto/aws_lc_rs/mod.rs
++++ b/src/crypto/aws_lc_rs/mod.rs
+@@ -244,7 +244,7 @@ static SUPPORTED_SIG_ALGS: WebPkiSupportedAlgorithms = WebPkiSupportedAlgorithms
+ /// [`DEFAULT_KX_GROUPS`] is provided as an array of this provider's defaults.
+ pub mod kx_group {
+     pub use super::kx::{SECP256R1, SECP384R1, X25519};
+-    pub use super::pq::{MLKEM768, MLKEM1024, SECP256R1MLKEM768, X25519MLKEM768};
++    pub use super::pq::{MLKEM768, MLKEM1024, SECP256R1MLKEM768, SECP384R1MLKEM1024, X25519MLKEM768};
+ }
+ 
+ /// A list of the default key exchange groups supported by this provider.
+@@ -262,6 +262,7 @@ pub static DEFAULT_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+ pub static ALL_KX_GROUPS: &[&dyn SupportedKxGroup] = &[
+     kx_group::X25519MLKEM768,
+     kx_group::SECP256R1MLKEM768,
++    kx_group::SECP384R1MLKEM1024,
+     kx_group::SECP384R1,
+     kx_group::X25519,
+     kx_group::SECP256R1,
+diff --git a/src/crypto/aws_lc_rs/pq/mod.rs b/src/crypto/aws_lc_rs/pq/mod.rs
+index 2a61dd88232fdc47ae3dd494798138e357f5ca25..f5c7d27f5438c7a385f592e484337bf1ea234521 100644
+--- a/src/crypto/aws_lc_rs/pq/mod.rs
++++ b/src/crypto/aws_lc_rs/pq/mod.rs
+@@ -38,6 +38,19 @@ pub static SECP256R1MLKEM768: &dyn SupportedKxGroup = &hybrid::Hybrid {
+     },
+ };
+ 
++/// SecP384r1MLKEM1024 from RFC 10024. Both shares and the secret start with P-384.
++pub static SECP384R1MLKEM1024: &dyn SupportedKxGroup = &hybrid::Hybrid {
++    classical: kx_group::SECP384R1,
++    post_quantum: MLKEM1024,
++    name: NamedGroup::secp384r1MLKEM1024,
++    layout: hybrid::Layout {
++        classical_share_len: 97,
++        post_quantum_client_share_len: 1568,
++        post_quantum_server_share_len: 1568,
++        post_quantum_first: false,
++    },
++};
++
+ /// This is the [MLKEM] key encapsulation mechanism in NIST with security category 3.
+ ///
+ /// [MLKEM]: https://datatracker.ietf.org/doc/draft-ietf-tls-mlkem
+diff --git a/src/msgs/enums.rs b/src/msgs/enums.rs
+index 264dc1324ffca344a09002dcd21db2b16ea220da..ff3b7efcaa1b6a2cd94ea11b76aca59aa89e3af1 100644
+--- a/src/msgs/enums.rs
++++ b/src/msgs/enums.rs
+@@ -254,6 +254,7 @@ enum_builder! {
+         MLKEM768 => 0x0201,
+         MLKEM1024 => 0x0202,
+         secp256r1MLKEM768 => 0x11eb,
++        secp384r1MLKEM1024 => 0x11ed,
+         X25519MLKEM768 => 0x11ec,
+     }
+ }

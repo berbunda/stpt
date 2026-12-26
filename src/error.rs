@@ -278,7 +278,7 @@ mod tests {
             .unwrap();
         let b = identity::ServerKey::generate().public_key().fingerprint();
         let e = Error::KeyChanged {
-            address: "host".parse().unwrap(),
+            address: "host:843".parse().unwrap(),
             stored: a,
             presented: b,
         };

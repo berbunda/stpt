@@ -1,0 +1,20 @@
+--- a/tests/certificates.rs
++++ b/tests/certificates.rs
+@@ -206,7 +206,7 @@
+     let home = dir("cert-client");
+     #[cfg(windows)]
+     common::windows_security::make_private(&home).unwrap();
+-    let config = server_config("cert-server", "log_level='debug'");
++    let config = server_config("cert-server", "log_level='debug'\ntransport_profile='enhanced'");
+     let work = Path::new(&config).parent().unwrap();
+     let cli = |args: &[&str]| stpt_in(&home, args);
+     let user_key = home.join("stpt/id_ml_dsa");
+@@ -327,7 +327,7 @@
+     let policy = |host: &str, bundle: &Path| {
+         fs::write(
+             &client_config,
+-            format!("[server_ca]\n{host:?} = {bundle:?}\n"),
++            format!("transport_profile='enhanced'\n[server_ca]\n{host:?} = {bundle:?}\n"),
+         )
+         .unwrap()
+     };

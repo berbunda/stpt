@@ -19,11 +19,12 @@ test "$(systemctl is-active stpt.service)" = inactive
 systemd-analyze verify stpt.service
 test "$(stat -c %u:%a /etc/stpt/authorized_keys)" = 0:755
 test ! -e /etc/stpt/server_key
+printf '%s\n' 'listen = "127.0.0.1:50843"' >> /etc/stpt/server.toml
 trap 'systemctl stop stpt.service' EXIT
 check_server() {
     for attempt in $(seq 1 50); do
         if systemctl is-active --quiet stpt.service &&
-            ss -Hulnp 'sport = :843' | grep -F '127.0.0.1:843' | grep -q stpt; then
+            ss -Hulnp 'sport = :50843' | grep -F '127.0.0.1:50843' | grep -q stpt; then
             return 0
         fi
         sleep 0.1

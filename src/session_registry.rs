@@ -111,10 +111,8 @@ impl Registry {
             return false;
         }
         #[cfg(unix)]
-        if !nix::unistd::User::from_name(owner)
-            .ok()
-            .flatten()
-            .is_some_and(|u| u.uid.to_string() == *scope)
+        if !crate::authorization_service::account_uid(owner)
+            .is_some_and(|uid| uid.to_string() == *scope)
         {
             return false;
         }

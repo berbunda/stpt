@@ -290,6 +290,12 @@ pub async fn read_started_payload(
     }
     let mut payload = vec![0u8; length as usize];
     recv.read_exact(&mut payload).await?;
+    // PJ005 fixes both sizes. Check before discarding the prefix or passing
+    // the payload to the Channel worker, which can normalize extension keys.
+    // The strict CBOR decoder accepts only this encoding of [0x4040, ...].
+    if payload.starts_with(&[0x82, 0x19, 0x40, 0x40]) && (size != 2 || length != 263) {
+        return Err(Failure::violation("invalid TERMINAL_CELL frame size").into());
+    }
     Ok(payload)
 }
 
@@ -307,6 +313,11 @@ pub async fn write_payload(
     payload: &[u8],
     limit: u64,
 ) -> Result<(), StreamError> {
+    send.write_all(&checked_frame(payload, limit)?).await?;
+    Ok(())
+}
+
+pub fn checked_frame(payload: &[u8], limit: u64) -> Result<Vec<u8>, StreamError> {
     if payload.len() as u64 > limit {
         return Err(Failure::new(
             Code::InternalError,
@@ -317,8 +328,7 @@ pub async fn write_payload(
         )
         .into());
     }
-    send.write_all(&frame(payload)).await?;
-    Ok(())
+    Ok(frame(payload))
 }
 
 /// Frame of `payload`: QUIC variable-length integer length, then the payload (§7.2).

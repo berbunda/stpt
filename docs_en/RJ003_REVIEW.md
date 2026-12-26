@@ -2,7 +2,7 @@
 
 RJ003 completed on 2026-12-09 with STPT 0.7.24-51 on Windows and Ubuntu.
 
-On 2026-12-08, STPT 0.7.24-47 clients on Windows and Ubuntu connected over QUIC to a Linux PTY on an Ubuntu STPT 0.7.24-47 server. The remote applications were Vim 9.1 and htop 3.4.1. Both clients passed the [PJ003 interactive compatibility checks](https://github.com/berbunda/stpt-protocol/blob/main/specs/PROTOCOL.md#default-terminal-rendering-allowlist).
+On 2026-12-08, STPT 0.7.24-47 clients on Windows and Ubuntu connected over QUIC to a Linux PTY on an Ubuntu STPT 0.7.24-47 server. The remote applications were Vim 9.1 and htop 3.4.1. Both clients passed the [PJ003 interactive compatibility checks](https://github.com/berbunda/stpt-protocol/blob/main/specs_en/PROTOCOL.md#default-terminal-rendering-allowlist).
 
 | Client | Local terminal and observation | Remote TERM |
 |---|---|---|
@@ -122,4 +122,4 @@ For the independent emulator check, an isolated Ubuntu Server fixture supplied t
 
 All six live clients exited with status 0. The companion wire test checked the writer bytes and raw offset for both invalid fields: neither field emitted metadata, and only the four replay bytes advanced the offset.
 
-See the [filter tests](../src/terminal_filter.rs), [handoff tests](../src/client/restoration_tests.rs) and [protocol acceptance cases](https://github.com/berbunda/stpt-protocol/blob/main/specs/PROTOCOL.md#client-filter-state-on-reconnect).
+See the [filter tests](../src/terminal_filter.rs), [handoff tests](../src/client/restoration_tests.rs) and [protocol acceptance cases](https://github.com/berbunda/stpt-protocol/blob/main/specs_en/PROTOCOL.md#client-filter-state-on-reconnect).

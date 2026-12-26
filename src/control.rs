@@ -113,12 +113,24 @@ pub fn request_id(message: &Message) -> Result<u64, Failure> {
     })
 }
 
-/// Required unsigned status of a REQUEST_RESULT (§8.4), including unknown error codes.
+/// Validate request scope and normalize unknown codes before dispatch (§13.2).
 pub fn result_code(result: &Message) -> Result<u64, Failure> {
-    result
+    let value = result
         .field(1)
         .and_then(Value::as_uint)
-        .ok_or_else(|| Failure::violation("REQUEST_RESULT without error code"))
+        .ok_or_else(|| Failure::violation("REQUEST_RESULT without unsigned error code"))?;
+    match Code::from_value(value) {
+        Some(
+            Code::NoError
+            | Code::InternalError
+            | Code::LimitExceeded
+            | Code::ChannelRejected
+            | Code::SessionNotFound
+            | Code::AttachmentNotFound,
+        ) => Ok(value),
+        Some(_) => Err(Failure::violation("error code outside request scope")),
+        None => Ok(Code::InternalError as u64),
+    }
 }
 
 /// REQUEST_RESULT for `id` with error code `code` (NO_ERROR: success) (§8.4).
@@ -209,6 +221,10 @@ mod tests {
         assert!(request_id(&Message::new(SESSION_LIST, vec![])).is_err());
         let wrong = Message::new(SESSION_LIST, vec![(0, Value::Nint(1))]);
         assert!(request_id(&wrong).is_err());
+        let denied = request_result(7, Code::ChannelRejected);
+        assert_eq!(request_id(&denied), Ok(7));
+        assert_eq!(result_code(&denied), Ok(7));
+        assert!(result_code(&request_result(7, Code::SessionNameInUse)).is_err());
         let result = request_result(7, Code::InternalError);
         assert_eq!(result.kind, REQUEST_RESULT);
         assert_eq!(result.field(0), Some(&Value::Uint(7)));

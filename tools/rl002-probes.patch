@@ -1,0 +1,476 @@
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -708,6 +708,10 @@
+                 ),
+                 other => Reply::Ordinary(crate::requests::handle(id, other, &context).await),
+             };
++            #[cfg(test)]
++            if (9000..9016).contains(&id) {
++                RL002_READY[(id - 9000) as usize].acquire().await.unwrap().forget();
++            }
+             let _ = results.send((Some(id), result)).await;
+         });
+     }
+@@ -715,6 +719,11 @@
+ 
+ /// Requests of a Connection without a result yet (§8.4).
+ const MAX_OUTSTANDING: usize = 16;
++
++// Disposable RL002 test build only. Hold completed replies before normal dispatch.
++#[cfg(test)]
++static RL002_READY: [tokio::sync::Semaphore; 16] =
++    [const { tokio::sync::Semaphore::const_new(0) }; 16];
+ 
+ /// The control stream of an Established Connection.
+ struct Control<'a> {
+@@ -1105,6 +1114,281 @@
+     use crate::hello::WIRE_VERSION;
+     use crate::tls::{Expected, ServerKeyCheck};
+     use crate::wire::{Message, SERVER_HELLO, frame};
++
++
++    #[tokio::test]
++    async fn rl002_w03() {
++        timeout(Duration::from_secs(20), async {
++            for case in 0..3 {
++                let p = Peer::start(Deadlines::DEFAULT).await;
++                let (mut tx, mut rx) = p.authenticated().await;
++                let (mut send, mut recv) = p.connection.open_bi().await.unwrap();
++                match case {
++                    0 => {
++                        send.reset(Code::NoError.varint()).unwrap();
++                        let _ = recv.read(&mut [0]).await;
++                    }
++                    1 => {
++                        send.finish().unwrap();
++                        assert_eq!(p.closed_with().await, Some(Code::ProtocolViolation));
++                        continue;
++                    }
++                    _ => {
++                        send.write_all(&frame(&channel_open(77).encode()))
++                            .await
++                            .unwrap();
++                        assert!(matches!(recv.read(&mut [0]).await,
++                                Err(quinn::ReadError::Reset(c)) if c.into_inner() == 7));
++                        assert_eq!(
++                            send.stopped().await.unwrap(),
++                            Some(Code::ChannelRejected.varint())
++                        );
++                    }
++                }
++                assert_eq!(request(&mut tx, &mut rx, 51).await, Code::NoError);
++            }
++        })
++        .await
++        .unwrap();
++    }
++
++    #[tokio::test]
++    async fn rl002_w04() {
++        use crate::{
++            auth::pl006::{field, read, send},
++            cbor::Value::Uint,
++        };
++        timeout(Duration::from_secs(20), async {
++            assert_eq!(MAX_OUTSTANDING, 16);
++            for duplicate in [false, true] {
++                let p = Peer::start(Deadlines::DEFAULT).await;
++                let (mut tx, mut rx) = p.authenticated().await;
++                let n = if duplicate { 1 } else { 16 };
++                for i in 0..n {
++                    send(&mut tx, 31, vec![(0, Uint(9000 + i))]).await;
++                }
++                if duplicate {
++                    send(&mut tx, 31, vec![(0, Uint(9000))]).await;
++                    assert_eq!(p.closed_with().await, Some(Code::ProtocolViolation));
++                    RL002_READY[0].add_permits(1);
++                    continue;
++                }
++                send(&mut tx, 31, vec![(0, Uint(9016))]).await;
++                let excess = read(&mut rx, 29).await;
++                assert_eq!(field(&excess, 0), &Uint(9016));
++                assert_eq!(field(&excess, 1), &Uint(6));
++                for i in (0..n).rev() {
++                    RL002_READY[i as usize].add_permits(1);
++                    let result = read(&mut rx, 29).await;
++                    assert_eq!(field(&result, 0), &Uint(9000 + i));
++                    assert_eq!(field(&result, 1), &Uint(0));
++                    assert_eq!(field(&result, 2), &Value::Array(vec![]));
++                }
++                assert_eq!(request(&mut tx, &mut rx, 9016).await, Code::NoError);
++            }
++        })
++        .await
++        .unwrap();
++    }
++
++    #[tokio::test]
++    async fn rl002_a02() {
++        use crate::authorized::RL002_CHECKS;
++        use std::sync::atomic::Ordering::SeqCst;
++        timeout(Duration::from_secs(20), async {
++            let p = Peer::start(FAST_FAILURES).await;
++            let (mut tx, mut rx) = p.hello().await;
++            let other = UserKey::generate();
++            let mut bad = p
++                .user
++                .request(&auth::exporter(&p.connection).unwrap(), "alice");
++            bad.signature[0] ^= 1;
++            let cases = [
++                p.request(&p.user, "bob"),
++                p.request(&other, "alice"),
++                frame(&bad.to_message().encode()),
++            ];
++            for counter in &RL002_CHECKS {
++                counter.store(0, SeqCst);
++            }
++            for i in 0..6 {
++                tx.write_all(&cases[i % 3]).await.unwrap();
++                if i < 5 {
++                    let result = wire::read_message(&mut rx, DEFAULT_MESSAGE_LIMIT)
++                        .await
++                        .unwrap();
++                    assert_eq!(result, Some(auth::result_message(false)));
++                    assert!(
++                        timeout(Duration::from_millis(50), p.connection.open_bi())
++                            .await
++                            .is_err()
++                    );
++                } else {
++                    assert_eq!(p.closed_with().await, Some(Code::AuthFailed));
++                }
++                for counter in &RL002_CHECKS {
++                    assert_eq!(counter.load(SeqCst), i + 1);
++                }
++            }
++        })
++        .await
++        .unwrap();
++    }
++
++    #[tokio::test]
++    async fn rl002_s08() {
++        use crate::{
++            cover,
++            terminal::{Attached, Command, Open, Size, data, data_of},
++        };
++        async fn covered(p: &Peer) -> (quinn::SendStream, quinn::RecvStream) {
++            let (mut tx, mut rx) = p.connection.open_bi().await.unwrap();
++            let mut hello = ClientHello::ours();
++            hello.capabilities.push(cover::OFFER);
++            tx.write_all(&hello_frame(&hello)).await.unwrap();
++            let answer = ServerHello::from_message(&read(&mut rx).await).unwrap();
++            answer.check(&hello).unwrap();
++            assert!(cover::selected(&answer.capabilities));
++            tx.write_all(&p.request(&p.user, &p.account)).await.unwrap();
++            assert!(auth_result(&mut rx).await);
++            (tx, rx)
++        }
++        async fn open(p: &Peer, o: Open) -> (quinn::SendStream, quinn::RecvStream) {
++            let (mut tx, rx) = p.connection.open_bi().await.unwrap();
++            tx.write_all(&frame(&o.to_message().encode()))
++                .await
++                .unwrap();
++            (tx, rx)
++        }
++        async fn read(rx: &mut quinn::RecvStream) -> Message {
++            wire::read_message(rx, 65535).await.unwrap().unwrap()
++        }
++        async fn rejected(p: &Peer, o: Open, code: Code) {
++            let (tx, mut rx) = open(p, o).await;
++            assert!(
++                matches!(wire::read_message(&mut rx,65535).await, Err(StreamError::Reset(c)) if c==code.varint())
++            );
++            assert_eq!(tx.stopped().await.unwrap(), Some(code.varint()));
++        }
++        timeout(Duration::from_secs(90), async {
++            #[cfg(windows)]
++            let (owner, cmd, input) = (
++                crate::process::Account::current_name().unwrap(),
++                "[Console]::WriteLine('ready'); [Console]::WriteLine('alive-' + [Console]::ReadLine())",
++                "317\r",
++            );
++            #[cfg(target_os = "linux")]
++            let (owner, cmd, input) = (
++                nix::unistd::User::from_uid(nix::unistd::geteuid())
++                    .unwrap()
++                    .unwrap()
++                    .name,
++                "echo ready; read x; echo alive-$x",
++                "317\n",
++            );
++            // Isolate the global cover limit from the default eight attachments per Session.
++            let store = Store::start(Policy {
++                attachments_per_session: 33,
++                ..Policy::DEFAULT
++            });
++            let p = Peer::with_accounts(Deadlines::DEFAULT, &owner, &[], store).await;
++            let _control = p.authenticated().await;
++            let (mut original, mut out) = open(
++                &p,
++                Open {
++                    term: Some("xterm".into()),
++                    size: Some(Size {
++                        columns: 80,
++                        rows: 24,
++                        width: 0,
++                        height: 0,
++                    }),
++                    command: Some(Command::Line(cmd.into())),
++                    detach_timeout: Some(5),
++                    ..Open::default()
++                },
++            )
++            .await;
++            let session = Attached::from_message(&read(&mut out).await)
++                .unwrap()
++                .session;
++            let mut text = Vec::new();
++            while !text.windows(5).any(|s| s == b"ready") {
++                text.extend_from_slice(data_of(&read(&mut out).await).unwrap());
++            }
++            let other = p.again().await;
++            let (mut tx, mut rx) = covered(&other).await;
++            let bind = || Open {
++                session: Some(session),
++                cover: true,
++                ..Open::default()
++            };
++            rejected(
++                &other,
++                Open {
++                    takeover: Some(true),
++                    read_only: Some(true),
++                    ..bind()
++                },
++                Code::ChannelRejected,
++            )
++            .await;
++            assert_eq!(request(&mut tx, &mut rx, 70).await, Code::NoError);
++            let mut controls = Vec::new();
++            let mut held = Vec::new();
++            for _ in 0..32 {
++                let client = p.again().await;
++                let control = covered(&client).await;
++                {
++                    let (send, mut recv) = open(&client, bind()).await;
++                    assert_eq!(
++                        Attached::from_message(&read(&mut recv).await)
++                            .unwrap()
++                            .session,
++                        session
++                    );
++                    cover::data(&read(&mut recv).await, true).unwrap();
++                    held.push((send, recv));
++                }
++                controls.push((client, control));
++            }
++            rejected(
++                &other,
++                Open {
++                    takeover: Some(true),
++                    ..bind()
++                },
++                Code::LimitExceeded,
++            )
++            .await;
++            assert_eq!(request(&mut tx, &mut rx, 71).await, Code::NoError);
++            let (mut send, mut recv) = held.pop().unwrap();
++            send.finish().unwrap();
++            while let Some(cell) = wire::read_message(&mut recv, 65535).await.unwrap() {
++                cover::data(&cell, true).unwrap();
++            }
++            let (_replacement, mut admitted) = open(&other, bind()).await;
++            assert_eq!(
++                Attached::from_message(&read(&mut admitted).await)
++                    .unwrap()
++                    .session,
++                session
++            );
++            cover::data(&read(&mut admitted).await, true).unwrap();
++            original
++                .write_all(&frame(
++                    &data(wire::TERMINAL_DATA, input.as_bytes()).encode(),
++                ))
++                .await
++                .unwrap();
++            let mut result = Vec::new();
++            while !result.windows(9).any(|s| s == b"alive-317") {
++                result.extend_from_slice(data_of(&read(&mut out).await).unwrap());
++            }
++        })
++        .await
++        .unwrap();
++    }
+ 
+     const SHORT: Deadlines = Deadlines {
+         hello: Duration::from_millis(300),
+@@ -1328,6 +1612,7 @@
+         async fn closed_with(&self) -> Option<Code> {
+             match self.connection.closed().await {
+                 quinn::ConnectionError::ApplicationClosed(close) => {
++                    assert!(close.reason.is_empty());
+                     Code::from_value(close.error_code.into_inner())
+                 }
+                 other => panic!("{other:?}"),
+--- a/src/authorized.rs
++++ b/src/authorized.rs
+@@ -299,6 +299,11 @@
+     }
+ }
+ 
++// Single-threaded test runner, one authorization attempt at a time.
++#[cfg(test)]
++pub(crate) static RL002_CHECKS: [std::sync::atomic::AtomicUsize; 3] =
++    [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
++
+ pub struct Authorizer {
+     rules: RwLock<Arc<CaRules>>,
+     dir: PathBuf,
+@@ -341,7 +346,11 @@
+     pub fn decide(&self, request: &AuthRequest, exporter: &[u8; 32]) -> Result<Accepted, String> {
+         let fingerprint = request.public_key().fingerprint();
+         let signature = request.signature_valid(exporter);
++        #[cfg(test)]
++        RL002_CHECKS[0].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+         let account = self.accounts.exists(&request.account);
++        #[cfg(test)]
++        RL002_CHECKS[1].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+         if request.method == crate::auth::CERTIFICATE {
+             let rules = self.rules.read().expect("policy lock").clone();
+             let rights = rules.check(&request.account, &request.chain).ok().and_then(
+@@ -362,6 +371,8 @@
+             .as_ref()
+             .ok()
+             .and_then(|keys| keys.iter().find(|k| k.key.as_spki() == request.key));
++        #[cfg(test)]
++        RL002_CHECKS[2].fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+         match (signature, account, &keys, entry) {
+             (true, true, Ok(_), Some(entry)) => Ok(Accepted {
+                 rights: entry.rights,
+--- a/src/wire/vectors.rs
++++ b/src/wire/vectors.rs
+@@ -346,3 +346,99 @@
+     }
+     text
+ }
++
++// Framing only. The corpus contains both directions and multiple stream types.
++#[tokio::test]
++async fn rl002_w01_w02() {
++    tokio::time::timeout(std::time::Duration::from_secs(60), async {
++        let pair = crate::files::tests::Pair::start().await;
++        let (mut client_tx, client_rx) = pair.client.open_bi().await.unwrap();
++        client_tx.write_all(&[1]).await.unwrap();
++        let (server_tx, mut server_rx) = pair.server.accept_bi().await.unwrap();
++        server_rx.read_exact(&mut [0]).await.unwrap();
++        for (mut tx, mut rx) in [(client_tx, server_rx), (server_tx, client_rx)] {
++            let v = corpus();
++            let rows = v["messages"].as_array().unwrap();
++            let mut batch = Vec::new();
++            for row in rows {
++                batch.extend(hex(&row["frame_hex"]));
++            }
++            let write = async {
++                for row in rows {
++                    let bytes = hex(&row["frame_hex"]);
++                    for cut in 1..bytes.len() {
++                        tx.write_all(&bytes[..cut]).await.unwrap();
++                        tokio::task::yield_now().await;
++                        tx.write_all(&bytes[cut..]).await.unwrap();
++                    }
++                }
++                tx.write_all(&batch).await.unwrap();
++            };
++            let read = async {
++                let mut cuts = 0;
++                for row in rows {
++                    let expected = message(row);
++                    for _ in 1..hex(&row["frame_hex"]).len() {
++                        let decoded = read_message(&mut rx, 65535).await.unwrap().unwrap();
++                        assert_eq!(decoded, expected);
++                        cuts += 1;
++                    }
++                }
++                for row in rows {
++                    assert_eq!(
++                        read_message(&mut rx, 65535).await.unwrap(),
++                        Some(message(row))
++                    );
++                }
++                eprintln!("RL002 cuts={cuts}, batch={}", rows.len());
++            };
++            tokio::join!(write, read);
++
++            let list = |v| Message::new(31, vec![(0, Value::Uint(1)), (99, v)]);
++            let mut deep = Value::Null;
++            for _ in 0..14 {
++                deep = Value::Array(vec![deep]);
++            }
++            let full = list(Value::Bytes(vec![
++                0;
++                65535
++                    - list(Value::Bytes(vec![0; 256]))
++                        .encode()
++                        .len()
++                    + 256
++            ]));
++            assert_eq!(full.encode().len(), 65535);
++            for expected in [full, list(deep.clone())] {
++                tx.write_all(&frame(&expected.encode())).await.unwrap();
++                let decoded = read_message(&mut rx, 65535).await.unwrap().unwrap();
++                assert_eq!(decoded, expected);
++                crate::requests::parse(&decoded).unwrap();
++            }
++            for invalid in [
++                list(Value::Array(vec![deep])).encode(),
++                vec![0x82, 0x18, 31, 0xa2, 0, 1, 0, 2],
++                vec![0x82, 0x18, 31, 0xa2, 0, 1, 0x18, 99, 0x61, 0xff],
++                vec![0x82, 0x18, 31, 0xa1, 0, 1, 0],
++                vec![0x82, 0x18, 31, 0xa1, 0, 0x18, 1],
++            ] {
++                tx.write_all(&frame(&invalid)).await.unwrap();
++                assert!(matches!(read_message(&mut rx, 65535).await,
++                    Err(StreamError::Failure(f)) if f.code == Code::ProtocolViolation));
++            }
++            // Non-minimal QUIC length, canonical CBOR.
++            tx.write_all(&[0x40, 6, 0x82, 0x18, 31, 0xa1, 0, 1])
++                .await
++                .unwrap();
++            assert_eq!(
++                read_message(&mut rx, 65535).await.unwrap(),
++                Some(Message::new(31, vec![(0, Value::Uint(1))]))
++            );
++            // Keep the stream open and never provide the announced payload.
++            tx.write_all(&[0x80, 1, 0, 0]).await.unwrap();
++            assert!(matches!(read_message(&mut rx, 65535).await,
++                Err(StreamError::Failure(f)) if f.code == Code::LimitExceeded));
++        }
++    })
++    .await
++    .unwrap();
++}
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -2801,6 +2801,7 @@
+             }
+             match connection.closed().await {
+                 quinn::ConnectionError::ApplicationClosed(close) => {
++                    assert!(close.reason.is_empty());
+                     wire::Code::from_value(close.error_code.into_inner())
+                 }
+                 _ => None,
+@@ -3307,7 +3308,12 @@
+             assert!(request.signature_valid(&exporter), "channel binding");
+             match reply() {
+                 Reply::Bytes(bytes) => send.write_all(&bytes).await.unwrap(),
+-                Reply::Nothing => {}
++                Reply::Nothing => {
++                    let closed = connection.closed().await;
++                    assert!(matches!(closed, quinn::ConnectionError::ApplicationClosed(c)
++                        if c.error_code.into_inner() == 5 && c.reason.is_empty()));
++                    return;
++                }
+                 Reply::Close(code) => connection.close(code.varint(), b""),
+             }
+             connection.closed().await;

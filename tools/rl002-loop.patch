@@ -1,0 +1,148 @@
+--- a/src/pl006_client.rs
++++ b/src/pl006_client.rs
+@@ -233,7 +233,7 @@
+ async fn rl002_w05_s08_client() {
+     use crate::tls::TransportProfile;
+     for profile in [TransportProfile::Baseline, TransportProfile::Enhanced] {
+-        timeout(Duration::from_secs(20), check_profile(profile))
++        timeout(Duration::from_secs(35), check_profile(profile))
+             .await
+             .unwrap();
+     }
+@@ -282,11 +282,11 @@
+                 reason=c.closed()=>assert!(matches!(reason,quinn::ConnectionError::ApplicationClosed(x) if x.error_code.into_inner()==0 && x.reason.is_empty())),
+             }
+         }
+-        for code in [7u32, 6, 6] {
++        for code in [7u32, 6, 6, 0] {
+             let c = quic::accept(listener.accept().await.unwrap())
+                 .await
+                 .unwrap();
+-            let _control =
++            let mut control =
+                 server_checked(&c, public.as_spki(), crate::hello::WIRE_VERSION, |offer| {
+                     let caps = field(offer, 1);
+                     assert_eq!(field(caps, 6), &Value::Bool(true));
+@@ -298,6 +298,21 @@
+             assert_eq!(field(&open, 1), &Value::Bytes(vec![42; 16]));
+             assert_eq!(field(&open, 9), &Value::Uint(3));
+             assert_eq!(field(&open, 10), &Value::Bool(true));
++            if code == 0 {
++                let sid = Value::Bytes(vec![42; 16]);
++                send(
++                    &mut s,
++                    6,
++                    vec![(0, sid.clone()), (1, Value::Uint(12)), (2, Value::Uint(3))],
++                )
++                .await;
++                let detach = read(&mut control.1, wire::SESSION_DETACH).await;
++                assert_eq!(field(&detach, 1), &sid);
++                assert_eq!(field(&detach, 2), &Value::Uint(11));
++                c.close(7u32.into(), b"SERVER_SHUTDOWN");
++                c.closed().await;
++                break;
++            }
+             s.reset(code.into()).unwrap();
+             r.stop(code.into()).unwrap();
+             tokio::select! {
+@@ -349,18 +364,31 @@
+         reverse_policy: (0, Duration::ZERO),
+         consent: None,
+     };
+-    let retry = attach_again(
+-        &mut login,
+-        &Open {
+-            session: Some(SessionId([42; 16])),
+-            resume: Some(3),
++    let reason = first.connection.closed().await;
++    assert!(lost_in_transit(&reason));
++    let (input, inputs) = mpsc::channel(16);
++    let mut local = LocalInput {
++        inputs,
++        escape: Escape::new(),
++    };
++    let mut state = Terminal {
++        display: DisplayOutput::local().unwrap(),
++        session: SessionId([42; 16]),
++        mode: InputMode {
+             cover: true,
+-            ..Default::default()
++            pty: true,
++            read_only: false,
+         },
+-    )
+-    .await
+-    .err()
+-    .unwrap();
++        input,
++        modes: Modes::new(),
++        offset: 3,
++        terminated: Box::pin(std::future::pending()),
++    };
++    let retry = state
++        .reattach(&mut login, &mut local, 11, reason.clone())
++        .await
++        .err()
++        .unwrap();
+     for e in [error, retry] {
+         assert!(!worth_retrying(&e));
+         assert!(
+@@ -368,25 +396,42 @@
+             "{e:?}"
+         );
+     }
+-    // Repeat a capacity refusal using the same resume parameters.
+-    for code in [7, 6, 6] {
+-        let err = attach_again(
+-            &mut login,
+-            &Open {
+-                session: Some(SessionId([42; 16])),
+-                resume: Some(3),
+-                cover: true,
+-                ..Default::default()
+-            },
+-        )
++    let rejected = state
++        .reattach(&mut login, &mut local, 11, reason.clone())
+         .await
+         .err()
+         .unwrap();
+-        assert!(
+-            matches!(err,Error::ChannelRejected(n) if n==code),
+-            "{err:?}"
+-        );
+-        assert_eq!(worth_retrying(&err), code == 6);
++    assert!(
++        matches!(rejected, Error::ChannelRejected(7)),
++        "{rejected:?}"
++    );
++    // Two capacity refusals, then success within the same automatic retry loop.
++    login.reattach = Duration::from_secs(12);
++    let (restored, channel) = state
++        .reattach(&mut login, &mut local, 11, reason)
++        .await
++        .unwrap();
++    assert_eq!(channel.attached.attachment, 12);
++    assert_eq!(state.offset, 3);
++    let quinn::ConnectionError::ApplicationClosed(mut close) = restored.connection.closed().await
++    else {
++        panic!("expected application close");
++    };
++    assert_eq!(close.error_code.into_inner(), 7);
++    assert_eq!(close.reason.as_ref(), b"SERVER_SHUTDOWN");
++    for code in [7u32, 8] {
++        close.error_code = code.into();
++        for phrase in [
++            b"".as_slice(),
++            b"SERVER_SHUTDOWN",
++            b"timed out",
++            b"\xff\x1b",
++        ] {
++            close.reason = phrase.into();
++            let event = quinn::ConnectionError::ApplicationClosed(close.clone());
++            assert_eq!(shutting_down(&event), code == 8);
++            assert!(!lost_in_transit(&event));
++        }
+     }
+     peer.await.unwrap();
+     let _ = std::fs::remove_dir_all(path.parent().unwrap());

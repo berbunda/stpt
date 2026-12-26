@@ -22,7 +22,7 @@ Additional validation: disallowed target ports are refused before DNS; a single 
 
 ## Acceptance matrix
 
-Each row keeps the original ordering of the protocol repository's docs/PG_REVIEW.md. "Inspection" is stated where a policy boundary or grammar invariant does not have an exhaustive native fault injection.
+Each row keeps the original ordering of the protocol repository's docs_en/PG_REVIEW.md. "Inspection" is stated where a policy boundary or grammar invariant does not have an exhaustive native fault injection.
 
 | PG row | Scenario | Evidence and scope |
 |---|---|---|

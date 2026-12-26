@@ -1,0 +1,40 @@
+--- a/tests/terminal.rs
++++ b/tests/terminal.rs
+@@ -33,6 +33,7 @@
+         dest: String,
+         fingerprint: String,
+         config: String,
++        client_config: String,
+     }
+ 
+     impl Setup {
+@@ -50,7 +51,7 @@
+                     )
+                 })
+                 .unwrap_or_default();
+-            let config = server_config(name, &settings);
++            let config = server_config(name, &format!("transport_profile='enhanced'\n{settings}"));
+             if network.is_some() {
+                 std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+             }
+@@ -75,9 +76,11 @@
+             let server = RunningServer::start(&["--listen", "127.0.0.1:0", "--config", &config]);
+             let home = dir(&format!("{name}-home"));
+             user_key(&home);
++            std::fs::write(home.join("g4.toml"), "transport_profile='enhanced'").unwrap();
+             Self {
+                 dest: format!("{user}@127.0.0.1:{}", server.port),
+                 server,
++                client_config: home.join("g4.toml").to_str().unwrap().to_owned(),
+                 home,
+                 fingerprint,
+                 config,
+@@ -85,7 +88,7 @@
+         }
+ 
+         fn args<'a>(&'a self, command: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
+-            let mut args = vec![command, &self.dest, "--fingerprint", &self.fingerprint];
++            let mut args = vec![command, &self.dest, "--config", &self.client_config, "--fingerprint", &self.fingerprint];
+             args.extend(rest);
+             args
+         }

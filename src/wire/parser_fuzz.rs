@@ -502,6 +502,26 @@ fn check_resize(message: &Message) -> bool {
 }
 
 #[test]
+fn rl007_history_result_scope() {
+    use Value::Uint;
+    for code in (1..=12).chain([0xf000_0000, u64::MAX]) {
+        let reply = Message::new(REQUEST_RESULT, vec![(0, Uint(1)), (1, Uint(code))]);
+        let result = crate::history::decode(&reply, 0);
+        match code {
+            1 | 3 | 4 | 5 | 8 | 10 => {
+                assert_eq!(result.unwrap_err().code, Code::ProtocolViolation);
+                assert_eq!(parse_body(&reply), Some(false));
+            }
+            _ => {
+                let expected = if code >= 12 { 2 } else { code };
+                assert_eq!(result.unwrap().unwrap_err(), expected);
+                assert_eq!(parse_body(&reply), Some(true));
+            }
+        }
+    }
+}
+
+#[test]
 fn request_result_payload_depends_on_pending_request() {
     use Value::{Array, Bool, Text, Uint};
     let mut result = crate::listing::list_result(7, vec![], false);
@@ -632,7 +652,7 @@ pub(crate) fn parse_body(m: &Message) -> Option<bool> {
     Some(match m.kind {
         CLIENT_HELLO => {
             let valid_versions = matches!(m.field(0), Some(Value::Array(v))
-                if !v.is_empty() && v.iter().all(|n| matches!(n, Value::Uint(_))));
+                if !v.is_empty() && v.iter().all(|n| matches!(n, Value::Uint(id) if *id <= u32::MAX as u64)));
             let parsed = hello::ClientHello::from_message(m);
             let expected = if valid_versions && valid_hello_maps(m) {
                 Ok(())
@@ -645,12 +665,13 @@ pub(crate) fn parse_body(m: &Message) -> Option<bool> {
                 "{m:?}"
             );
             if let Ok(offer) = &parsed {
-                let expected_version = match m.field(0) {
-                    Some(Value::Array(v)) if v.contains(&Value::Uint(hello::WIRE_VERSION)) => {
-                        Ok(hello::WIRE_VERSION)
-                    }
-                    _ => Err(Code::VersionNegotiationFailed),
-                };
+                // Independent ordering for the enabled (non-GREASE) versions.
+                let expected_version = hello::supported_versions()
+                    .iter()
+                    .copied()
+                    .filter(|id| offer.versions.contains(id))
+                    .max_by_key(|id| (*id < 0x8000_0000, *id))
+                    .ok_or(Code::VersionNegotiationFailed);
                 assert_eq!(
                     hello::ServerHello::answer(offer)
                         .map(|h| h.version)
@@ -661,7 +682,10 @@ pub(crate) fn parse_body(m: &Message) -> Option<bool> {
             parsed.is_ok()
         }
         SERVER_HELLO => {
-            let version = m.field(0).and_then(Value::as_uint);
+            let version = m
+                .field(0)
+                .and_then(Value::as_uint)
+                .filter(|v| *v <= u32::MAX as u64);
             let methods = m
                 .field(3)
                 .and_then(Value::as_array)
@@ -689,7 +713,11 @@ pub(crate) fn parse_body(m: &Message) -> Option<bool> {
         }
         REQUEST_RESULT => {
             let expected = match (m.field(0), m.field(1)) {
-                (Some(Value::Uint(id)), Some(Value::Uint(code))) => Ok((*id, *code)),
+                (Some(Value::Uint(id)), Some(Value::Uint(code))) => match *code {
+                    0 | 2 | 6 | 7 | 9 | 11 => Ok((*id, *code)),
+                    12.. => Ok((*id, 2)),
+                    _ => Err(Code::ProtocolViolation),
+                },
                 _ => Err(Code::ProtocolViolation),
             };
             let parsed = control::request_id(m)
@@ -773,7 +801,8 @@ pub(crate) fn parse_body(m: &Message) -> Option<bool> {
         }
         TERMINAL_RESIZE => check_resize(m),
         crate::cover::CELL => {
-            let valid = matches!(m.field(0),Some(Value::Bytes(b)) if b.len()==255 && b[0]<255 && b.iter().skip(1+usize::from(b[0])).all(|&x| x==0));
+            let valid = m.body.len() == 1
+                && matches!(m.field(0),Some(Value::Bytes(b)) if b.len()==255 && b[0]<255 && b.iter().skip(1+usize::from(b[0])).all(|&x| x==0));
             assert_eq!(crate::cover::bytes(m).is_ok(), valid);
             valid
         }

@@ -1,3 +1,13 @@
 *.sh text eol=lf
 tests/data/pk002.json text eol=lf
 packaging/debian/* text eol=lf
+patches/SHA256SUMS text eol=lf
+# Unified diffs preserve upstream whitespace in context and removed lines.
+patches/*.patch text eol=lf whitespace=-blank-at-eol
+tools/*.patch text eol=lf whitespace=-blank-at-eol
+# RL002_RESULTS.json records the exact bytes of these test tools.
+tools/rl002.py -text whitespace=cr-at-eol
+tools/rl002_client.py -text whitespace=cr-at-eol
+tools/rl002_outage.py -text whitespace=cr-at-eol
+tools/rl002-firewall.ps1 text eol=lf
+tools/rl003_loss.py text eol=lf

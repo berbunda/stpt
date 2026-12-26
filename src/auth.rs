@@ -1,6 +1,10 @@
 //! User authentication messages, channel binding and the user key
 //! (PROTOCOL.md §12).
 
+#[cfg(test)]
+#[path = "pl006.rs"]
+pub(crate) mod pl006;
+
 use std::path::Path;
 
 use aws_lc_rs::signature::{self, KeyPair, PqdsaKeyPair, UnparsedPublicKey};

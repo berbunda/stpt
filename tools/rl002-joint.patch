@@ -1,0 +1,382 @@
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -638,6 +638,11 @@
+     let writer_connection = connection.clone();
+     tokio::spawn(async move {
+         while let Some((id, result)) = ready.recv().await {
++            #[cfg(test)]
++            if id == Some(9100) {
++                WRITING.add_permits(1);
++                RELEASE.acquire().await.unwrap().forget();
++            }
+             let sent = match result {
+                 Reply::Ordinary(m) => wire::write_message(&mut send, &m, peer_limit).await,
+                 Reply::History(page) => page.write(&mut send).await,
+@@ -704,6 +709,12 @@
+         };
+         if let Some(code) = refusal {
+             audit.event(crate::audit::reference(), event, "refused", code as u64);
++            #[cfg(test)]
++            if id == 9117 {
++                assert_eq!(results.capacity(), 0);
++                assert_eq!(outstanding.lock().unwrap().len(), MAX_OUTSTANDING);
++                BLOCKED.add_permits(1);
++            }
+             let _ = results
+                 .send((
+                     admitted.then_some(id),
+@@ -727,12 +738,25 @@
+                 RL002_READY[(id - 9000) as usize].acquire().await.unwrap().forget();
+             }
+             let _ = results.send((Some(id), result)).await;
++            #[cfg(test)]
++            if (9101..9116).contains(&id) {
++                QUEUED.add_permits(1);
++            }
+         });
+     }
+ }
+ 
+ /// Requests of a Connection without a result yet (§8.4).
+ const MAX_OUTSTANDING: usize = 16;
++
++#[cfg(test)]
++static WRITING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
++#[cfg(test)]
++static RELEASE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
++#[cfg(test)]
++static QUEUED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
++#[cfg(test)]
++static BLOCKED: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+ 
+ // Disposable RL002 test build only. Hold completed replies before normal dispatch.
+ #[cfg(test)]
+--- a/src/reverse/tests.rs
++++ b/src/reverse/tests.rs
+@@ -1276,6 +1276,16 @@
+     mut tx: quinn::SendStream,
+     mut rx: quinn::RecvStream,
+ ) {
++    rl002_with_prompt(client, server, async |_, _| {}, &mut tx, &mut rx).await;
++}
++
++pub(crate) async fn rl002_with_prompt(
++    client: &quinn::Connection,
++    server: quinn::Connection,
++    work_while_pending: impl AsyncFnOnce(&mut quinn::SendStream, &mut quinn::RecvStream),
++    mut tx: &mut quinn::SendStream,
++    mut rx: &mut quinn::RecvStream,
++) {
+     // Give the peer surplus transport credit to reach the application guard.
+     client.set_max_concurrent_bi_streams(4u32.into());
+     let ui = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+@@ -1304,6 +1314,7 @@
+             .unwrap();
+             c
+         };
++        let mut load = Some(work_while_pending);
+         for id in 1..=2 {
+             let mut held = open().await;
+             let mut prompt = broker.accept(&ui).await.unwrap();
+@@ -1317,6 +1328,9 @@
+                 extra.tx.stopped().await.unwrap(),
+                 Some(Code::LimitExceeded.varint())
+             );
++            if let Some(load) = load.take() {
++                load(tx, rx).await;
++            }
+             wire::write_message(
+                 &mut tx,
+                 &crate::listing::list_request(id, None, None),
+--- a/src/forwarding/server_review.rs
++++ b/src/forwarding/server_review.rs
+@@ -6,6 +6,289 @@
+             .await
+             .unwrap();
+     }
++    async fn joint() {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let addr = listener.local_addr().unwrap();
++        let p = joint_peer(vec![f::Permit {
++            network: "127.0.0.1/32".parse().unwrap(),
++            ports: Some(vec![addr.port()]),
++        }])
++        .await;
++        let (tap, server) = tokio::sync::oneshot::channel();
++        *RL002_TAP.lock().unwrap() = Some(tap);
++        let (mut tx, mut rx) = p.connection.open_bi().await.unwrap();
++        let mut h = ClientHello::with_files(1);
++        h.capabilities.push((2, crate::files::parameters(1)));
++        h.capabilities.push((
++            4,
++            f::Selection {
++                rules: 1,
++                flows: 1,
++                ..f::Selection::offer()
++            }
++            .value(),
++        ));
++        h.capabilities.push(crate::cover::OFFER);
++        tx.write_all(&hello_frame(&h)).await.unwrap();
++        let answer = ServerHello::from_message(&message(&mut rx).await).unwrap();
++        answer.check(&h).unwrap();
++        assert!(crate::cover::selected(&answer.capabilities));
++        assert_eq!(crate::hello::reverse_limit(&answer.capabilities), Some(1));
++        tx.write_all(&p.request(&p.user, &p.account)).await.unwrap();
++        assert!(auth_result(&mut rx).await);
++        let server = server.await.unwrap();
++        let observer = p.again().await;
++        let _control = observer.authenticated().await;
++        let budget = crate::files::Budget::new(2);
++        let file = || {
++            crate::files::Channel::open(
++                &p.connection,
++                DEFAULT_MESSAGE_LIMIT,
++                &budget,
++                Duration::from_secs(3),
++            )
++        };
++        let first = file().await.unwrap();
++        let (mut term, mut output) = p.connection.open_bi().await.unwrap();
++        let cmd = if cfg!(windows) {
++            "[Console]::WriteLine('ready'); [Console]::WriteLine('live-'+[Console]::ReadLine())"
++        } else {
++            "echo ready; read x; echo live-$x"
++        };
++        let open_pty = crate::terminal::Open {
++            cover: true,
++            term: Some("xterm".into()),
++            size: Some(crate::terminal::Size {
++                columns: 80,
++                rows: 24,
++                width: 0,
++                height: 0,
++            }),
++            command: Some(crate::terminal::Command::Line(cmd.into())),
++            ..Default::default()
++        };
++        wire::write_message(&mut term, &open_pty.to_message(), DEFAULT_MESSAGE_LIMIT)
++            .await
++            .unwrap();
++        let attached = crate::terminal::Attached::from_message(&message(&mut output).await).unwrap();
++        marker(&mut output, b"ready").await;
++        let (mut rule, mut reply) = p.connection.open_bi().await.unwrap();
++        let id = u64::from(rule.id());
++        wire::write_message(
++            &mut rule,
++            &f::Rule {
++                mode: 3,
++                target: None,
++                bind: None,
++            }
++            .message(),
++            DEFAULT_MESSAGE_LIMIT,
++        )
++        .await
++        .unwrap();
++        let ready = wire::read_message(&mut reply, DEFAULT_MESSAGE_LIMIT)
++            .await
++            .unwrap()
++            .unwrap();
++        assert_eq!(
++            f::outcome(&ready, f::READY, false).unwrap().0,
++            f::Status::Ok
++        );
++        let open = || async {
++            let (mut s, r) = p.connection.open_bi().await.unwrap();
++            let target = addr.to_string().parse::<f::Target>().unwrap();
++            wire::write_message(
++                &mut s,
++                &Message::new(
++                    wire::CHANNEL_OPEN,
++                    vec![
++                        (0, Value::Uint(f::FLOW)),
++                        (1, Value::Uint(id)),
++                        (2, target.value()),
++                    ],
++                ),
++                DEFAULT_MESSAGE_LIMIT,
++            )
++            .await
++            .unwrap();
++            (s, r)
++        };
++        for i in 1..=2 {
++            let (mut held, mut recv) = open().await;
++            let result = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
++                .await
++                .unwrap()
++                .unwrap();
++            assert_eq!(
++                f::outcome(&result, f::CONNECTED, true).unwrap().0,
++                f::Status::Ok
++            );
++            let (mut socket, _) = listener.accept().await.unwrap();
++            if i == 1 {
++                let pressure = async |tx: &mut quinn::SendStream, rx: &mut quinn::RecvStream| {
++                    list(tx, 9100).await;
++                    WRITING.acquire().await.unwrap().forget();
++                    for id in 9101..9116 {
++                        list(tx, id).await;
++                    }
++                    QUEUED.acquire_many(15).await.unwrap().forget();
++                    list(tx, 9116).await;
++                    list(tx, 9117).await;
++                    BLOCKED.acquire().await.unwrap().forget();
++                    assert!(
++                        matches!(file().await,Err(StreamError::Reset(code)) if code==Code::LimitExceeded.varint())
++                    );
++                    let (mut second, mut response) = observer.connection.open_bi().await.unwrap();
++                    let bind = crate::terminal::Open {
++                        session: Some(attached.session),
++                        read_only: Some(true),
++                        ..Default::default()
++                    };
++                    wire::write_message(&mut second, &bind.to_message(), DEFAULT_MESSAGE_LIMIT)
++                        .await
++                        .unwrap();
++                    assert!(
++                        matches!(wire::read_message(&mut response,DEFAULT_MESSAGE_LIMIT).await,Err(StreamError::Reset(code)) if code==Code::LimitExceeded.varint())
++                    );
++                    let (mut other, mut r) = p.connection.open_bi().await.unwrap();
++                    let proposal = f::Rule {
++                        mode: 3,
++                        target: None,
++                        bind: None,
++                    }
++                    .message();
++                    wire::write_message(&mut other, &proposal, DEFAULT_MESSAGE_LIMIT)
++                        .await
++                        .unwrap();
++                    assert_eq!(
++                        f::outcome(&message(&mut r).await, f::READY, false)
++                            .unwrap()
++                            .0,
++                        f::Status::Limit
++                    );
++                    other.finish().unwrap();
++                    let (extra, mut r) = open().await;
++                    assert!(
++                        matches!(wire::read_message(&mut r,DEFAULT_MESSAGE_LIMIT).await,Err(StreamError::Reset(c)) if c==Code::LimitExceeded.varint())
++                    );
++                    assert_eq!(
++                        extra.stopped().await.unwrap(),
++                        Some(Code::LimitExceeded.varint())
++                    );
++                    let input = if cfg!(windows) { b"317\r" } else { b"317\n" };
++                    wire::write_message(&mut term, &crate::cover::cell(input), DEFAULT_MESSAGE_LIMIT)
++                        .await
++                        .unwrap();
++                    marker(&mut output, b"live-317").await;
++                    RELEASE.add_permits(1);
++                    let mut seen = std::collections::BTreeSet::new();
++                    for _ in 0..18 {
++                        let result = message(rx).await;
++                        assert_eq!(result.kind, wire::REQUEST_RESULT);
++                        let id = result.field(0).and_then(Value::as_uint).unwrap();
++                        assert!((9100..9118).contains(&id) && seen.insert(id));
++                        assert_eq!(
++                            result.field(1),
++                            Some(&Value::Uint(if id < 9116 { 0 } else { 6 }))
++                        );
++                    }
++                    assert_eq!(request(tx, rx, 9117).await, Code::NoError);
++                };
++                crate::reverse::tests::rl002_with_prompt(
++                    &p.connection,
++                    server.clone(),
++                    pressure,
++                    &mut tx,
++                    &mut rx,
++                )
++                .await;
++            }
++            assert_eq!(request(&mut tx, &mut rx, 100 + i).await, Code::NoError);
++            held.reset(Code::NoError.varint()).unwrap();
++            recv.stop(Code::NoError.varint()).unwrap();
++            assert_eq!(
++                tokio::io::AsyncReadExt::read(&mut socket, &mut [0])
++                    .await
++                    .unwrap(),
++                0
++            );
++        }
++        first.close().await.unwrap();
++        loop {
++            match file().await {
++                Ok(next) => {
++                    next.close().await.unwrap();
++                    break;
++                }
++                Err(StreamError::Reset(c)) if c == Code::LimitExceeded.varint() => {
++                    tokio::task::yield_now().await
++                }
++                _ => panic!("file readmission"),
++            }
++        }
++        assert_eq!(request(&mut tx, &mut rx, 103).await, Code::NoError);
++        eprintln!("joint: writer=1 queued=16 admitted=16 excess=2 kinds=1..5 drained=18");
++    }
++    async fn message(r: &mut quinn::RecvStream) -> Message {
++        wire::read_message(r, DEFAULT_MESSAGE_LIMIT)
++            .await
++            .unwrap()
++            .unwrap()
++    }
++    async fn marker(r: &mut quinn::RecvStream, expected: &[u8]) {
++        let mut bytes = Vec::new();
++        while !bytes.windows(expected.len()).any(|x| x == expected) {
++            bytes.extend_from_slice(crate::cover::data(&message(r).await, true).unwrap());
++        }
++    }
++    async fn list(s: &mut quinn::SendStream, id: u64) {
++        wire::write_message(
++            s,
++            &crate::listing::list_request(id, None, None),
++            DEFAULT_MESSAGE_LIMIT,
++        )
++        .await
++        .unwrap();
++    }
++    #[tokio::test]
++    async fn rl002_joint() {
++        timeout(Duration::from_secs(30), joint()).await.unwrap();
++    }
++    async fn joint_peer(targets: Vec<f::Permit>) -> Peer {
++        #[cfg(unix)]
++        let account = nix::unistd::User::from_uid(nix::unistd::geteuid())
++            .unwrap()
++            .unwrap()
++            .name;
++        #[cfg(windows)]
++        let account = crate::process::Account::current_name().unwrap();
++        let mut forwarding = f::Config::default();
++        forwarding.accounts.insert(
++            account.clone(),
++            f::Policy {
++                dynamic: true,
++                targets,
++                ..Default::default()
++            },
++        );
++        Peer::serve(Deadlines::DEFAULT, &account, |authorizer| Shared {
++            forwarding,
++            forward_budget: Default::default(),
++            file_workers: Arc::new(tokio::sync::Semaphore::new(32)),
++            file_resume: Default::default(),
++            max_file_size: crate::file_protocol::DEFAULT_MAX_SIZE,
++            file_timeout: Duration::from_secs(60),
++            max_file_channels: 1,
++            deadlines: Deadlines::DEFAULT,
++            authorizer,
++            store: Store::start(Policy {
++                attachments_per_session: 1,
++                ..Policy::DEFAULT
++            }),
++        })
++        .await
++    }
++
+     async fn exercise_flow() {
+         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+         let addr = listener.local_addr().unwrap();

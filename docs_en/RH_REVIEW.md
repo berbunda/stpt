@@ -2,7 +2,7 @@
 
 ## RH001 Server audit
 
-Program 0.6.0-0, 2026-11-27. Rows follow the [ten RH001 scenarios in the protocol review](https://github.com/berbunda/stpt-protocol/blob/main/docs/PH_REVIEW.md). The cross-platform event test uses real authenticated QUIC Connections and a controlled writer so it can inspect records and inject storage failure. The storage and publication tests use the native backends separately.
+Program 0.6.0-0, 2026-11-27. Rows follow the [ten RH001 scenarios in the protocol review](https://github.com/berbunda/stpt-protocol/blob/main/docs_en/PH_REVIEW.md). The cross-platform event test uses real authenticated QUIC Connections and a controlled writer so it can inspect records and inject storage failure. The storage and publication tests use the native backends separately.
 
 | Scenario | Windows and Linux evidence |
 |---|---|
@@ -21,7 +21,7 @@ The portable review runs with `cargo test --bin stpt rh001`. The native Linux st
 
 ## RH002 terminal recording
 
-Program 0.6.1-0, 2026-11-28. The portable review uses authenticated QUIC peers, native child processes and a controlled writer. The protected-storage tests run separately with OS privileges. The six rows correspond to [PH002 acceptance](https://github.com/berbunda/stpt-protocol/blob/main/docs/PH_REVIEW.md#rh002--terminal-recording).
+Program 0.6.1-0, 2026-11-28. The portable review uses authenticated QUIC peers, native child processes and a controlled writer. The protected-storage tests run separately with OS privileges. The six rows correspond to [PH002 acceptance](https://github.com/berbunda/stpt-protocol/blob/main/docs_en/PH_REVIEW.md#rh002--terminal-recording).
 
 | Scenario | Linux PTY and Windows ConPTY evidence |
 | --- | --- |
@@ -38,7 +38,7 @@ Final regression suites passed on Windows (355 passed, 7 ignored) and Linux (388
 
 ## RH003 Session command history
 
-Program 0.6.2-1, 2026-11-28. The eight rows follow the [PH003 acceptance scenarios](https://github.com/berbunda/stpt-protocol/blob/main/docs/PH_REVIEW.md#rh003--collection-and-paged-history-reads). The native fixture launches a Session leader with a controlled editor callback. Its assertions about submission, privacy and echo stand in for the editor's own knowledge of the line.
+Program 0.6.2-1, 2026-11-28. The eight rows follow the [PH003 acceptance scenarios](https://github.com/berbunda/stpt-protocol/blob/main/docs_en/PH_REVIEW.md#rh003--collection-and-paged-history-reads). The native fixture launches a Session leader with a controlled editor callback. Its assertions about submission, privacy and echo stand in for the editor's own knowledge of the line.
 
 | Scenario | Evidence |
 | --- | --- |

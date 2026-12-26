@@ -321,7 +321,8 @@ async fn relay(
         offset: attachment.offset,
         modes: attachment.modes.clone(),
     };
-    codec.write(send, &attached.to_message(), limit).await?;
+    let stall = store.policy.stall_limit;
+    write_terminal(codec, send, &attached.to_message(), limit, stall).await?;
     let ended = if cover {
         let input = input(
             codec,
@@ -346,9 +347,7 @@ async fn relay(
         .await?
     } else {
         for (kind, data) in &attachment.replay {
-            codec
-                .write(send, &terminal::data(*kind, data), limit)
-                .await?;
+            write_terminal(codec, send, &terminal::data(*kind, data), limit, stall).await?;
         }
         if attachment.redraw {
             let session = session.clone();
@@ -356,7 +355,7 @@ async fn relay(
         }
         match attachment.exited {
             Some(exit) => {
-                codec.write(send, &exit.to_message(), limit).await?;
+                write_terminal(codec, send, &exit.to_message(), limit, stall).await?;
                 Ended::Exit(exit)
             }
             None => {
@@ -370,7 +369,7 @@ async fn relay(
                     false,
                     &mut channel.recv,
                 );
-                let output = output(codec, send, &mut events, &mut end, limit);
+                let output = output(codec, send, &mut events, &mut end, limit, stall);
                 match first(input, output).await? {
                     None => {
                         let _ = channel.send.finish();
@@ -436,6 +435,28 @@ enum Ended {
     ByServer(Code),
 }
 
+/// Reset the inactivity deadline on each partial write. A full stream window
+/// can block even the last replay frame, with no further Session events.
+async fn write_terminal(
+    codec: &crate::channel_data::Codec,
+    send: &mut SendStream,
+    message: &Message,
+    limit: u64,
+    stall: std::time::Duration,
+) -> Result<(), Stop> {
+    let payload = codec.encode(message).await.map_err(StreamError::from)?;
+    let frame = crate::wire::checked_frame(&payload, limit)?;
+    let mut remaining = frame.as_slice();
+    while !remaining.is_empty() {
+        let n = tokio::time::timeout(stall, send.write(remaining))
+            .await
+            .map_err(|_| Stop::Reset(Failure::new(Code::Timeout, "terminal write stalled")))?
+            .map_err(StreamError::from)?;
+        remaining = &remaining[n..];
+    }
+    Ok(())
+}
+
 /// Sends the Session's output and finally its exit status, unless the Server ends
 /// the Attachment first.
 async fn output(
@@ -444,15 +465,16 @@ async fn output(
     events: &mut mpsc::Receiver<Event>,
     end: &mut watch::Receiver<Option<Code>>,
     limit: u64,
+    stall: std::time::Duration,
 ) -> Result<Ended, Stop> {
     loop {
         tokio::select! {
             event = events.recv() => match event {
                 Some(Event::Output((kind, data))) => {
-                    codec.write(send, &terminal::data(kind, &data), limit).await?;
+                    write_terminal(codec, send, &terminal::data(kind, &data), limit, stall).await?;
                 }
                 Some(Event::Exit(exit)) => {
-                    codec.write(send, &exit.to_message(), limit).await?;
+                    write_terminal(codec, send, &exit.to_message(), limit, stall).await?;
                     return Ok(Ended::Exit(exit));
                 }
                 // The Session dropped this Attachment; its reason follows on `end`.
@@ -664,6 +686,7 @@ pub(crate) async fn test_output(
             &mut events,
             &mut end,
             DEFAULT_MESSAGE_LIMIT,
+            std::time::Duration::from_secs(2),
         )
         .await
     };

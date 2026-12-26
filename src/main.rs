@@ -46,6 +46,7 @@ mod logging;
 mod modes;
 mod permissions;
 mod pki;
+mod preauth;
 #[cfg(unix)]
 mod process;
 #[cfg(windows)]
@@ -59,6 +60,10 @@ mod pty;
 mod quic;
 mod requests;
 mod reverse;
+#[cfg(test)]
+mod rl008;
+#[cfg(all(feature = "rl010", debug_assertions, not(test)))]
+mod rl010;
 mod rotation;
 mod server;
 mod session;

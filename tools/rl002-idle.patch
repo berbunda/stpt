@@ -1,0 +1,264 @@
+--- a/src/pl006.rs
++++ b/src/pl006.rs
+@@ -180,3 +180,64 @@
+         _ => unreachable!(),
+     }
+ }
++
++// RL002 follow-up
++pub async fn relay(
++    server: std::net::SocketAddr,
++) -> (
++    std::net::SocketAddr,
++    tokio::task::JoinHandle<()>,
++    tokio::sync::mpsc::UnboundedReceiver<(bool, std::time::Instant)>,
++) {
++    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++    let addr = socket.local_addr().unwrap();
++    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
++    let task = tokio::spawn(async move {
++        let mut buf = vec![0; 65536];
++        let mut client = None;
++        loop {
++            let (n, from) = socket.recv_from(&mut buf).await.unwrap();
++            let target = if from == server {
++                client.unwrap()
++            } else {
++                assert_eq!(*client.get_or_insert(from), from);
++                server
++            };
++            tx.send((from == server, std::time::Instant::now()))
++                .unwrap();
++            assert_eq!(socket.send_to(&buf[..n], target).await.unwrap(), n);
++        }
++    });
++    (addr, task, rx)
++}
++
++pub async fn silent(
++    conn: &Connection,
++    task: tokio::task::JoinHandle<()>,
++    mut trace: tokio::sync::mpsc::UnboundedReceiver<(bool, std::time::Instant)>,
++) {
++    use std::time::{Duration, Instant};
++    let start = Instant::now();
++    assert!(matches!(
++        conn.closed().await,
++        quinn::ConnectionError::TimedOut
++    ));
++    let end = Instant::now();
++    tokio::time::sleep(Duration::from_millis(300)).await;
++    task.abort();
++    assert!(task.await.unwrap_err().is_cancelled());
++    let mut counts = [0; 2];
++    let mut last = None;
++    while let Ok((server, t)) = trace.try_recv() {
++        counts[server as usize] += 1;
++        last = Some(t);
++        assert!(
++            t < start + Duration::from_millis(500),
++            "late UDP from server={server}"
++        );
++    }
++    assert!(counts.iter().all(|n| *n > 0));
++    let quiet = end.duration_since(last.unwrap());
++    eprintln!("UDP client/server={counts:?}, last to expiry={quiet:?}, silent through +300ms");
++    assert!((Duration::from_millis(2750)..=Duration::from_millis(3250)).contains(&quiet));
++}
+--- a/src/pl006_server.rs
++++ b/src/pl006_server.rs
+@@ -130,3 +130,24 @@
+     .await
+     .unwrap();
+ }
++
++// RL002 follow-up
++#[tokio::test]
++async fn rl002_w05_server() {
++    use crate::auth::pl006::*;
++    timeout(Duration::from_secs(12), async {
++        let p = SHORT_IDLE.scope((), Peer::start(Deadlines::DEFAULT)).await;
++        let (addr, task, trace) = relay(p.addr).await;
++        let q = Peer::connect(addr, p.server_key.clone(), p.user.clone(), &p.account).await;
++        let _control = client_version(
++            &q.connection,
++            &q.user,
++            &q.account,
++            crate::hello::WIRE_VERSION,
++        )
++        .await;
++        silent(&q.connection, task, trace).await;
++    })
++    .await
++    .unwrap();
++}
+--- a/src/pl006_client.rs
++++ b/src/pl006_client.rs
+@@ -227,3 +227,167 @@
+     }
+     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+ }
++
++// RL002 follow-up
++#[tokio::test]
++async fn rl002_w05_s08_client() {
++    use crate::tls::TransportProfile;
++    for profile in [TransportProfile::Baseline, TransportProfile::Enhanced] {
++        timeout(Duration::from_secs(20), check_profile(profile))
++            .await
++            .unwrap();
++    }
++}
++
++async fn check_profile(profile: crate::tls::TransportProfile) {
++    use crate::auth::pl006::*;
++    eprintln!("{profile:?}");
++    let key = ServerKey::generate_for(profile.algorithm());
++    let endpoint = SHORT_IDLE
++        .scope((), async {
++            quic::listen_profile("127.0.0.1:0".parse().unwrap(), &key, profile).unwrap()
++        })
++        .await;
++    let server_addr = endpoint.local_addr().unwrap();
++    let (addr, task, trace) = relay(server_addr).await;
++    let user = LoginKey::Software(UserKey::generate());
++    let public = user.public_key();
++    let listener = endpoint.clone();
++    let peer = tokio::spawn(async move {
++        let c = quic::accept(listener.accept().await.unwrap())
++            .await
++            .unwrap();
++        let _control = server_version(&c, public.as_spki(), crate::hello::WIRE_VERSION).await;
++        assert!(matches!(c.closed().await, quinn::ConnectionError::TimedOut));
++        for _ in 0..2 {
++            let c = quic::accept(listener.accept().await.unwrap())
++                .await
++                .unwrap();
++            let (mut s, mut r) = c.accept_bi().await.unwrap();
++            let msg = wire::read_message(&mut r, DEFAULT_MESSAGE_LIMIT)
++                .await
++                .unwrap()
++                .unwrap();
++            let offer = ClientHello::from_message(&msg).unwrap();
++            assert!(crate::cover::selected(&offer.capabilities));
++            let mut answer = ServerHello::answer(&offer).unwrap();
++            answer.capabilities.clear();
++            c.set_max_concurrent_bi_streams(2u32.into());
++            wire::write_message(&mut s, &answer.to_message(), DEFAULT_MESSAGE_LIMIT)
++                .await
++                .unwrap();
++            tokio::select! {
++                Ok(Some(_))=wire::read_message(&mut r,DEFAULT_MESSAGE_LIMIT)=>panic!("unexpected control"),
++                Ok(_)=c.accept_bi()=>panic!("unexpected channel"),
++                reason=c.closed()=>assert!(matches!(reason,quinn::ConnectionError::ApplicationClosed(x) if x.error_code.into_inner()==0 && x.reason.is_empty())),
++            }
++        }
++        for code in [7u32, 6, 6] {
++            let c = quic::accept(listener.accept().await.unwrap())
++                .await
++                .unwrap();
++            let _control =
++                server_checked(&c, public.as_spki(), crate::hello::WIRE_VERSION, |offer| {
++                    let caps = field(offer, 1);
++                    assert_eq!(field(caps, 6), &Value::Bool(true));
++                    vec![(1, map(profiles(6)))]
++                })
++                .await;
++            let (mut s, mut r) = c.accept_bi().await.unwrap();
++            let open = read(&mut r, 3).await;
++            assert_eq!(field(&open, 1), &Value::Bytes(vec![42; 16]));
++            assert_eq!(field(&open, 9), &Value::Uint(3));
++            assert_eq!(field(&open, 10), &Value::Bool(true));
++            s.reset(code.into()).unwrap();
++            r.stop(code.into()).unwrap();
++            tokio::select! {
++                Ok(_)=c.accept_bi()=>panic!("extra channel after rejection"),
++                _=c.closed()=>{}
++            }
++        }
++    });
++    let path = store_path("rl002-client");
++    let mut store = TrustStore::load(path.clone()).unwrap();
++    let remote = Remote {
++        destination: format!("alice@{server_addr}").parse().unwrap(),
++        fingerprint: Some(key.public_key().fingerprint()),
++        identity: None,
++        require_ml_dsa_65: false,
++        user_certificate: None,
++        server_ca: None,
++        transport_profile: profile,
++    };
++    let first = login_to_offer(
++        &remote,
++        addr,
++        &mut store,
++        &user,
++        never_asked,
++        (false, false, false, false),
++        None,
++    )
++    .await
++    .unwrap();
++    silent(&first.connection, task, trace).await;
++    let error = login_to_offer(
++        &remote,
++        server_addr,
++        &mut store,
++        &user,
++        never_asked,
++        (false, false, false, true),
++        None,
++    )
++    .await
++    .err()
++    .unwrap();
++    let mut login = Login {
++        remote: &remote,
++        store: &mut store,
++        key: &user,
++        reattach: Duration::from_secs(5),
++        reverse_policy: (0, Duration::ZERO),
++        consent: None,
++    };
++    let retry = attach_again(
++        &mut login,
++        &Open {
++            session: Some(SessionId([42; 16])),
++            resume: Some(3),
++            cover: true,
++            ..Default::default()
++        },
++    )
++    .await
++    .err()
++    .unwrap();
++    for e in [error, retry] {
++        assert!(!worth_retrying(&e));
++        assert!(
++            matches!(e,Error::Terminal(ref x) if x.to_string()=="Server did not select terminal-cover"),
++            "{e:?}"
++        );
++    }
++    // Repeat a capacity refusal using the same resume parameters.
++    for code in [7, 6, 6] {
++        let err = attach_again(
++            &mut login,
++            &Open {
++                session: Some(SessionId([42; 16])),
++                resume: Some(3),
++                cover: true,
++                ..Default::default()
++            },
++        )
++        .await
++        .err()
++        .unwrap();
++        assert!(
++            matches!(err,Error::ChannelRejected(n) if n==code),
++            "{err:?}"
++        );
++        assert_eq!(worth_retrying(&err), code == 6);
++    }
++    peer.await.unwrap();
++    let _ = std::fs::remove_dir_all(path.parent().unwrap());
++}

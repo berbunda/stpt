@@ -24,7 +24,8 @@ pub fn cell(data: &[u8]) -> Message {
 }
 
 pub fn bytes(message: &Message) -> Result<&[u8], Failure> {
-    if let Some(Value::Bytes(field)) = message.field(0)
+    if message.body.len() == 1
+        && let Some(Value::Bytes(field)) = message.field(0)
         && field.len() == MAX + 1
     {
         let n = usize::from(field[0]);
@@ -106,6 +107,47 @@ mod tests {
         }
         open.read_only = Some(true);
         assert!(Open::from_message(&open.to_message()).is_err());
+    }
+
+    #[tokio::test]
+    async fn rl002_cell_frame_sizes() {
+        let pair = crate::files::tests::Pair::start().await;
+        let (mut tx, mut back) = pair.client.open_bi().await.unwrap();
+        let payload = cell(b"x").encode();
+        assert_eq!(payload.len(), 263);
+        tx.write_all(&wire::frame(&payload)).await.unwrap();
+        let (mut reply, mut rx) = pair.server.accept_bi().await.unwrap();
+        let codec = crate::channel_data::Codec::default();
+        assert_eq!(codec.read(&mut rx, 65535).await.unwrap(), Some(cell(b"x")));
+
+        let mut extra = cell(b"x");
+        extra.body.push((Value::Uint(99), Value::Null));
+        assert!(bytes(&extra).is_err());
+        #[cfg(any(windows, target_os = "linux"))]
+        assert!(crate::channel_data::decode_record(&extra.encode()).is_err());
+        let frames = [
+            [&[0x80, 0, 1, 7][..], &payload].concat(),
+            [&[0xc0, 0, 0, 0, 0, 0, 1, 7][..], &payload].concat(),
+            wire::frame(&extra.encode()),
+        ];
+        for frame in frames {
+            tx.write_all(&frame).await.unwrap();
+            reply.write_all(&frame).await.unwrap();
+            for result in [
+                codec.read(&mut rx, 65535).await,
+                wire::read_message(&mut back, 65535).await,
+            ] {
+                assert!(
+                    matches!(result, Err(wire::StreamError::Failure(f)) if f.code == wire::Code::ProtocolViolation)
+                );
+            }
+        }
+        // The fixed prefix rule is specific to TERMINAL_CELL.
+        let ordinary = crate::terminal::data(wire::TERMINAL_DATA, b"x");
+        let body = ordinary.encode();
+        tx.write_all(&[0x40, body.len() as u8]).await.unwrap();
+        tx.write_all(&body).await.unwrap();
+        assert_eq!(codec.read(&mut rx, 65535).await.unwrap(), Some(ordinary));
     }
 
     #[test]

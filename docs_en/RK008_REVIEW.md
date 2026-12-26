@@ -1,6 +1,6 @@
 # RK008 independent primitive checks
 
-[PK006 §60](https://github.com/berbunda/stpt-protocol/blob/main/specs/DECISIONS.md#60-liboqs-evaluation-pk006) defines the acceptance criteria. The [standalone Go executable](../tools/rk008/main.go) calls static liboqs through cgo and the Go standard library directly. It accepts only the pinned public fixtures. Fresh keys live for one process. No Cargo dependency, production key, TLS provider change or network access is needed for the test.
+[PK006 §60](https://github.com/berbunda/stpt-protocol/blob/main/specs_en/DECISIONS.md#60-liboqs-evaluation-pk006) defines the acceptance criteria. The [standalone Go executable](../tools/rk008/main.go) calls static liboqs through cgo and the Go standard library directly. It accepts only the pinned public fixtures. Fresh keys live for one process. No Cargo dependency, production key, TLS provider change or network access is needed for the test.
 
 ## Results on 2026-12-13
 

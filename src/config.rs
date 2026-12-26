@@ -146,6 +146,7 @@ fn exit_grace<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Er
 
 #[derive(Debug)]
 pub enum Error {
+    MissingListen,
     Read {
         path: PathBuf,
         source: io::Error,
@@ -159,6 +160,9 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingListen => {
+                f.write_str("set --listen ADDRESS:PORT or listen in the Server configuration")
+            }
             Self::Read { path, source } => write!(f, "{}: {source}", path.display()),
             Self::Parse { path, source } => write!(f, "{}: {source}", path.display()),
         }

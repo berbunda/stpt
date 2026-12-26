@@ -7,6 +7,30 @@ use crate::{
 use serde_json::Value as Json;
 
 const SNAPSHOT: &str = include_str!("../../tests/data/pk002.json");
+const CANDIDATE: &str = include_str!("../../tests/data/pl005.json");
+
+pub(crate) const F: u64 = 1;
+const D: u64 = hello::WIRE_VERSION;
+pub(crate) const GREASE: u64 = 0x0a0a_0a0a;
+// Synthetic deprecated final. Excluded from both local allowlists even
+// though its number would rank above F. No wire assignment is implied.
+pub(crate) const DEPRECATED: u64 = 2;
+
+// Client policy, Server policy, expected selection. Only enabled versions
+// belong in a policy. The production Client adds GREASE separately.
+pub(crate) type Transition = (&'static [u64], &'static [u64], Option<u64>);
+pub(crate) const TRANSITIONS: &[Transition] = &[
+    (&[D], &[D], Some(D)),
+    (&[F], &[F], Some(F)),
+    (&[D], &[F], None),
+    (&[F], &[D], None),
+    (&[D, F], &[F, D], Some(F)),
+    (&[F, D], &[D, F], Some(F)),
+    (&[F, D], &[D], Some(D)),
+    (&[D, F], &[D], Some(D)),
+    (&[F], &[D, F], Some(F)),
+    (&[D], &[D, F], Some(D)),
+];
 
 fn corpus() -> Json {
     let v: Json = serde_json::from_str(SNAPSHOT).unwrap();
@@ -16,14 +40,39 @@ fn corpus() -> Json {
 }
 
 #[test]
+fn pl005_selection_policy() {
+    let mut offer = hello::ClientHello::ours();
+    let mut reply = hello::ServerHello::answer(&offer).unwrap();
+    for digit in 0..16 {
+        let grease = GREASE + digit * 0x1010_1010;
+        assert_eq!(hello::select_version(&[grease, F], &[grease, F]), Some(F));
+    }
+    // Even a stale offer cannot authorize a disabled version.
+    for disabled in [0, GREASE, 0x8000_0000, DEPRECATED, F] {
+        offer.versions.push(disabled);
+        reply.version = disabled;
+        assert_eq!(
+            reply.check(&offer).unwrap_err().code,
+            Code::ProtocolViolation
+        );
+    }
+    assert_eq!(hello::supported_versions(), &[D]);
+}
+
+#[test]
 fn matches_protocol_checkout_when_present() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../stpt-protocol");
     if path.try_exists().unwrap() {
-        let source = std::fs::read_to_string(path.join("specs/vectors.json")).unwrap();
-        assert!(
-            source.replace("\r\n", "\n") == SNAPSHOT.replace("\r\n", "\n"),
-            "PK002 changed: review and refresh tests/data/pk002.json"
-        );
+        for (file, snapshot) in [
+            ("vectors.json", SNAPSHOT),
+            ("vectors-1-candidate.json", CANDIDATE),
+        ] {
+            let source = std::fs::read_to_string(path.join("specs_en").join(file)).unwrap();
+            assert!(
+                source.replace("\r\n", "\n") == snapshot.replace("\r\n", "\n"),
+                "{file} changed: review the corresponding test snapshot"
+            );
+        }
     }
 }
 
@@ -98,7 +147,10 @@ fn length_boundaries() {
 
 #[test]
 fn all_message_frames() {
-    let v = corpus();
+    check_frames(&corpus());
+}
+
+fn check_frames(v: &Json) {
     let mut seen = std::collections::BTreeSet::new();
     for row in v["messages"].as_array().unwrap() {
         let name = &row["name"];
@@ -124,14 +176,18 @@ fn all_message_frames() {
 
 #[test]
 fn negotiation_and_proof() {
-    let v = corpus();
-    let offer = hello::ClientHello::from_message(&get(&v, CLIENT_HELLO)).unwrap();
-    let selected = hello::ServerHello::from_message(&get(&v, SERVER_HELLO)).unwrap();
+    check_negotiation(&corpus());
+}
+
+fn check_negotiation(v: &Json) {
+    let offer = hello::ClientHello::from_message(&get(v, CLIENT_HELLO)).unwrap();
+    let selected = hello::ServerHello::from_message(&get(v, SERVER_HELLO)).unwrap();
+    assert_eq!(selected.version, v["wire_version"].as_u64().unwrap());
     selected.check(&offer).unwrap();
     let answer = hello::ServerHello::answer_with_files(&offer, 1).unwrap();
     assert_eq!(answer.version, selected.version);
     assert_eq!(answer.capabilities, selected.capabilities);
-    let req = auth::AuthRequest::from_message(&get(&v, AUTH_REQUEST)).unwrap();
+    let req = auth::AuthRequest::from_message(&get(v, AUTH_REQUEST)).unwrap();
     let a = &v["authentication"];
     let exporter = hex(&a["exporter_hex"]).try_into().unwrap();
     assert_eq!(
@@ -213,7 +269,10 @@ fn validate(v: &Json, row: &Json, m: &Message) -> Result<(), Failure> {
 
 #[tokio::test]
 async fn rejected_frames() {
-    let v = corpus();
+    check_rejections(&corpus()).await;
+}
+
+async fn check_rejections(v: &Json) {
     let cases = v["rejections"].as_array().unwrap();
     assert_eq!(cases.len(), 24);
     let pair = crate::files::tests::Pair::start().await;
@@ -229,10 +288,61 @@ async fn rejected_frames() {
             {
                 f
             }
-            Ok(Some(m)) => validate(&v, row, &m).expect_err("invalid message accepted"),
+            Ok(Some(m)) => validate(v, row, &m).expect_err("invalid message accepted"),
             other => panic!("{case}: unexpected frame result {other:?}"),
         };
         assert_eq!(error.code, Code::ProtocolViolation, "{case}");
         assert_eq!(row["error"], error.code as u64, "{case}");
     }
+}
+
+#[tokio::test]
+async fn pl005_candidate() {
+    let v: Json = serde_json::from_str(CANDIDATE).unwrap();
+    let mut expected = corpus();
+    expected["wire_version"] = F.into();
+    for row in expected["messages"].as_array_mut().unwrap() {
+        match row["type"].as_u64().unwrap() {
+            CLIENT_HELLO => row["body"]["0"][1] = F.into(),
+            SERVER_HELLO => row["body"]["0"] = F.into(),
+            _ => continue,
+        }
+        row["frame_hex"] = encoded_hex(&message(row)).into();
+    }
+    let bad = expected["rejections"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|row| row["case"] == "unoffered-version")
+        .unwrap();
+    let mut answer = hello::ServerHello::answer(&hello::ClientHello::ours()).unwrap();
+    answer.version = D;
+    bad["frame_hex"] = encoded_hex(&answer.to_message()).into();
+    assert!(
+        v == expected,
+        "candidate differs outside the versioned fields"
+    );
+    let offer = hello::ClientHello::from_message(&get(&v, CLIENT_HELLO)).unwrap();
+    assert_eq!(offer.versions, [GREASE, F]);
+    assert_eq!(
+        hello::ServerHello::answer(&offer).unwrap_err().code,
+        Code::VersionNegotiationFailed
+    );
+    hello::TEST_VERSIONS
+        .scope(&[F], async {
+            check_frames(&v);
+            check_negotiation(&v);
+            check_rejections(&v).await;
+        })
+        .await;
+    assert_eq!(hello::supported_versions(), &[D]);
+}
+
+fn encoded_hex(message: &Message) -> String {
+    use std::fmt::Write;
+    let mut text = String::new();
+    for byte in frame(&message.encode()) {
+        write!(&mut text, "{byte:02x}").unwrap();
+    }
+    text
 }

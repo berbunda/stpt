@@ -898,6 +898,11 @@ impl Connection {
         if !hello.auth_methods.contains(&AUTH_PUBLICKEY_ML_DSA) {
             return Err(Failure::violation("the Server does not offer publickey-ml-dsa").into());
         }
+        if hello.auth_methods.iter().any(|id| matches!(id, 1..=3)) {
+            return Err(
+                Failure::violation("the Server offered a retired authentication method").into(),
+            );
+        }
         self.history = crate::history::selected(&hello.capabilities);
         self.peer_limit = hello.limits.max_message;
         self.forwarding = crate::forwarding::selected(&hello.capabilities);
@@ -1050,8 +1055,8 @@ impl Connection {
         Ok(result)
     }
 
-    /// The error code of a REQUEST_RESULT, `None` for success; a result without a
-    /// code closes the Connection.
+    /// Return the normalized request error or `None` for success. Close the
+    /// Connection for malformed or out-of-scope status codes (§13.2).
     pub async fn failed_result(&self, result: &Message) -> Result<Option<u64>, Error> {
         match control::result_code(result) {
             Ok(0) => Ok(None),
@@ -2299,6 +2304,9 @@ mod restoration_tests;
 
 #[cfg(test)]
 mod tests {
+    include!("pl006_client.rs");
+    include!("pl009_client.rs");
+    include!("rl007.rs");
     use super::*;
     use crate::destination::Destination;
     use crate::identity::{PublicKey, ServerKey};
@@ -3006,6 +3014,136 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pl005_client() {
+        use crate::protocol_vectors::{DEPRECATED, F, TRANSITIONS};
+        for &(enabled, _, expected) in TRANSITIONS {
+            version_login(enabled, expected, false).await;
+        }
+        // Even a mixed offer must stop after an explicit negotiation failure.
+        version_login(&[F, crate::hello::WIRE_VERSION], None, false).await;
+        for forbidden in [
+            0,
+            0x8000_0000,
+            DEPRECATED,
+            crate::hello::WIRE_VERSION,
+            1 << 32,
+        ] {
+            version_login(&[F], Some(forbidden), true).await;
+        }
+        // Echo the actual GREASE value of the offer.
+        version_login(&[F], None, true).await;
+    }
+
+    async fn version_login(enabled: &'static [u64], selection: Option<u64>, invalid: bool) {
+        let key = ServerKey::generate();
+        let endpoint = quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let user = UserKey::generate();
+        let public = user.public_key();
+        let listener = endpoint.clone();
+        let server = tokio::spawn(async move {
+            let conn = quic::accept(listener.accept().await.unwrap())
+                .await
+                .unwrap();
+            let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+            let read = async |r: &mut quinn::RecvStream| {
+                wire::read_message(r, DEFAULT_MESSAGE_LIMIT)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            let offer = ClientHello::from_message(&read(&mut recv).await).unwrap();
+            let (&grease, actual) = offer.versions.split_last().unwrap();
+            assert_eq!(actual, enabled);
+            assert!(crate::hello::select_version(&[grease], &[grease]).is_none());
+            if selection.is_none() && !invalid {
+                conn.close(Code::VersionNegotiationFailed.varint(), b"");
+                return;
+            }
+            // A controlled peer supplies the expected result independently of
+            // the production Server selector, including invalid selections.
+            let answer = ServerHello {
+                version: selection.unwrap_or(grease),
+                capabilities: vec![],
+                limits: Default::default(),
+                auth_methods: vec![AUTH_PUBLICKEY_ML_DSA],
+            };
+            wire::write_message(&mut send, &answer.to_message(), DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap();
+            if invalid {
+                assert!(!matches!(
+                    wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT).await,
+                    Ok(Some(_))
+                ));
+                assert!(matches!(conn.closed().await,
+                    quinn::ConnectionError::ApplicationClosed(c) if c.error_code == Code::ProtocolViolation.varint()));
+                return;
+            }
+            let req = auth::AuthRequest::from_message(&read(&mut recv).await).unwrap();
+            assert_eq!(req.account, "alice");
+            assert_eq!(req.key, public.as_spki());
+            assert!(req.signature_valid(&auth::exporter(&conn).unwrap()));
+            wire::write_message(
+                &mut send,
+                &auth::result_message(true),
+                DEFAULT_MESSAGE_LIMIT,
+            )
+            .await
+            .unwrap();
+            conn.closed().await;
+        });
+        let path = store_path(&format!("pl005-{}", addr.port()));
+        let mut store = TrustStore::load(path.clone()).unwrap();
+        let remote = Remote {
+            destination: format!("alice@{addr}").parse().unwrap(),
+            fingerprint: Some(key.public_key().fingerprint()),
+            identity: None,
+            require_ml_dsa_65: false,
+            user_certificate: None,
+            server_ca: None,
+            transport_profile: Default::default(),
+        };
+        let result = crate::hello::TEST_VERSIONS
+            .scope(
+                enabled,
+                login_to_offer(
+                    &remote,
+                    addr,
+                    &mut store,
+                    &LoginKey::Software(user),
+                    never_asked,
+                    (false, false, false, false),
+                    None,
+                ),
+            )
+            .await;
+        match result {
+            Ok(connection) => {
+                assert!(selection.is_some() && !invalid);
+                assert_eq!(connection.authenticated_account.as_deref(), Some("alice"));
+                connection.close().await;
+            }
+            Err(Error::Protocol(failure)) if invalid => {
+                assert_eq!(failure.code, Code::ProtocolViolation)
+            }
+            Err(error) if selection.is_none() && !invalid => {
+                assert!(error.to_string().contains("VERSION_NEGOTIATION_FAILED"));
+            }
+            Err(error) => panic!("unexpected login failure: {error}"),
+        }
+        server.await.unwrap();
+        // The listener has stayed open throughout login. A second attempt
+        // would be queued even if the Client changed the offered list.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), endpoint.accept())
+                .await
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
     async fn invalid_answers_close_with_violation() {
         let violation = Some(wire::Code::ProtocolViolation);
         let not_offered = |offer: &ClientHello| {
@@ -3082,7 +3220,17 @@ mod tests {
             assert_eq!(protocol_code(result), Code::ProtocolViolation, "{fields:?}");
             assert_eq!(closed, Some(Code::ProtocolViolation));
         }
-        for methods in [vec![4], vec![99, auth::CERTIFICATE, 4]] {
+        for methods in [vec![5], vec![4, 1], vec![2, 4], vec![5, 3, 4]] {
+            let (result, closed) = hello_against(move |offer| {
+                let mut answer = ServerHello::answer(offer).unwrap();
+                answer.auth_methods = methods;
+                answer_frame(&answer)
+            })
+            .await;
+            assert_eq!(closed, Some(Code::ProtocolViolation));
+            assert_eq!(protocol_code(result), Code::ProtocolViolation);
+        }
+        for methods in [vec![4], vec![0, 99, auth::CERTIFICATE, 4]] {
             let expected = methods.clone();
             let (result, closed) = hello_against(move |offer| {
                 let mut answer = ServerHello::answer(offer).unwrap();
@@ -3373,7 +3521,7 @@ mod tests {
         assert!(!worth_retrying(&Error::Protocol(Failure::violation("x"))));
         let fingerprint = ServerKey::generate().public_key().fingerprint();
         assert!(!worth_retrying(&Error::KeyChanged {
-            address: "host".parse().unwrap(),
+            address: "host:2222".parse().unwrap(),
             stored: fingerprint,
             presented: fingerprint,
         }));

@@ -1,0 +1,13 @@
+--- a/src/cover.rs
++++ b/src/cover.rs
+@@ -126,6 +126,10 @@
+         assert!(bytes(&extra).is_err());
+         #[cfg(any(windows, target_os = "linux"))]
+         assert!(crate::channel_data::decode_record(&extra.encode()).is_err());
+         let frames = [
++            vec![0],
++            vec![0x40, 0],
++            vec![0x80, 0, 0, 0],
++            vec![0xc0, 0, 0, 0, 0, 0, 0, 0],
+             [&[0x80, 0, 1, 7][..], &payload].concat(),
+             [&[0xc0, 0, 0, 0, 0, 0, 1, 7][..], &payload].concat(),

@@ -68,6 +68,14 @@ fn private_endpoint(socket: Arc<link::Link>, identity: Option<&ServerKey>) -> io
         cfg.transport_config(Arc::new(transport));
         cfg
     });
+    #[cfg(all(feature = "rl010", debug_assertions, not(test)))]
+    return crate::rl010::observe(
+        Default::default(),
+        conf,
+        socket,
+        if identity.is_some() { "core" } else { "link" },
+    );
+    #[cfg(not(all(feature = "rl010", debug_assertions, not(test))))]
     Endpoint::new_with_abstract_socket(
         Default::default(),
         conf,
@@ -157,7 +165,7 @@ async fn core(incoming: quinn::Incoming, shared: Arc<server::Shared>) -> io::Res
         connection: Some(crate::audit::reference()),
         ..Default::default()
     };
-    let established = server::established(c.clone(), shared, audit);
+    let established = server::established(c.clone(), shared, audit, None);
     tokio::pin!(established);
     let metadata_closed = tokio::select! {
         _=addresses=>true,
@@ -175,17 +183,12 @@ async fn core(incoming: quinn::Incoming, shared: Arc<server::Shared>) -> io::Res
 }
 
 pub(crate) async fn supervise(
-    #[cfg(not(target_os = "linux"))] listen: SocketAddr,
-    #[cfg(target_os = "linux")] listener: std::net::UdpSocket,
+    listener: std::net::UdpSocket,
     path: Option<&Path>,
     account: Option<&str>,
     shared: Arc<server::Shared>,
-    stop: impl Future<Output = &'static str>,
+    stop: impl Future<Output = (&'static str, Code)>,
 ) -> io::Result<()> {
-    #[cfg(windows)]
-    let listener = quic::bind_udp(listen, true)?;
-    #[cfg(all(unix, not(target_os = "linux")))]
-    let listener = crate::listener_broker::open(listen).await?;
     let listen = listener.local_addr()?;
     let key = ServerKey::generate();
     tokio::pin!(stop);
@@ -222,16 +225,9 @@ pub(crate) async fn supervise(
                 });
             }
         };
-        let stopping = tokio::select! {_= &mut stop=>true,_=ended=>false,_=accept=>false};
-        core_endpoint.close(
-            if stopping {
-                Code::ServerShutdown
-            } else {
-                Code::InternalError
-            }
-            .varint(),
-            b"",
-        );
+        let reason = tokio::select! {(_, code)= &mut stop=>Some(code),_=ended=>None,_=accept=>None};
+        let stopping = reason.is_some();
+        core_endpoint.close(reason.unwrap_or(Code::InternalError).varint(), b"");
         if stopping {
             let _ = tokio::time::timeout(Duration::from_secs(1), core_endpoint.wait_idle()).await;
         }
@@ -477,10 +473,11 @@ async fn public_endpoint(
     cfg.transport_config(Arc::new(transport));
     private.set_default_client_config(cfg);
     let accept = async {
-        while let Some(incoming) = endpoint.accept().await {
+        let limits = crate::preauth::Limits::default();
+        while let Some((incoming, slot)) = limits.next(&endpoint).await {
             let private = private.clone();
             tokio::spawn(async move {
-                if let Err(error) = bridge(incoming, private).await {
+                if let Err(error) = bridge(incoming, private, slot).await {
                     tracing::debug!(%error,"transport relay ended");
                 }
             });
@@ -490,9 +487,13 @@ async fn public_endpoint(
     Ok(())
 }
 
-async fn bridge(incoming: quinn::Incoming, private: Endpoint) -> io::Result<()> {
+async fn bridge(
+    incoming: quinn::Incoming,
+    private: Endpoint,
+    slot: crate::preauth::Permit,
+) -> io::Result<()> {
     let remote = incoming.remote_address();
-    let handshake = incoming.await;
+    let handshake = quic::accept(incoming).await;
     let inner = private
         .connect(link::address(true), "localhost")
         .map_err(err)?
@@ -504,7 +505,10 @@ async fn bridge(incoming: quinn::Incoming, private: Endpoint) -> io::Result<()> 
         Err(e) => {
             metadata.write_u8(0).await?;
             metadata
-                .write_u8(u8::from(matches!(e, quinn::ConnectionError::TimedOut)))
+                .write_u8(u8::from(matches!(
+                    e,
+                    quic::Error::Connection(quinn::ConnectionError::TimedOut)
+                )))
                 .await?;
             write_address(&mut metadata, remote).await?;
             metadata.finish().map_err(err)?;
@@ -520,8 +524,13 @@ async fn bridge(incoming: quinn::Incoming, private: Endpoint) -> io::Result<()> 
     let mut last = outer.remote_address();
     write_address(&mut metadata, last).await?;
     let stream_limits = async {
+        let mut slot = Some(slot);
         let mut credit = inner.accept_uni().await.map_err(err)?;
         while let Ok(n) = credit.read_u32().await {
+            // Only the core grants additional streams after authentication.
+            if n > 1 {
+                drop(slot.take());
+            }
             outer.set_max_concurrent_bi_streams(n.into());
         }
         Ok::<(), io::Error>(())

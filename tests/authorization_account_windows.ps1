@@ -1,10 +1,11 @@
-# Run from elevated Windows PowerShell in Windows Sandbox or a disposable Windows VM.
+# Run from interactive elevated Windows PowerShell in Windows Sandbox or a disposable Windows VM.
 param([string]$Binary = (Join-Path $PSScriptRoot 'stpt.exe'))
 $ErrorActionPreference = 'Stop'
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Elevated PowerShell required'}
 $name = 'stpt-' + [Guid]::NewGuid().ToString('N').Substring(0,12)
 $root = "$env:SystemDrive\$name"
+$created = $false
 $oldAppData = $env:APPDATA
 function Set-TestAcl([string[]]$options) {
     & icacls.exe @options | Out-Null
@@ -34,6 +35,7 @@ try {
     $sid = $user.SID.Value
     $cred = [PSCredential]::new("$env:COMPUTERNAME\$name",$secret)
     New-Item -ItemType Directory -Path $root | Out-Null
+    $created = $true
     Set-TestAcl @($root,'/inheritance:r','/grant:r','*S-1-5-32-544:(OI)(CI)F','*S-1-5-18:(OI)(CI)F',"*$($sid):(OI)(CI)RX")
     Set-TestAcl @($root,'/setowner','*S-1-5-32-544')
     # The restricted Connection worker also launches this binary. Grant traverse on the
@@ -105,4 +107,8 @@ exit 0
     if ($server -and !$server.HasExited) {$server.Kill(); $server.WaitForExit()}
     $env:APPDATA = $oldAppData
     if ($user) {Remove-LocalUser -SID $user.SID}
+    if ($created -and (Resolve-Path -LiteralPath $root).Path -eq (Join-Path ($env:SystemDrive + '\') $name) -and
+        !((Get-Item -LiteralPath $root).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $root -Recurse -Force
+    }
 }

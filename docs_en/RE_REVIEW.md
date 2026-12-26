@@ -1,6 +1,6 @@
 # Tier RE scenario review
 
-Date: 2026-11-22. Program: **0.4.1-2** (Windows atomic-creation follow-up to 0.4.1-1). Protocol: draft-49; normative wire rules are unchanged from draft-47. Scope: RE001–RE004 and all 30 scenarios in the [Tier PE review](https://github.com/berbunda/stpt-protocol/blob/main/docs/PE_REVIEW.md).
+Date: 2026-11-22. Program: **0.4.1-2** (Windows atomic-creation follow-up to 0.4.1-1). Protocol: draft-49; normative wire rules are unchanged from draft-47. Scope: RE001–RE004 and all 30 scenarios in the [Tier PE review](https://github.com/berbunda/stpt-protocol/blob/main/docs_en/PE_REVIEW.md).
 
 The review is complete with the fixes below. No unresolved implementation issue was identified within these scenarios after the fixes and final checks. This is scenario-based implementation validation, not a formal proof or a production security certification. Supported refusals and platform limits remain explicit.
 

@@ -1,0 +1,58 @@
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -2796,7 +2796,11 @@
+                 .unwrap();
+             match reply(&ClientHello::from_message(&message).unwrap()) {
+                 Reply::Bytes(bytes) => send.write_all(&bytes).await.unwrap(),
+-                Reply::Nothing => {}
++                Reply::Nothing => {
++                    let start = std::time::Instant::now();
++                    connection.closed().await;
++                    crate::auth::pl006::elapsed("SERVER_HELLO", start);
++                }
+                 Reply::Close(code) => connection.close(code.varint(), b""),
+             }
+             match connection.closed().await {
+@@ -3309,7 +3313,9 @@
+             match reply() {
+                 Reply::Bytes(bytes) => send.write_all(&bytes).await.unwrap(),
+                 Reply::Nothing => {
++                    let start = std::time::Instant::now();
+                     let closed = connection.closed().await;
++                    crate::auth::pl006::elapsed("AUTH_RESULT", start);
+                     assert!(matches!(closed, quinn::ConnectionError::ApplicationClosed(c)
+                         if c.error_code.into_inner() == 5 && c.reason.is_empty()));
+                     return;
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -2257,13 +2257,17 @@
+         answer.check(&offer).unwrap();
+         assert_eq!(answer.version, WIRE_VERSION);
+         assert_eq!(answer.auth_methods, [crate::hello::AUTH_PUBLICKEY_ML_DSA]);
++        let start = std::time::Instant::now();
+         assert_eq!(peer.closed_with().await, Some(Code::Timeout));
++        crate::auth::pl006::elapsed("authentication", start);
+     }
+ 
+     #[tokio::test]
+     async fn no_hello_times_out() {
+         let peer = Peer::start(SHORT).await;
++        let start = std::time::Instant::now();
+         assert_eq!(peer.closed_with().await, Some(Code::Timeout));
++        crate::auth::pl006::elapsed("CLIENT_HELLO", start);
+     }
+ 
+     /// Sends `bytes` as the first data on the control stream; returns the close code.
+--- a/src/pl006.rs
++++ b/src/pl006.rs
+@@ -241,3 +241,10 @@
+     eprintln!("UDP client/server={counts:?}, last to expiry={quiet:?}, silent through +300ms");
+     assert!((Duration::from_millis(2750)..=Duration::from_millis(3250)).contains(&quiet));
+ }
++
++pub fn elapsed(label: &str, start: std::time::Instant) {
++    use std::time::Duration;
++    let delta = start.elapsed();
++    eprintln!("W05 {label} {delta:?}");
++    assert!((Duration::from_millis(225)..=Duration::from_millis(375)).contains(&delta));
++}

@@ -1,0 +1,294 @@
+--- a/src/quic.rs
++++ b/src/quic.rs
+@@ -92,7 +92,7 @@
+ 
+ #[cfg(test)]
+ pub fn listen(addr: SocketAddr, key: &ServerKey) -> Result<Endpoint, Error> {
+-    listen_profile(addr, key, TransportProfile::Baseline)
++    listen_profile(addr, key, TransportProfile::Enhanced)
+ }
+ 
+ /// Server Endpoint on `addr`; `[::]` also accepts IPv4 (dual-stack). Needs the runtime.
+@@ -182,7 +182,7 @@
+         addr,
+         server_name,
+         check,
+-        TransportProfile::Baseline,
++        TransportProfile::Enhanced,
+     )
+     .await
+ }
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -2601,7 +2601,7 @@
+                 require_ml_dsa_65: false,
+                 user_certificate: None,
+                 server_ca: None,
+-                transport_profile: Default::default(),
++                transport_profile: crate::tls::TransportProfile::Enhanced,
+             }
+         }
+     }
+@@ -2643,7 +2643,7 @@
+     async fn hybrid_requirement_survives_automatic_reattach() {
+         use std::sync::Arc;
+ 
+-        let key = ServerKey::generate();
++        let key = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm());
+         let server = Server::start(&key);
+         let remote = server.remote(Some(key.public_key().fingerprint()));
+         let path = store_path("required-hybrid");
+@@ -2697,7 +2697,7 @@
+ 
+     #[tokio::test]
+     async fn first_contact_confirmed_then_known() {
+-        let server = Server::start(&ServerKey::generate());
++        let server = Server::start(&ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm()));
+         let path = store_path("confirmed");
+         let asked = Cell::new(0);
+         let confirm = |_: &Address, fp: &Fingerprint| {
+@@ -2714,7 +2714,7 @@
+ 
+     #[tokio::test]
+     async fn first_contact_declined() {
+-        let server = Server::start(&ServerKey::generate());
++        let server = Server::start(&ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm()));
+         let path = store_path("declined");
+         let err = run(&server, None, &path, answer(false)).await.unwrap_err();
+         assert!(matches!(err, Error::KeyNotTrusted(_)), "{err}");
+@@ -2723,7 +2723,7 @@
+ 
+     #[tokio::test]
+     async fn fingerprint_verifies_and_stores() {
+-        let server = Server::start(&ServerKey::generate());
++        let server = Server::start(&ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm()));
+         let path = store_path("fingerprint");
+         let fp = Some(server.key.fingerprint());
+         run(&server, fp, &path, never_asked).await.unwrap();
+@@ -2733,9 +2733,9 @@
+ 
+     #[tokio::test]
+     async fn wrong_fingerprint_is_refused() {
+-        let server = Server::start(&ServerKey::generate());
++        let server = Server::start(&ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm()));
+         let path = store_path("mismatch");
+-        let other = ServerKey::generate().public_key().fingerprint();
++        let other = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm()).public_key().fingerprint();
+         let err = run(&server, Some(other), &path, never_asked)
+             .await
+             .unwrap_err();
+@@ -2748,9 +2748,9 @@
+ 
+     #[tokio::test]
+     async fn changed_key_is_refused_and_kept() {
+-        let server = Server::start(&ServerKey::generate());
++        let server = Server::start(&ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm()));
+         let path = store_path("changed");
+-        let old = ServerKey::generate().public_key();
++        let old = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm()).public_key();
+         let mut store = TrustStore::load(path.to_owned()).unwrap();
+         store
+             .add(server.remote(None).destination.address, old.clone())
+@@ -2782,7 +2782,7 @@
+     async fn hello_against(
+         reply: impl FnOnce(&ClientHello) -> Reply + Send + 'static,
+     ) -> (Result<ServerHello, Error>, Option<wire::Code>) {
+-        let key = ServerKey::generate();
++        let key = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm());
+         let endpoint = quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap();
+         let addr = endpoint.local_addr().unwrap();
+         let server = tokio::spawn(async move {
+@@ -2815,7 +2815,7 @@
+             require_ml_dsa_65: false,
+             user_certificate: None,
+             server_ca: None,
+-            transport_profile: Default::default(),
++            transport_profile: crate::tls::TransportProfile::Enhanced,
+         };
+         let mut connection = connect(&remote, addr, &mut store, never_asked)
+             .await
+@@ -2850,7 +2850,7 @@
+                 (2, Value::Array(vec![Value::Null])),
+             ],
+         ] {
+-            let key = ServerKey::generate();
++            let key = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm());
+             let endpoint = quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap();
+             let server = Server {
+                 endpoint: endpoint.clone(),
+@@ -2947,7 +2947,7 @@
+     async fn file_api_requires_authentication_and_selected_capability() {
+         for select_files in [true, false] {
+             timeout(Duration::from_secs(3), async {
+-                let key = ServerKey::generate();
++                let key = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm());
+                 let endpoint = quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap();
+                 let addr = endpoint.local_addr().unwrap();
+                 let server = tokio::spawn(async move {
+@@ -2979,7 +2979,7 @@
+                 require_ml_dsa_65: false,
+                 user_certificate: None,
+                 server_ca: None,
+-                transport_profile: Default::default(),
++                transport_profile: crate::tls::TransportProfile::Enhanced,
+                 };
+                 let mut connection = connect(&remote, addr, &mut store, never_asked).await.unwrap();
+                 assert!(matches!(connection.open_files().await, Err(StreamError::Failure(failure)) if failure.code == Code::ChannelRejected));
+@@ -3030,7 +3030,7 @@
+     }
+ 
+     async fn version_login(enabled: &'static [u64], selection: Option<u64>, invalid: bool) {
+-        let key = ServerKey::generate();
++        let key = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm());
+         let endpoint = quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap();
+         let addr = endpoint.local_addr().unwrap();
+         let user = UserKey::generate();
+@@ -3097,7 +3097,7 @@
+             require_ml_dsa_65: false,
+             user_certificate: None,
+             server_ca: None,
+-            transport_profile: Default::default(),
++            transport_profile: crate::tls::TransportProfile::Enhanced,
+         };
+         let result = crate::hello::TEST_VERSIONS
+             .scope(
+@@ -3279,7 +3279,7 @@
+     async fn authenticate_against(
+         reply: impl FnOnce() -> Reply + Send + 'static,
+     ) -> Result<bool, Error> {
+-        let key = ServerKey::generate();
++        let key = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm());
+         let endpoint = quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap();
+         let addr = endpoint.local_addr().unwrap();
+         let user = UserKey::generate();
+@@ -3321,7 +3321,7 @@
+             require_ml_dsa_65: false,
+             user_certificate: None,
+             server_ca: None,
+-            transport_profile: Default::default(),
++            transport_profile: crate::tls::TransportProfile::Enhanced,
+         };
+         let mut connection = connect(&remote, addr, &mut store, never_asked)
+             .await
+@@ -3504,7 +3504,7 @@
+ 
+         assert!(!worth_retrying(&code(wire::Code::SessionNotFound)));
+         assert!(!worth_retrying(&Error::Protocol(Failure::violation("x"))));
+-        let fingerprint = ServerKey::generate().public_key().fingerprint();
++        let fingerprint = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm()).public_key().fingerprint();
+         assert!(!worth_retrying(&Error::KeyChanged {
+             address: "host".parse().unwrap(),
+             stored: fingerprint,
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -1202,7 +1202,7 @@
+         ) -> Self {
+             use std::sync::atomic::{AtomicUsize, Ordering};
+             static SERVERS: AtomicUsize = AtomicUsize::new(0);
+-            let key = ServerKey::generate();
++            let key = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm());
+             let server = quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap();
+             let addr = server.local_addr().unwrap();
+             let user = Arc::new(UserKey::generate());
+@@ -1244,10 +1244,10 @@
+             account: &str,
+         ) -> Self {
+             let endpoint = quic::client(addr).unwrap();
+-            let check = ServerKeyCheck::new(Expected {
++            let check = ServerKeyCheck::for_profile(Expected {
+                 stored: Some(server_key.clone()),
+                 fingerprint: None,
+-            });
++            },crate::tls::TransportProfile::Enhanced);
+             let connection = quic::connect(&endpoint, addr, "localhost", check)
+                 .await
+                 .unwrap();
+--- a/src/pl006_client.rs
++++ b/src/pl006_client.rs
+@@ -4,7 +4,7 @@
+     timeout(
+         Duration::from_secs(30),
+         crate::hello::TEST_VERSIONS.scope(&[1], async {
+-            let key = ServerKey::generate();
++            let key = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm());
+             let endpoint = SHORT_IDLE
+                 .scope((), async {
+                     quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap()
+@@ -63,7 +63,7 @@
+                 require_ml_dsa_65: false,
+                 user_certificate: None,
+                 server_ca: None,
+-                transport_profile: Default::default(),
++                transport_profile: crate::tls::TransportProfile::Enhanced,
+             };
+             let key = LoginKey::Software(user);
+             let mut first = login_to_offer(
+@@ -148,7 +148,7 @@
+ }
+ async fn capability_matrix() {
+     use crate::{auth::pl006::*, cbor::Value::*};
+-    let key = ServerKey::generate();
++    let key = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm());
+     let endpoint = quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap();
+     let addr = endpoint.local_addr().unwrap();
+     let remote = Remote {
+@@ -158,7 +158,7 @@
+         require_ml_dsa_65: false,
+         user_certificate: None,
+         server_ca: None,
+-        transport_profile: Default::default(),
++        transport_profile: crate::tls::TransportProfile::Enhanced,
+     };
+     let path = store_path("pl006-caps");
+     let mut store = TrustStore::load(path.clone()).unwrap();
+--- a/src/rl007.rs
++++ b/src/rl007.rs
+@@ -35,7 +35,7 @@
+     };
+     // A final success status is paired with an unsolicited request ID.
+     let wrong_id = invalid == Some(Uint(0));
+-    let key = ServerKey::generate();
++    let key = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm());
+     let server = Server {
+         endpoint: quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap(),
+         key: key.public_key(),
+--- a/src/pl009_client.rs
++++ b/src/pl009_client.rs
+@@ -10,7 +10,7 @@
+ 
+ async fn pl009_inactive() {
+     use crate::{auth::pl006::*, cbor::Value::*};
+-    let key = ServerKey::generate();
++    let key = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm());
+     let server = Server {
+         endpoint: quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap(),
+         key: key.public_key(),
+@@ -94,7 +94,7 @@
+ 
+ async fn pl009_effects() {
+     use crate::{auth::pl006::*, cbor::Value::*};
+-    let key = ServerKey::generate();
++    let key = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm());
+     let server = Server {
+         endpoint: quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap(),
+         key: key.public_key(),
+--- a/src/files.rs
++++ b/src/files.rs
+@@ -811,14 +811,14 @@
+         }
+ 
+         pub(crate) async fn start() -> Self {
+-            let key = crate::identity::ServerKey::generate();
++            let key = crate::identity::ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm());
+             let server = crate::quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap();
+             let addr = server.local_addr().unwrap();
+             let client = crate::quic::client(addr).unwrap();
+-            let check = crate::tls::ServerKeyCheck::new(crate::tls::Expected {
++            let check = crate::tls::ServerKeyCheck::for_profile(crate::tls::Expected {
+                 stored: Some(key.public_key()),
+                 fingerprint: None,
+-            });
++            },crate::tls::TransportProfile::Enhanced);
+             let (outbound, inbound) = tokio::join!(
+                 crate::quic::connect(&client, addr, "localhost", check),
+                 async { crate::quic::accept(server.accept().await.unwrap()).await }

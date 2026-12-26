@@ -18,7 +18,7 @@ use crate::identity::PublicKey;
 pub const FILE_NAME: &str = "known_servers";
 
 const HEADER: &str = "# STPT trust store: Server address and key (base64 of its SubjectPublicKeyInfo).\n\
-                      # Remove an entry with `stpt trust remove HOST[:PORT]`.\n";
+                      # Remove an entry with `stpt trust remove HOST:PORT`.\n";
 
 #[derive(Debug)]
 pub struct TrustStore {
@@ -265,7 +265,7 @@ mod tests {
 
         let a = ServerKey::generate().public_key();
         let b = ServerKey::generate().public_key();
-        store.add(address("Example.org"), a.clone()).unwrap();
+        store.add(address("Example.org:843"), a.clone()).unwrap();
         store.add(address("[::1]:900"), b.clone()).unwrap();
 
         let store = TrustStore::load(path.clone()).unwrap();
@@ -274,11 +274,11 @@ mod tests {
         assert_eq!(store.get(&address("example.org:844")), None);
 
         let mut store = store;
-        assert!(store.remove(&address("example.org")).unwrap());
-        assert!(!store.remove(&address("example.org")).unwrap());
+        assert!(store.remove(&address("example.org:843")).unwrap());
+        assert!(!store.remove(&address("example.org:843")).unwrap());
         let store = TrustStore::load(path.clone()).unwrap();
         assert_eq!(store.entries().count(), 1);
-        assert_eq!(store.get(&address("example.org")), None);
+        assert_eq!(store.get(&address("example.org:843")), None);
 
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# STPT trust store"), "{text}");
@@ -292,7 +292,7 @@ mod tests {
     #[test]
     fn stale_writers_preserve_the_successor_and_unrelated_entries() {
         let path = temp_path("rotate");
-        let address = address("server");
+        let address = address("server:1");
         let other: Address = "other:900".parse().unwrap();
         let old = ServerKey::generate().public_key();
         let new = ServerKey::generate().public_key();
@@ -317,7 +317,7 @@ mod tests {
         let key = ServerKey::generate().public_key();
         fs::write(&path, format!("# mine\n\nhost:1 {}\n", key.to_base64())).unwrap();
         let mut store = TrustStore::load(path.clone()).unwrap();
-        store.add(address("other"), key.clone()).unwrap();
+        store.add(address("other:1"), key.clone()).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# mine\n\nhost:1 "), "{text}");
         fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
@@ -331,10 +331,11 @@ mod tests {
         let b = ServerKey::generate().public_key().to_base64();
         for (text, line) in [
             ("host".to_owned(), 1),
-            (format!("# c\nhost {a} extra"), 2),
+            (format!("host {a}"), 1),
+            (format!("# c\nhost:1 {a} extra"), 2),
             ("host:0 AAAA".to_owned(), 1),
-            ("host not-base64!".to_owned(), 1),
-            (format!("host {a}\nHOST:843 {b}"), 2),
+            ("host:1 not-base64!".to_owned(), 1),
+            (format!("host:843 {a}\nHOST:843 {b}"), 2),
         ] {
             fs::write(&path, &text).unwrap();
             match TrustStore::load(path.clone()) {
@@ -343,7 +344,7 @@ mod tests {
             }
         }
         // The same entry twice is harmless.
-        fs::write(&path, format!("host {a}\nhost:843 {a}\n")).unwrap();
+        fs::write(&path, format!("host:843 {a}\nhost:843 {a}\n")).unwrap();
         assert!(TrustStore::load(path.clone()).is_ok());
         fs::remove_dir_all(path.parent().unwrap().parent().unwrap()).unwrap();
     }

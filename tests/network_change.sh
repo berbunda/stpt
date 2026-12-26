@@ -38,7 +38,7 @@ ip -n stptc link set lo up
 "$BIN" keygen -i "$D/home/stpt/id_ml_dsa" > "$D/keys/root" || exit 1
 chmod 644 "$D/keys/root"
 cat > "$D/server.toml" <<EOF
-listen = "10.77.0.1:843"
+listen = "10.77.0.1:50843"
 identity_key = "$D/server_key"
 authorized_keys = "$D/keys"
 EOF
@@ -49,7 +49,7 @@ sleep 1
 
 exec_in_client() { # OUTPUT COMMAND
     ip netns exec stptc env HOME="$D/home" XDG_CONFIG_HOME="$D/home" "$BIN" -v exec \
-        root@10.77.0.1 --fingerprint "$FP" "$2" > "$1" 2> "$1.err" < /dev/null &
+        root@10.77.0.1:50843 --fingerprint "$FP" "$2" > "$1" 2> "$1.err" < /dev/null &
 }
 move_to() { # NEW OLD
     ip -n stptc addr add "10.77.0.$1/24" dev vc

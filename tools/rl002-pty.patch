@@ -1,0 +1,30 @@
+--- a/tests/terminal.rs
++++ b/tests/terminal.rs
+@@ -50,7 +50,7 @@
+                     )
+                 })
+                 .unwrap_or_default();
+-            let config = server_config(name, &settings);
++            let config = server_config(name, &format!("transport_profile='enhanced'\n{settings}"));
+             if network.is_some() {
+                 std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+             }
+@@ -1326,7 +1326,8 @@
+         });
+         let relay = Relay::to(s.server.port);
+         let dest = format!("{}@127.0.0.1:{}", account(), relay.port);
+-        let mut args = vec!["connect", &dest, "--fingerprint", &s.fingerprint];
++        let cfg = super::common::config_file("covered-profile", "transport_profile='enhanced'");
++        let mut args = vec!["connect", &dest, "--config", &cfg, "--fingerprint", &s.fingerprint];
+         if cover {
+             args.push("--terminal-cover");
+         }
+@@ -1351,7 +1352,7 @@
+         assert!(!text.contains("bytes of output were lost"), "{text}");
+ 
+         // Only the new Attachment is left: the old one was ended at once.
+-        let table = stdout(&stpt_in(&s.home, &s.args("sessions", &[])));
++        let table = stdout(&stpt_in(&s.home, &s.args("sessions", &["--config", &cfg])));
+         let row = table.lines().nth(1).unwrap();
+         let attachments: Vec<&str> = row.split_whitespace().collect();
+         assert!(attachments.contains(&"1"), "{table}");

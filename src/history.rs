@@ -57,7 +57,7 @@ pub fn decode(m: &Message, mut after: u64) -> Result<Decoded<'_>, Failure> {
     if m.kind != wire::REQUEST_RESULT {
         return Err(bad());
     }
-    let status = m.field(1).and_then(Value::as_uint).ok_or_else(bad)?;
+    let status = crate::control::result_code(m)?;
     if status != 0 {
         if m.field(2).is_some() || m.field(3).is_some() {
             return Err(bad());

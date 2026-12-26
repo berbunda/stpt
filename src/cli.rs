@@ -122,7 +122,7 @@ pub enum Command {
     },
     /// Sign a planned Server key transition and print its public proof
     RotationProof {
-        #[arg(value_name = "HOST[:PORT]")]
+        #[arg(value_name = "HOST:PORT")]
         address: Address,
         /// Existing predecessor private key
         #[arg(long)]
@@ -152,7 +152,7 @@ pub enum Command {
     },
     /// Run the Server
     Server {
-        /// Address and UDP port to listen on [default: all addresses, port 843]
+        /// Address and UDP port to listen on (required unless configured)
         #[arg(long, value_name = "ADDR:PORT")]
         listen: Option<SocketAddr>,
 
@@ -178,7 +178,7 @@ pub enum CertAction {
     Check {
         #[arg(value_name = "CHAIN.pem")]
         chain: PathBuf,
-        /// Check Server identity using the Client configuration for HOST[:PORT]
+        /// Check Server identity using the Client configuration for HOST:PORT
         #[arg(long, conflicts_with = "account", required_unless_present = "account")]
         server: Option<Address>,
         /// Check the mapped Account and certificate rights using Server configuration
@@ -472,8 +472,8 @@ pub struct Remote {
     pub user_certificate: Option<PathBuf>,
     #[arg(skip)]
     pub server_ca: Option<PathBuf>,
-    /// Account on the Server and Server address [default port: 843]
-    #[arg(value_name = "ACCOUNT@HOST[:PORT]")]
+    /// Account on the Server and Server address (explicit port required)
+    #[arg(value_name = "ACCOUNT@HOST:PORT")]
     pub destination: Destination,
 
     /// Expected fingerprint of the Server key, obtained out of band
@@ -496,22 +496,22 @@ pub enum TrustAction {
 
     /// Verify a signed transition and the live successor before replacing the saved key
     Rotate {
-        #[arg(value_name = "HOST[:PORT]")]
+        #[arg(value_name = "HOST:PORT")]
         address: Address,
         /// Public Base64 token printed by rotation-proof
         proof: String,
     },
     /// Replace an existing pin after verifying an independently obtained fingerprint
     Migrate {
-        #[arg(value_name = "HOST[:PORT]")]
+        #[arg(value_name = "HOST:PORT")]
         address: Address,
         #[arg(long, value_name = "SHA256:...")]
         fingerprint: Fingerprint,
     },
     /// Remove the trusted key of a Server
     Remove {
-        /// Server address [default port: 843]
-        #[arg(value_name = "HOST[:PORT]")]
+        /// Server address (explicit port required)
+        #[arg(value_name = "HOST:PORT")]
         address: Address,
     },
 }
@@ -660,7 +660,7 @@ mod tests {
                 parse(&[
                     "fs",
                     command,
-                    "alice@host",
+                    "alice@host:2222",
                     "/tmp/file",
                     "--fingerprint",
                     "SHA256:mskzIR8pKPbyewk8I+WgXjvBQaQbFA9RwVO8MvQ0apc"
@@ -672,7 +672,7 @@ mod tests {
             parse(&[
                 "fs",
                 "push",
-                "alice@host",
+                "alice@host:2222",
                 "local",
                 "/remote",
                 "--hash",
@@ -680,9 +680,29 @@ mod tests {
             ])
             .is_ok()
         );
-        assert!(parse(&["fs", "pull", "alice@host", "/remote", "local", "--replace"]).is_ok());
-        assert!(parse(&["fs", "rename", "alice@host", "/old", "/new", "--replace"]).is_ok());
-        assert!(parse(&["fs", "remove", "alice@host", "/remote", "--recursive"]).is_err());
+        assert!(
+            parse(&[
+                "fs",
+                "pull",
+                "alice@host:2222",
+                "/remote",
+                "local",
+                "--replace"
+            ])
+            .is_ok()
+        );
+        assert!(
+            parse(&[
+                "fs",
+                "rename",
+                "alice@host:2222",
+                "/old",
+                "/new",
+                "--replace"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["fs", "remove", "alice@host:2222", "/remote", "--recursive"]).is_err());
     }
 
     #[test]
@@ -724,7 +744,7 @@ mod tests {
         for args in [
             &["--config", "a.toml", "server"][..],
             &["server", "--config", "a.toml"],
-            &["connect", "alice@host", "--config", "a.toml"],
+            &["connect", "alice@host:2222", "--config", "a.toml"],
         ] {
             let cli = parse(args).unwrap();
             assert_eq!(cli.common.config, Some(PathBuf::from("a.toml")), "{args:?}");
@@ -750,11 +770,11 @@ mod tests {
     #[test]
     fn other_subcommands_select_client() {
         let cases: [&[&str]; 5] = [
-            &["connect", "alice@host"],
-            &["exec", "alice@host", "true"],
-            &["sessions", "alice@host"],
-            &["detach", "alice@host", "work", "--all"],
-            &["terminate", "alice@host", "work"],
+            &["connect", "alice@host:2222"],
+            &["exec", "alice@host:2222", "true"],
+            &["sessions", "alice@host:2222"],
+            &["detach", "alice@host:2222", "work", "--all"],
+            &["terminate", "alice@host:2222", "work"],
         ];
         for args in cases {
             assert!(
@@ -766,7 +786,7 @@ mod tests {
 
     #[test]
     fn connect_new_and_attach() {
-        let cli = parse(&["connect", "alice@host", "--name", "work"]).unwrap();
+        let cli = parse(&["connect", "alice@host:2222", "--name", "work"]).unwrap();
         assert!(matches!(
             cli.command,
             Command::Client(ClientCommand::Connect {
@@ -776,7 +796,14 @@ mod tests {
             })
         ));
 
-        let cli = parse(&["connect", "alice@host", "--attach", "work", "--takeover"]).unwrap();
+        let cli = parse(&[
+            "connect",
+            "alice@host:2222",
+            "--attach",
+            "work",
+            "--takeover",
+        ])
+        .unwrap();
         assert!(matches!(
             cli.command,
             Command::Client(ClientCommand::Connect {
@@ -789,11 +816,11 @@ mod tests {
 
     #[test]
     fn connect_conflicts() {
-        assert!(parse(&["connect", "alice@host", "--terminal-cover"]).is_ok());
+        assert!(parse(&["connect", "alice@host:2222", "--terminal-cover"]).is_ok());
         assert_eq!(
             err_kind(&[
                 "connect",
-                "alice@host",
+                "alice@host:2222",
                 "--attach",
                 "s",
                 "--read-only",
@@ -802,15 +829,15 @@ mod tests {
             ErrorKind::ArgumentConflict
         );
         assert_eq!(
-            err_kind(&["connect", "alice@host", "--attach", "s", "--name", "n"]),
+            err_kind(&["connect", "alice@host:2222", "--attach", "s", "--name", "n"]),
             ErrorKind::ArgumentConflict
         );
         assert_eq!(
-            err_kind(&["connect", "alice@host", "--takeover"]),
+            err_kind(&["connect", "alice@host:2222", "--takeover"]),
             ErrorKind::MissingRequiredArgument
         );
         assert_eq!(
-            err_kind(&["connect", "alice@host", "--read-only"]),
+            err_kind(&["connect", "alice@host:2222", "--read-only"]),
             ErrorKind::MissingRequiredArgument
         );
     }
@@ -822,7 +849,7 @@ mod tests {
 
     #[test]
     fn exec_keeps_command_arguments() {
-        let cli = parse(&["exec", "alice@host", "ls", "-la", "/tmp"]).unwrap();
+        let cli = parse(&["exec", "alice@host:2222", "ls", "-la", "/tmp"]).unwrap();
         let Command::Client(ClientCommand::Exec {
             command, no_shell, ..
         }) = cli.command
@@ -832,28 +859,28 @@ mod tests {
         assert_eq!(command, ["ls", "-la", "/tmp"]);
         assert!(!no_shell);
 
-        let cli = parse(&["exec", "alice@host", "--no-shell", "--", "ls", "-la"]).unwrap();
+        let cli = parse(&["exec", "alice@host:2222", "--no-shell", "--", "ls", "-la"]).unwrap();
         assert!(matches!(
             cli.command,
             Command::Client(ClientCommand::Exec { no_shell: true, .. })
         ));
 
         assert_eq!(
-            err_kind(&["exec", "alice@host"]),
+            err_kind(&["exec", "alice@host:2222"]),
             ErrorKind::MissingRequiredArgument
         );
     }
 
     #[test]
     fn detach_needs_exactly_one_target() {
-        assert!(parse(&["detach", "alice@host", "work", "--all"]).is_ok());
-        assert!(parse(&["detach", "alice@host", "work", "--id", "3"]).is_ok());
+        assert!(parse(&["detach", "alice@host:2222", "work", "--all"]).is_ok());
+        assert!(parse(&["detach", "alice@host:2222", "work", "--id", "3"]).is_ok());
         assert_eq!(
-            err_kind(&["detach", "alice@host", "work"]),
+            err_kind(&["detach", "alice@host:2222", "work"]),
             ErrorKind::MissingRequiredArgument
         );
         assert_eq!(
-            err_kind(&["detach", "alice@host", "work", "--all", "--id", "3"]),
+            err_kind(&["detach", "alice@host:2222", "work", "--all", "--id", "3"]),
             ErrorKind::ArgumentConflict
         );
     }
@@ -861,14 +888,19 @@ mod tests {
     #[test]
     fn fingerprint_option() {
         let fp = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
-        let cli = parse(&["connect", "alice@host", "--fingerprint", fp]).unwrap();
+        let cli = parse(&["connect", "alice@host:2222", "--fingerprint", fp]).unwrap();
         let Command::Client(ClientCommand::Connect { remote, .. }) = cli.command else {
             panic!()
         };
         assert_eq!(remote.fingerprint.unwrap().to_string(), fp);
-        assert!(parse(&["exec", "alice@host", "--fingerprint", fp, "ls"]).is_ok());
+        assert!(parse(&["exec", "alice@host:2222", "--fingerprint", fp, "ls"]).is_ok());
         assert_eq!(
-            err_kind(&["connect", "alice@host", "--fingerprint", "SHA256:47DEQpj8"]),
+            err_kind(&[
+                "connect",
+                "alice@host:2222",
+                "--fingerprint",
+                "SHA256:47DEQpj8"
+            ]),
             ErrorKind::ValueValidation
         );
     }
@@ -897,7 +929,7 @@ mod tests {
 
     #[test]
     fn terminate_force() {
-        let cli = parse(&["terminate", "alice@host", "work", "--force"]).unwrap();
+        let cli = parse(&["terminate", "alice@host:2222", "work", "--force"]).unwrap();
         assert!(matches!(
             cli.command,
             Command::Client(ClientCommand::Terminate { force: true, .. })

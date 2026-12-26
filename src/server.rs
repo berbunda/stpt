@@ -6,7 +6,7 @@ pub(crate) mod launcher;
 mod sandbox;
 
 use std::convert::Infallible;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +23,6 @@ use crate::authorized::{KeyInfo, Right};
 use crate::cli::Common;
 use crate::config::{self, ServerConfig};
 use crate::control::{self, Sender, State};
-use crate::destination::DEFAULT_PORT;
 use crate::error::Error;
 use crate::hello::{ClientHello, ServerHello};
 use crate::identity::ServerKey;
@@ -35,10 +34,6 @@ use crate::wire::{self, Code, DEFAULT_MESSAGE_LIMIT, Failure, StreamError};
 
 /// Native Unix PTY and Windows ConPTY backends provide Server mode.
 pub const AVAILABLE: bool = cfg!(any(unix, windows));
-
-/// Listen address without `--listen` and configuration: all addresses, port 843.
-pub const DEFAULT_LISTEN: SocketAddr =
-    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), DEFAULT_PORT);
 
 /// Failed authentication attempts per Connection (§13.4).
 const MAX_FAILED_ATTEMPTS: u32 = 6;
@@ -108,11 +103,15 @@ pub fn run(
             "transport_account requires restartable_transport",
         )));
     }
+    if print_fingerprint {
+        let key = transport_key(&config, false)?;
+        println!("{}", key.public_key().fingerprint());
+        return Ok(ExitCode::SUCCESS);
+    }
+    let listen = listen_address(listen, &config)?;
     #[cfg(target_os = "linux")]
-    let bootstrap = if print_fingerprint {
-        None
-    } else {
-        let address = listen_address(listen, &config);
+    let (listener, _factory) = {
+        let address = listen;
         let listener = if supervised {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -131,20 +130,13 @@ pub fn run(
         let factory = launcher::start().map_err(Error::Certificate)?;
         sandbox::install(supervised, !config.forwarding.accounts.is_empty())
             .map_err(Error::Certificate)?;
-        Some((listener, factory))
+        (listener, factory)
     };
-    let key = if supervised && !print_fingerprint {
+    let key = if supervised {
         None
     } else {
         Some(transport_key(&config, false)?)
     };
-    if print_fingerprint {
-        println!("{}", key.as_ref().unwrap().public_key().fingerprint());
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    #[cfg(target_os = "linux")]
-    let (listener, _factory) = bootstrap.expect("serving bootstrap");
     let keys_dir = config
         .authorized_keys
         .clone()
@@ -155,7 +147,6 @@ pub fn run(
         ..Policy::DEFAULT
     };
 
-    let listen = listen_address(listen, &config);
     if (config.recording.is_some() || config.history.is_some()) && config.audit.is_none() {
         return Err(Error::Audit(std::io::Error::other(
             "content capture requires the policy event journal [audit]",
@@ -221,18 +212,22 @@ pub fn run(
         let mut authority_lost = false;
         let stop = async {
             tokio::select! {
-                _ = broker_lost.wait_for(|lost| *lost) => "Session OS broker lost",
+                _ = broker_lost.wait_for(|lost| *lost) => ("Session OS broker lost", Code::InternalError),
                 () = shared.authorizer.lost() => {
                     tracing::error!("authorization service lost");
                     authority_lost = true;
-                    "authorization service lost"
+                    ("authorization service lost", Code::InternalError)
                 }
-                signal = signal => signal,
+                signal = signal => (signal, Code::ServerShutdown),
             }
         };
         let reload = tokio::spawn(reload_certificates(shared.clone()));
         if supervised{
-            crate::transport_process::supervise(#[cfg(not(target_os="linux"))] listen, #[cfg(target_os="linux")] listener,path.as_deref(),config.transport_account.as_deref(),shared.clone(),stop).await.map_err(Error::Certificate)?;
+            #[cfg(windows)]
+            let listener = quic::bind_udp(listen, true).map_err(|source| quic::Error::Bind { addr: listen, source })?;
+            #[cfg(all(unix, not(target_os = "linux")))]
+            let listener = crate::listener_broker::open(listen).await.map_err(|source| quic::Error::Bind { addr: listen, source })?;
+            crate::transport_process::supervise(listener,path.as_deref(),config.transport_account.as_deref(),shared.clone(),stop).await.map_err(Error::Certificate)?;
         }else{
             #[cfg(target_os="linux")]
             let endpoint=quic::listen_on(listen,listener,key.as_ref().unwrap(),config.transport_profile)?;
@@ -242,7 +237,7 @@ pub fn run(
             tracing::info!(listen=%local,"listening");
             #[cfg(windows)]
             crate::windows_service::ready();
-            tokio::select!{()=serve(endpoint.clone(),shared.clone())=>{}, signal=stop=>shut_down(&endpoint,signal).await}
+            tokio::select!{()=serve(endpoint.clone(),shared.clone())=>{}, (signal,code)=stop=>shut_down(&endpoint,signal,code).await}
         }
         {
             reload.abort();
@@ -331,25 +326,26 @@ fn stop_signal() -> std::io::Result<impl Future<Output = &'static str>> {
     })
 }
 
-/// Closes every Connection with SERVER_SHUTDOWN (§13.2) and waits briefly until the
+/// Use INTERNAL_ERROR on service loss and SERVER_SHUTDOWN for signals. Wait until the
 /// Clients are told. The Sessions end with the process: their PTYs are closed, so
 /// Unix processes receive SIGHUP; Windows Jobs terminate their process trees.
-async fn shut_down(endpoint: &Endpoint, signal: &str) {
+async fn shut_down(endpoint: &Endpoint, signal: &str, code: Code) {
     tracing::info!(signal, "shutting down");
-    endpoint.close(Code::ServerShutdown.varint(), b"");
+    endpoint.close(code.varint(), b"");
     let _ = timeout(SHUTDOWN_WAIT, endpoint.wait_idle()).await;
 }
 
 async fn serve(endpoint: Endpoint, shared: Arc<Shared>) {
-    while let Some(incoming) = endpoint.accept().await {
-        tokio::spawn(connection(incoming, shared.clone()));
+    let limits = crate::preauth::Limits::default();
+    while let Some((incoming, slot)) = limits.next(&endpoint).await {
+        tokio::spawn(connection(incoming, shared.clone(), slot));
     }
 }
 
 /// One Connection: TLS handshake, HELLO, user authentication, then the
 /// Authenticated Connection. Every rejection is logged with its exact reason; the
 /// Client gets the code only.
-async fn connection(incoming: Incoming, shared: Arc<Shared>) {
+async fn connection(incoming: Incoming, shared: Arc<Shared>, slot: crate::preauth::Permit) {
     let audit = crate::audit::Context {
         connection: Some(crate::audit::reference()),
         ..Default::default()
@@ -377,15 +373,16 @@ async fn connection(incoming: Incoming, shared: Arc<Shared>) {
         }
     };
     tracing::debug!(%remote, "TLS handshake completed");
-    established(connection, shared, audit).await;
+    established(connection, shared, audit, Some(slot)).await;
 }
 
 pub(crate) async fn established(
     connection: Connection,
     shared: Arc<Shared>,
     mut audit: crate::audit::Context,
+    slot: Option<crate::preauth::Permit>,
 ) {
-    let Err(end) = serve_connection(&connection, &shared, &mut audit).await;
+    let Err(end) = serve_connection(&connection, &shared, &mut audit, slot).await;
     let reason = match &end {
         End::Lost(quinn::ConnectionError::TimedOut) => Code::Timeout as u64,
         End::Lost(_) => 0,
@@ -493,6 +490,7 @@ async fn serve_connection(
     connection: &Connection,
     shared: &Arc<Shared>,
     audit: &mut crate::audit::Context,
+    slot: Option<crate::preauth::Permit>,
 ) -> Result<Infallible, End> {
     let deadlines = shared.deadlines;
     let hello_operation = crate::audit::reference();
@@ -552,6 +550,7 @@ async fn serve_connection(
     // §8.2, §14.5: Channels become available.
     let forwarding_streams =
         crate::forwarding::selected(&answer.capabilities).map_or(0, |s| (s.rules + s.flows) as u32);
+    drop(slot);
     crate::transport_process::credit(connection, 1 + MAX_CHANNELS + forwarding_streams);
     let codec = crate::channel_data::Codec {
         #[cfg(any(target_os = "linux", windows))]
@@ -613,6 +612,7 @@ async fn serve_connection(
     let (results, mut ready) = mpsc::channel::<(Option<u64>, Reply)>(MAX_OUTSTANDING);
     let outstanding = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     let completed = outstanding.clone();
+    let writer_connection = connection.clone();
     tokio::spawn(async move {
         while let Some((id, result)) = ready.recv().await {
             let sent = match result {
@@ -627,7 +627,7 @@ async fn serve_connection(
             }
         }
         // Kept until the Connection ends: dropping it would end the control stream.
-        std::future::pending::<()>().await;
+        writer_connection.closed().await;
     });
     let context = Arc::new(crate::requests::Context {
         audit: audit.clone(),
@@ -1076,13 +1076,18 @@ pub(crate) fn server_key(config: &ServerConfig) -> Result<ServerKey, Error> {
     Ok(key)
 }
 
-/// `--listen`, else the configuration, else [`DEFAULT_LISTEN`].
-fn listen_address(cli: Option<SocketAddr>, config: &ServerConfig) -> SocketAddr {
-    cli.or(config.listen).unwrap_or(DEFAULT_LISTEN)
+/// An explicit CLI listener overrides the configured listener.
+fn listen_address(
+    cli: Option<SocketAddr>,
+    config: &ServerConfig,
+) -> Result<SocketAddr, config::Error> {
+    cli.or(config.listen).ok_or(config::Error::MissingListen)
 }
 
 #[cfg(test)]
 mod tests {
+    include!("pl006_server.rs");
+    include!("pl009_server.rs");
     include!("forwarding/server_review.rs");
     include!("audit/server_review.rs");
     include!("audit/recording_review.rs");
@@ -1211,9 +1216,14 @@ mod tests {
                 .collect();
             let authorizer = Authorizer::new(dir.clone(), Box::new(Only(accounts)));
             let shared = Arc::new(shared(Service::test(authorizer)));
+            let versions = crate::hello::supported_versions();
             tokio::spawn(async move {
-                while let Some(incoming) = server.accept().await {
-                    tokio::spawn(connection(incoming, shared.clone()));
+                let limits = crate::preauth::Limits::default();
+                while let Some((incoming, slot)) = limits.next(&server).await {
+                    tokio::spawn(
+                        crate::hello::TEST_VERSIONS
+                            .scope(versions, connection(incoming, shared.clone(), slot)),
+                    );
                 }
             });
             let mut peer = Self::connect(addr, key.public_key(), user, account).await;
@@ -1974,6 +1984,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pl005_server() {
+        use crate::hello::TEST_VERSIONS;
+        use crate::protocol_vectors::{DEPRECATED, F, GREASE, TRANSITIONS};
+        for &(offered, enabled, expected) in TRANSITIONS.iter().chain(
+            [
+                (&[GREASE, F][..], &[F][..], Some(F)),
+                (&[DEPRECATED, F], &[F], Some(F)),
+                (&[DEPRECATED], &[F], None),
+                (&[0, GREASE, 0x8000_0000, F], &[F], Some(F)),
+                (&[0, GREASE, 0x8000_0000], &[F], None),
+            ]
+            .iter(),
+        ) {
+            let peer = TEST_VERSIONS
+                .scope(enabled, Peer::start(Deadlines::DEFAULT))
+                .await;
+            let offer = ClientHello {
+                versions: offered.to_vec(),
+                capabilities: vec![],
+                limits: Default::default(),
+            };
+            let (mut send, mut recv) = peer.connection.open_bi().await.unwrap();
+            send.write_all(&hello_frame(&offer)).await.unwrap();
+            let Some(version) = expected else {
+                assert_eq!(
+                    peer.closed_with().await,
+                    Some(Code::VersionNegotiationFailed)
+                );
+                continue;
+            };
+            let reply = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT)
+                .await
+                .unwrap()
+                .unwrap();
+            let answer = ServerHello::from_message(&reply).unwrap();
+            assert_eq!(answer.version, version);
+            assert!(
+                answer
+                    .auth_methods
+                    .contains(&crate::hello::AUTH_PUBLICKEY_ML_DSA)
+            );
+            send.write_all(&peer.request(&peer.user, &peer.account))
+                .await
+                .unwrap();
+            assert!(auth_result(&mut recv).await);
+        }
+        let oversized = ClientHello {
+            versions: vec![WIRE_VERSION, 1 << 32],
+            ..ClientHello::ours()
+        };
+        assert_eq!(
+            first_bytes(&hello_frame(&oversized)).await,
+            Some(Code::ProtocolViolation)
+        );
+    }
+
+    #[tokio::test]
     async fn client_hello_fields_and_negotiation() {
         use Value::{Array, Map, Null, Text, Uint};
         let version = Array(vec![Uint(WIRE_VERSION)]);
@@ -2090,9 +2157,8 @@ mod tests {
     }
 
     #[test]
-    fn default_listen_is_all_addresses_on_default_port() {
-        assert!(DEFAULT_LISTEN.ip().is_unspecified());
-        assert_eq!(DEFAULT_LISTEN.port(), 843);
+    fn listen_requires_explicit_address() {
+        assert!(listen_address(None, &ServerConfig::default()).is_err());
     }
 
     #[test]
@@ -2103,12 +2169,8 @@ mod tests {
             listen: Some(b),
             ..Default::default()
         };
-        assert_eq!(listen_address(Some(a), &config), a);
-        assert_eq!(listen_address(None, &config), b);
-        assert_eq!(
-            listen_address(None, &ServerConfig::default()),
-            DEFAULT_LISTEN
-        );
+        assert_eq!(listen_address(Some(a), &config).unwrap(), a);
+        assert_eq!(listen_address(None, &config).unwrap(), b);
     }
 
     #[test]
@@ -2260,6 +2322,23 @@ mod tests {
             }
             write(&mut other, &terminal::data(wire::TERMINAL_DATA, b"x")).await;
             assert_eq!(b.peer.closed_with().await, Some(Code::ProtocolViolation));
+        }
+
+        #[tokio::test]
+        async fn pl009_plain_attachment_after_cover_selection() {
+            timeout(
+                Duration::from_secs(10),
+                crate::hello::TEST_VERSIONS.scope(&[1], async {
+                    let a = covered_peer(Peer::start_with(FAST, &me()).await).await;
+                    let (mut tx, mut rx) = a.open(&command("echo plain; read value", true)).await;
+                    attached(&mut rx).await;
+                    until(&mut rx, "plain").await;
+                    write(&mut tx, &crate::cover::cell(b"x")).await;
+                    assert_eq!(a.peer.closed_with().await, Some(Code::ProtocolViolation));
+                }),
+            )
+            .await
+            .unwrap();
         }
 
         #[tokio::test]
@@ -3055,17 +3134,13 @@ mod tests {
             });
             let b = a.again().await;
             let (_send_b, mut recv_b) = b.attach(attach_to(created.session)).await;
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            loop {
-                match wire::read_message(&mut recv_b, DEFAULT_MESSAGE_LIMIT).await {
-                    Ok(Some(_)) => continue,
-                    Err(StreamError::Reset(code)) => {
-                        assert_eq!(code, Code::Timeout.varint());
-                        break;
-                    }
-                    other => panic!("{other:?}"),
-                }
-            }
+            // Reading after a fixed delay can restore credit before the
+            // stall deadline and keep the unbounded producer alive forever.
+            let reset = tokio::time::timeout(Duration::from_secs(15), recv_b.received_reset())
+                .await
+                .expect("stalled attachment did not reset")
+                .unwrap();
+            assert_eq!(reset, Some(Code::Timeout.varint()));
         }
 
         #[tokio::test]

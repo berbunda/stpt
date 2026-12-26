@@ -2,7 +2,6 @@
 
 mod common;
 
-#[cfg(unix)]
 use common::server_config;
 use common::{config_file, stderr, stpt};
 
@@ -27,7 +26,7 @@ fn client_default_level_hides_debug() {
 
 #[test]
 fn quiet_and_verbose_conflict() {
-    let out = stpt(&["-q", "connect", "alice@host", "-v"]);
+    let out = stpt(&["-q", "connect", "alice@host:2222", "-v"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(stderr(&out).contains("--quiet cannot be used with --verbose"));
 }
@@ -35,41 +34,55 @@ fn quiet_and_verbose_conflict() {
 #[cfg(unix)]
 #[test]
 fn server_log_level_from_configuration() {
-    let path = server_config("logging-server", "log_level = \"debug\"\n");
-    let lines = common::server_until_listening(&["--config", &path, "--listen", "127.0.0.1:0"]);
-    let log = lines.join(
-        "
-",
-    );
-    assert!(
-        log.contains("DEBUG stpt::config: configuration file read"),
-        "{log}"
-    );
-    assert!(
-        log.contains("INFO stpt::server: Server key created path="),
-        "{log}"
-    );
-    assert!(
-        log.contains("INFO stpt::server: listening listen=127.0.0.1:"),
-        "{log}"
-    );
+    for (name, separate, target) in [
+        ("logging-server", false, "server"),
+        ("logging-transport", true, "transport_process"),
+    ] {
+        let path = server_config(
+            name,
+            &format!("log_level = \"debug\"\nrestartable_transport={separate}\n"),
+        );
+        let lines = common::server_until_listening(&["--config", &path, "--listen", "127.0.0.1:0"]);
+        let log = lines.join("\n");
+        assert!(
+            log.contains("DEBUG stpt::config: configuration file read"),
+            "{log}"
+        );
+        // The separate child owns key creation and does not inherit the core subscriber.
+        assert!(
+            std::path::Path::new(&path)
+                .with_file_name("server_key")
+                .is_file()
+        );
+        if !separate {
+            assert!(
+                log.contains("INFO stpt::server: Server key created path="),
+                "{log}"
+            );
+        }
+        assert!(
+            log.contains(&format!("INFO stpt::{target}: listening listen=127.0.0.1:")),
+            "{log}"
+        );
+    }
 }
 
-#[cfg(unix)]
 #[test]
 fn server_quiet_shows_only_the_error() {
-    // 192.0.2.1 (TEST-NET-1) is not a local address, so binding fails.
-    let config = server_config("logging-quiet", "");
-    let out = stpt(&[
-        "server",
-        "-q",
-        "--listen",
-        "192.0.2.1:1",
-        "--config",
-        &config,
-    ]);
-    assert_eq!(out.status.code(), Some(255));
-    let err = stderr(&out);
-    assert!(err.starts_with("stpt: transport: 192.0.2.1:1: "), "{err}");
-    assert_eq!(err.lines().count(), 1, "{err}");
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = socket.local_addr().unwrap().to_string();
+    for separate in [false, true] {
+        let path = server_config(
+            &format!("logging-quiet-{separate}"),
+            &format!("restartable_transport={separate}"),
+        );
+        let out = stpt(&["server", "-q", "--listen", &addr, "--config", &path]);
+        assert_eq!(out.status.code(), Some(255));
+        let err = stderr(&out);
+        assert!(
+            err.starts_with(&format!("stpt: transport: {addr}: ")),
+            "{err}"
+        );
+        assert_eq!(err.lines().count(), 1, "{err}");
+    }
 }

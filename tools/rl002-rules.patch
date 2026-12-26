@@ -1,0 +1,13 @@
+--- a/src/forwarding/server_review.rs
++++ b/src/forwarding/server_review.rs
+@@ -62,6 +62,10 @@
+                     .unwrap()
+                     .is_none()
+             );
++            // Verify the four saturated Connections and the refused fifth before release.
++            for (tx, rx) in &mut controls {
++                assert_eq!(request(tx, rx, 1).await, Code::NoError);
++            }
+             let (mut old, mut old_recv) = rules.pop().unwrap();
+             old.finish().unwrap();
+             assert!(

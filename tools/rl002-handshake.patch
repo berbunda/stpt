@@ -1,0 +1,307 @@
+--- a/src/pl007.rs
++++ b/src/pl007.rs
+@@ -191,3 +191,165 @@
+         .unwrap();
+     }
+ }
++
++#[test]
++fn rl002_tls_flights() {
++    use rustls::quic::{ClientConnection, ServerConnection, Space, Version};
++    fn take<'a>(input: &mut &'a [u8], n: usize) -> &'a [u8] {
++        let (part, tail) = input.split_at(n);
++        *input = tail;
++        part
++    }
++    fn number(input: &mut &[u8], n: usize) -> usize {
++        take(input, n)
++            .iter()
++            .fold(0, |v, b| v * 256 + usize::from(*b))
++    }
++    fn vector<'a>(input: &mut &'a [u8], n: usize) -> &'a [u8] {
++        let len = number(input, n);
++        take(input, len)
++    }
++    fn message<'a>(input: &mut &'a [u8], kind: u8) -> &'a [u8] {
++        assert_eq!(take(input, 1), [kind]);
++        vector(input, 3)
++    }
++    fn extensions(mut input: &[u8]) -> std::collections::BTreeMap<usize, &[u8]> {
++        let mut ext = vector(&mut input, 2);
++        assert!(input.is_empty());
++        let mut map = std::collections::BTreeMap::new();
++        while !ext.is_empty() {
++            let id = number(&mut ext, 2);
++            assert!(map.insert(id, vector(&mut ext, 2)).is_none());
++        }
++        map
++    }
++    for (profile, group) in [
++        (TransportProfile::Baseline, 0x11ec_u16),
++        (TransportProfile::Enhanced, 0x11ed),
++    ] {
++        let key = ServerKey::generate_for(profile.algorithm());
++        let check = ServerKeyCheck::for_profile(
++            Expected {
++                stored: Some(key.public_key()),
++                fingerprint: None,
++            },
++            profile,
++        );
++        let cfg = Arc::new(tls::client_config_with(profile.provider(), check));
++        let srv = Arc::new(tls::server_config_with(profile.provider(), &key));
++        assert!(!cfg.enable_early_data);
++        assert_eq!(srv.max_early_data_size, 0);
++        assert_eq!(srv.send_tls13_tickets, 0);
++        let mut last = None;
++        for host in ["127.0.0.1", "127.0.0.1", "::1", "localhost"] {
++            let mut c =
++                ClientConnection::new(cfg.clone(), Version::V1, host.try_into().unwrap(), vec![])
++                    .unwrap();
++            let mut s = ServerConnection::new(srv.clone(), Version::V1, vec![]).unwrap();
++            let mut ch = vec![];
++            c.write_hs(&mut ch);
++            let mut buf = ch.as_slice();
++            let mut hello = message(&mut buf, 1);
++            assert!(buf.is_empty());
++            take(&mut hello, 34);
++            vector(&mut hello, 1);
++            vector(&mut hello, 2);
++            vector(&mut hello, 1);
++            let ext = extensions(hello);
++            assert_eq!(
++                ext[&10],
++                [0, 2, group.to_be_bytes()[0], group.to_be_bytes()[1]]
++            );
++            let mut list = ext[&51];
++            let mut share = vector(&mut list, 2);
++            assert!(list.is_empty());
++            assert_eq!(number(&mut share, 2), usize::from(group));
++            assert!(!vector(&mut share, 2).is_empty() && share.is_empty());
++            assert_eq!(ext[&16], b"\x00\x05\x04stpt");
++            assert_eq!(ext.contains_key(&0), host == "localhost");
++            assert!(!ext.contains_key(&41) && !ext.contains_key(&42));
++            s.read_hs_in_space(&ch, Space::Initial).unwrap();
++            let mut sh = vec![];
++            assert!(s.write_hs(&mut sh).is_some());
++            let mut buf = sh.as_slice();
++            let mut answer = message(&mut buf, 2);
++            assert!(buf.is_empty());
++            take(&mut answer, 34);
++            vector(&mut answer, 1);
++            take(&mut answer, 3);
++            assert!(!extensions(answer).contains_key(&41));
++            c.read_hs_in_space(&sh, Space::Initial).unwrap();
++            let mut flight = vec![];
++            assert!(s.write_hs(&mut flight).is_some());
++            let mut buf = flight.as_slice();
++            let ee = extensions(message(&mut buf, 8));
++            assert_eq!(ee[&16], b"\x00\x05\x04stpt");
++            assert!(!ee.contains_key(&42));
++            message(&mut buf, 11);
++            let cv = message(&mut buf, 15);
++            assert!(!cv.is_empty() && last.as_deref() != Some(cv));
++            last = Some(cv.to_vec());
++            message(&mut buf, 20);
++            assert!(buf.is_empty());
++            c.read_hs_in_space(&flight, Space::Handshake).unwrap();
++            let mut finish = vec![];
++            c.write_hs(&mut finish);
++            s.read_hs_in_space(&finish, Space::Handshake).unwrap();
++            assert!(!c.is_handshaking() && !s.is_handshaking());
++            let mut tickets = vec![];
++            s.write_hs(&mut tickets);
++            assert!(tickets.is_empty());
++        }
++        println!("{profile:?} 4 full TLS handshakes");
++    }
++}
++#[test]
++fn rl002_alpn_required() {
++    use rustls::quic::{ClientConnection, ServerConnection, Space, Version};
++    for (profile, name) in [
++        (TransportProfile::Baseline, "baseline"),
++        (TransportProfile::Enhanced, "enhanced"),
++    ] {
++        let config = format!("transport_profile='{name}'\nech=true");
++        assert!(
++            toml::from_str::<crate::config::ClientConfig>(&config)
++                .unwrap_err()
++                .to_string()
++                .contains("unknown field")
++        );
++        let key = ServerKey::generate_for(profile.algorithm());
++        let check = ServerKeyCheck::for_profile(
++            Expected {
++                stored: Some(key.public_key()),
++                fingerprint: None,
++            },
++            profile,
++        );
++        let mut c = ClientConnection::new(
++            Arc::new(tls::client_config_with(profile.provider(), check.clone())),
++            Version::V1,
++            "localhost".try_into().unwrap(),
++            vec![],
++        )
++        .unwrap();
++        let mut s = ServerConnection::new(
++            Arc::new(tls::server_config_with(profile.provider(), &key)),
++            Version::V1,
++            vec![],
++        )
++        .unwrap();
++        let mut ch = vec![];
++        c.write_hs(&mut ch);
++        s.read_hs_in_space(&ch, Space::Initial).unwrap();
++        let mut sh = vec![];
++        s.write_hs(&mut sh);
++        c.read_hs_in_space(&sh, Space::Initial).unwrap();
++        // EncryptedExtensions with QUIC parameters and no ALPN selection.
++        let missing = [8, 0, 0, 6, 0, 4, 0, 57, 0, 0];
++        assert!(matches!(
++            c.read_hs_in_space(&missing, Space::Handshake),
++            Err(rustls::Error::NoApplicationProtocol)
++        ));
++        assert!(check.outcome().is_none());
++    }
++}
+--- a/src/pl006_client.rs
++++ b/src/pl006_client.rs
+@@ -227,3 +227,136 @@
+     }
+     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+ }
++
++#[tokio::test]
++async fn rl002_login_and_trust() {
++    use crate::tls::{self, TransportProfile};
++    use std::sync::Arc;
++    for profile in [TransportProfile::Baseline, TransportProfile::Enhanced] {
++        let key = ServerKey::generate_for(profile.algorithm());
++        let endpoint = quic::listen_profile("127.0.0.1:0".parse().unwrap(), &key, profile).unwrap();
++        let addr = endpoint.local_addr().unwrap();
++        let remote = Remote {
++            destination: format!("alice@{addr}").parse().unwrap(),
++            fingerprint: Some(key.public_key().fingerprint()),
++            identity: None,
++            require_ml_dsa_65: false,
++            user_certificate: None,
++            server_ca: None,
++            transport_profile: profile,
++        };
++        let path = store_path(&format!("rl002-{profile:?}"));
++        let mut store = TrustStore::load(path.clone()).unwrap();
++        let address = &remote.destination.address;
++        let mut wrong = tls::server_config_with(profile.provider(), &key);
++        wrong.alpn_protocols = vec![b"STPT".to_vec()];
++        let wrong = quinn::ServerConfig::with_crypto(Arc::new(quic::server_crypto(wrong)));
++        let good = quinn::ServerConfig::with_crypto(Arc::new(quic::server_crypto(
++            tls::server_config_with(profile.provider(), &key),
++        )));
++        let user = LoginKey::Software(UserKey::generate());
++        let cert = LoginKey::Certificate(UserKey::generate(), path.with_file_name("absent.pem"));
++        let mut previous = None;
++        for known in [false, true] {
++            endpoint.set_server_config(Some(wrong.clone()));
++            let before = std::fs::read(&path).ok();
++            let (result, peer) = timeout(Duration::from_secs(8), async {
++                tokio::join!(
++                    connect(&remote, addr, &mut store, never_asked),
++                    quic::tests::accept_one(&endpoint)
++                )
++            })
++            .await
++            .unwrap();
++            assert!(
++                matches!(result,Err(Error::Transport(quic::Error::Connection(quinn::ConnectionError::ConnectionClosed(e)))) if u64::from(e.error_code)==0x178)
++            );
++            assert!(peer.is_err());
++            assert_eq!(std::fs::read(&path).ok(), before);
++            assert_eq!(store.get(address).is_some(), known);
++            endpoint.set_server_config(Some(good.clone()));
++            let peer = async {
++                let conn = quic::tests::accept_one(&endpoint).await.unwrap();
++                let (s, r) = auth::pl006::server_version(
++                    &conn,
++                    user.public_key().as_spki(),
++                    crate::hello::WIRE_VERSION,
++                )
++                .await;
++                let binding = auth::exporter(&conn).unwrap();
++                assert!(previous != Some(binding));
++                previous = Some(binding);
++                conn.closed().await;
++                drop((s, r));
++            };
++            let login = async {
++                let c = login_to_offer(
++                    &remote,
++                    addr,
++                    &mut store,
++                    &user,
++                    never_asked,
++                    (false, false, false, false),
++                    None,
++                )
++                .await
++                .unwrap();
++                c.close().await;
++            };
++            timeout(Duration::from_secs(8), async { tokio::join!(peer, login) })
++                .await
++                .unwrap();
++        }
++        for methods in [vec![4], vec![4, 1], vec![2, 4], vec![5, 3, 4], vec![5]] {
++            let certificate = methods == [4];
++            let peer = async {
++                use crate::cbor::Value::*;
++                let conn = quic::tests::accept_one(&endpoint).await.unwrap();
++                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
++                auth::pl006::read(&mut recv, 1).await;
++                auth::pl006::send(
++                    &mut send,
++                    2,
++                    vec![
++                        (0, Uint(crate::hello::WIRE_VERSION)),
++                        (3, Array(methods.into_iter().map(Uint).collect())),
++                    ],
++                )
++                .await;
++                let mut first = [0; 1];
++                assert!(!matches!(recv.read(&mut first).await, Ok(Some(_))));
++                let close = conn.closed().await;
++                let expected = if certificate {
++                    Code::NoError
++                } else {
++                    Code::ProtocolViolation
++                };
++                assert!(
++                    matches!(close,quinn::ConnectionError::ApplicationClosed(e) if e.error_code==expected.varint() && e.reason.is_empty())
++                );
++            };
++            let login = login_to_offer(
++                &remote,
++                addr,
++                &mut store,
++                if certificate { &cert } else { &user },
++                never_asked,
++                (false, false, false, false),
++                None,
++            );
++            let (_, result) = timeout(Duration::from_secs(8), async { tokio::join!(peer, login) })
++                .await
++                .unwrap();
++            if certificate {
++                assert!(
++                    matches!(result,Err(Error::Certificate(e)) if e.to_string()=="Server did not offer x509-ml-dsa")
++                );
++            } else {
++                assert!(
++                    matches!(result,Err(Error::Protocol(f)) if f.code==Code::ProtocolViolation)
++                );
++            }
++        }
++        println!("{profile:?} trust, two logins, five refusals");
++    }
++}

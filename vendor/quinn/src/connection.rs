@@ -271,6 +271,17 @@ impl Future for ConnectionDriver {
         conn.forward_endpoint_events();
         conn.forward_app_events(&self.conn.shared);
 
+        // A failed ALPN selection cannot produce successful handshake data.
+        // Only a local TLS error may release this close, never a peer close.
+        if conn.awaiting_client_hello
+            && matches!(&conn.error, Some(ConnectionError::TransportError(e))
+                if e.code == proto::TransportErrorCode::crypto(120))
+            && conn.socket.allow_alpn_close()
+        {
+            conn.awaiting_client_hello = false;
+            keep_going = true;
+        }
+
         if !conn.inner.is_drained() {
             if keep_going {
                 // If the connection hasn't processed all tasks, schedule it again

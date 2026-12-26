@@ -1,0 +1,1289 @@
+{
+  "revision": "18a2a7496213184636cc5b8a183988af92899741",
+  "version": "0.7.33-19",
+  "wire": "0xff000001",
+  "payload_sha256": {
+    "stpt": "26b6feb77e980bbcc9ed1be6f1cdead8cfccd8ac01cc0d222bd641255fdba98d",
+    "stpt.exe": "948209321a94818f7f7d60f835c0b862de633646a5a5202924454b51e706a35d"
+  },
+  "matrix": [
+    {
+      "client": "Windows",
+      "server": "Debian",
+      "profile": "baseline",
+      "cli": "PASS",
+      "log": "final2-Debian-baseline.out",
+      "sha256": "c5fdbc1acea74ae5d8123d0094d194307160b5b3e2670f9934cdb4d2c09ec09e"
+    },
+    {
+      "client": "Debian",
+      "server": "Debian",
+      "profile": "baseline",
+      "cli": "PASS",
+      "log": "final2-Debian-baseline.out",
+      "sha256": "c5fdbc1acea74ae5d8123d0094d194307160b5b3e2670f9934cdb4d2c09ec09e"
+    },
+    {
+      "client": "Windows",
+      "server": "Debian",
+      "profile": "enhanced",
+      "cli": "PASS",
+      "log": "final2-Debian-enhanced.out",
+      "sha256": "a4abfd4103dc8158981590e2c83d41f71fdcc34bc312d0b8b07f145e5d52e7f1"
+    },
+    {
+      "client": "Debian",
+      "server": "Debian",
+      "profile": "enhanced",
+      "cli": "PASS",
+      "log": "final2-Debian-enhanced.out",
+      "sha256": "a4abfd4103dc8158981590e2c83d41f71fdcc34bc312d0b8b07f145e5d52e7f1"
+    },
+    {
+      "client": "Windows",
+      "server": "Windows",
+      "profile": "baseline",
+      "cli": "PASS",
+      "log": "final2-Windows-baseline.out",
+      "sha256": "8dbd5cdb3aede6a62bcf3195d9b30ca556e8803ed7a81ef0f1e82a4034eac7b0"
+    },
+    {
+      "client": "Debian",
+      "server": "Windows",
+      "profile": "baseline",
+      "cli": "PASS",
+      "log": "final2-Windows-baseline.out",
+      "sha256": "8dbd5cdb3aede6a62bcf3195d9b30ca556e8803ed7a81ef0f1e82a4034eac7b0"
+    },
+    {
+      "client": "Windows",
+      "server": "Windows",
+      "profile": "enhanced",
+      "cli": "PASS",
+      "log": "final2-Windows-enhanced.out",
+      "sha256": "9b239c9629b4fe48e964b964d7d5ae0044ab9358f01ebef1983c38a79820cc8b"
+    },
+    {
+      "client": "Debian",
+      "server": "Windows",
+      "profile": "enhanced",
+      "cli": "PASS",
+      "log": "final2-Windows-enhanced.out",
+      "sha256": "9b239c9629b4fe48e964b964d7d5ae0044ab9358f01ebef1983c38a79820cc8b"
+    }
+  ],
+  "suites": {
+    "windows.log": {
+      "sha256": "566800f4d5033f820f6fdbb48c5e0f20b7e667eaf72c5ae6b64485de50f5849f",
+      "passed": 521,
+      "failed": 0,
+      "ignored": 28
+    },
+    "linux3.log": {
+      "sha256": "76cb8c7c375a9dea4f5b873334461e9a8c4a025110729a4f784685bcac8920eb",
+      "passed": 548,
+      "failed": 0,
+      "ignored": 34
+    },
+    "cert-win.log": {
+      "sha256": "939e046f94db2abfdc8dd020f9eee5f6102b2e2238f96e439bfecbcfea99b0d1",
+      "passed": 2,
+      "failed": 0,
+      "ignored": 0,
+      "tests": [
+        "certificate_grants_follow_the_issuing_anchor ok",
+        "organizational_ca_login_and_revocation ok"
+      ]
+    },
+    "more-win.log": {
+      "sha256": "b24e8f32b7a280553aefbb3bcbe9829c3f00659a10ad36f0e755124affcd6c07",
+      "passed": 6,
+      "failed": 0,
+      "ignored": 0,
+      "tests": [
+        "client::cover_tests::rj005_trace ok",
+        "rl008::cleanup::rl003_auth_release ok",
+        "rl008::cleanup::rl003_serial ok",
+        "rl008::public_servers ok",
+        "rl008::rl009_isolation ok",
+        "forwarding::runtime::review::real_default_timer_keeps_healthy_idle_tcp_alive ok"
+      ]
+    },
+    "more.log": {
+      "sha256": "49a904a3b71d750e6d0e6bdf9dcec100d615c2aa96219271b4a9fd41365d66fc",
+      "passed": 11,
+      "failed": 0,
+      "ignored": 0,
+      "tests": [
+        "client::cover_tests::rj005_trace ok",
+        "rl008::cleanup::rl003_auth_release ok",
+        "rl008::cleanup::rl003_serial ok",
+        "rl008::public_servers ok",
+        "rl008::rl009_isolation ok",
+        "forwarding::runtime::review::real_default_timer_keeps_healthy_idle_tcp_alive ok",
+        "server::rj005_covered_resume_after_outage ok",
+        "server::the_escape_gives_up_reattaching ok",
+        "server::reattach_tells_about_lost_output ok",
+        "server::connect_attaches_again_after_a_lost_connection ok",
+        "server::reattach_leaves_a_full_screen_program_intact ok"
+      ]
+    },
+    "root.log": {
+      "sha256": "2379ed15b76e77bb647781228f324d3f336c952457098ced726d1efb13d4418f",
+      "passed": 10,
+      "failed": 1,
+      "ignored": 0,
+      "tests": [
+        "audit::recording::rh002_native_protected_storage ok",
+        "process::tests::as_other_account ok",
+        "process::tests::signal_with_account_permissions ok",
+        "server::tests::rh003_native_vault_and_cli ok",
+        "server::account_permissions_are_not_server_permissions ok",
+        "server::mandatory_audit_blocks_exec_until_journal_recovers ok",
+        "server::retained_session_refuses_a_foreign_authenticated_account ok",
+        "server::rh001_concurrent_publication_audit ok",
+        "server::root_server_hides_upload_token_from_another_authenticated_account ok",
+        "foreign_account_owns_connect_and_listener_sockets ok",
+        "server::interactive_account_cannot_control_authorization_service FAILED"
+      ]
+    },
+    "owner.log": {
+      "sha256": "e2beec5427353665d11b6febe8620f5995c40c1ff9179c17f780bcc046928f51",
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "tests": [
+        "server::interactive_account_cannot_control_authorization_service ok"
+      ]
+    },
+    "enh2-win.log": {
+      "sha256": "1d287ab01f2d14a7f9b1aece02260d26b12b44fbb6e4fdc820aad1aa1121b1e1",
+      "passed": 33,
+      "failed": 0,
+      "ignored": 0,
+      "tests": [
+        "client::cover_tests::rj005_replay_live_and_offset ok",
+        "client::cover_tests::rj005_input_order_and_migration ok",
+        "client::tests::pl005_client ok",
+        "client::tests::pl006_capabilities ok",
+        "client::tests::pl006_client ok",
+        "client::tests::pl009_client_selection_effects ok",
+        "client::tests::rl007_request_scope ok",
+        "history::tests::rh003_entire_page_validated_and_capability_checked ok",
+        "history::tests::rh003_retention_intake_and_message_boundaries ok",
+        "parser_fuzz::rl007_history_result_scope ok",
+        "protocol_vectors::all_message_frames ok",
+        "protocol_vectors::capability_messages ok",
+        "protocol_vectors::length_boundaries ok",
+        "protocol_vectors::matches_protocol_checkout_when_present ok",
+        "protocol_vectors::negotiation_and_proof ok",
+        "protocol_vectors::pl005_candidate ok",
+        "protocol_vectors::pl005_selection_policy ok",
+        "protocol_vectors::rejected_frames ok",
+        "reverse::tests::channel_open_mount_requires_selected_capability_3 ok",
+        "server::tests::channel_must_start_with_channel_open ok",
+        "server::tests::channel_open_client_role_and_missing_capabilities ok",
+        "server::tests::control_violations_after_authentication ok",
+        "server::tests::failed_attempts_are_uniform_and_limited ok",
+        "server::tests::file_channels_limit_close_and_control_independence ok",
+        "server::tests::hello_then_authentication_deadline ok",
+        "server::tests::key_rights_are_bound_to_each_authenticated_connection ok",
+        "server::tests::pl005_server ok",
+        "client::tests::pl009_client_inactive_types ok",
+        "server::tests::pl006_server ok",
+        "server::tests::pl006_server_capabilities ok",
+        "server::tests::rg_review::forwarding_without_capability_or_before_authentication_is_refused ok",
+        "server::tests::rg_review::key_can_list_but_cannot_forward_or_read_history ok",
+        "server::tests::pl009_server_inactive_types ok"
+      ]
+    },
+    "enh2-linux.log": {
+      "sha256": "e05956f5f65420cf100b5b65a4980d0760218707ad6ecb3f6a301e72d4384ce4",
+      "passed": 37,
+      "failed": 0,
+      "ignored": 0,
+      "tests": [
+        "client::cover_tests::rj005_replay_live_and_offset ok",
+        "client::cover_tests::rj005_input_order_and_migration ok",
+        "client::tests::pl005_client ok",
+        "client::tests::pl006_capabilities ok",
+        "client::tests::pl006_client ok",
+        "client::tests::pl009_client_selection_effects ok",
+        "client::tests::rl007_request_scope ok",
+        "history::tests::rh003_entire_page_validated_and_capability_checked ok",
+        "history::tests::rh003_retention_intake_and_message_boundaries ok",
+        "parser_fuzz::rl007_history_result_scope ok",
+        "protocol_vectors::all_message_frames ok",
+        "protocol_vectors::capability_messages ok",
+        "protocol_vectors::length_boundaries ok",
+        "protocol_vectors::matches_protocol_checkout_when_present ok",
+        "protocol_vectors::negotiation_and_proof ok",
+        "protocol_vectors::pl005_candidate ok",
+        "protocol_vectors::pl005_selection_policy ok",
+        "protocol_vectors::rejected_frames ok",
+        "reverse::tests::channel_open_mount_requires_selected_capability_3 ok",
+        "server::tests::channel_must_start_with_channel_open ok",
+        "server::tests::channel_open_client_role_and_missing_capabilities ok",
+        "client::tests::pl009_client_inactive_types ok",
+        "server::tests::control_violations_after_authentication ok",
+        "server::tests::file_channels_limit_close_and_control_independence ok",
+        "server::tests::failed_attempts_are_uniform_and_limited ok",
+        "server::tests::key_rights_are_bound_to_each_authenticated_connection ok",
+        "server::tests::pl005_server ok",
+        "server::tests::hello_then_authentication_deadline ok",
+        "server::tests::pl006_server_capabilities ok",
+        "server::tests::pl009_server_inactive_types ok",
+        "server::tests::rg_review::forwarding_without_capability_or_before_authentication_is_refused ok",
+        "server::tests::rg_review::key_can_list_but_cannot_forward_or_read_history ok",
+        "server::tests::terminal_channel::pl009_plain_attachment_after_cover_selection ok",
+        "server::tests::terminal_channel::rj005_detach_and_wrong_mode ok",
+        "server::tests::terminal_channel::rj005_real_pty ok",
+        "server::tests::terminal_channel::rj005_rejected_takeover_preserves_pipe ok",
+        "server::tests::pl006_server ok"
+      ]
+    }
+  },
+  "followup": {
+    "version": "0.7.33-21",
+    "date": "2026-12-20",
+    "scope": "source tests only",
+    "sha256_lf": {
+      "src/wire.rs": "a9966eb0b7f2a4de1ea3654420f5e8fa39d353876e1715bd951bb1c055559a65",
+      "src/cover.rs": "6ff7a08af4733fa591b8556549f87966561cb6720b44da7a2845c4058a207f2a",
+      "src/wire/parser_fuzz.rs": "1abed19f3d0dbe99f8fcb457e7106fbba35a63a6ff2d3013334fa3180366489a",
+      "tools/rl002-probes.patch": "419b7e302f71c85db9be7aff1242ef6664afa0873fcb371302e1fba338f5d6a1",
+      "tools/rl002-enhanced.patch": "dbf66c0af80364ea0cac173ae1f1e83577ae606d1fae30a4bb80d7477a943cea",
+      "tools/rl002-idle.patch": "d8d160c594cb29620278d79e3fb0461276876d82a1388ef2d59a27d5db064363",
+      "tools/rl002-rules.patch": "d3d0afc9c9f051167ab35d7954e9ce1cd898a963391e34df1092eb9f450e63d8",
+      "tools/rl002-timing.patch": "e82123ec9559f45981b972e922e45aec028cc3eaac4114d23bd7afeafd2fdc2b"
+    },
+    "logs": {
+      "w-base.log": {
+        "sha256": "9787f4d319fc52f7ca2153bdae5e3e0fc16a433f8bffd135835b1dde3dd7d906",
+        "runs": [
+          {
+            "passed": 31,
+            "ignored": 1
+          }
+        ],
+        "profile": "Baseline",
+        "tests": [
+          "attachment::rj005_stalled_cover_write",
+          "channel_data::tests::channel_record_separates_bulk_bytes_and_checks_the_envelope",
+          "channel_data::tests::terminal_data_in_both_directions_at_frame_boundaries",
+          "client::cover_tests::rj005_input_order_and_migration",
+          "client::cover_tests::rj005_replay_live_and_offset",
+          "client::tests::authentication_results",
+          "client::tests::missing_answer_times_out",
+          "client::tests::pl006_client",
+          "client::tests::request_result_correlation_and_fields",
+          "client::tests::rl007_request_scope",
+          "cover::tests::rj005_encoding_and_clock",
+          "cover::tests::rj005_negotiation_and_open",
+          "cover::tests::rl002_cell_frame_sizes",
+          "protocol_vectors::all_message_frames",
+          "protocol_vectors::capability_messages",
+          "protocol_vectors::length_boundaries",
+          "protocol_vectors::matches_protocol_checkout_when_present",
+          "protocol_vectors::negotiation_and_proof",
+          "protocol_vectors::pl005_candidate",
+          "protocol_vectors::pl005_selection_policy",
+          "protocol_vectors::rejected_frames",
+          "protocol_vectors::rl002_w01_w02",
+          "server::tests::file_channels_limit_close_and_control_independence",
+          "server::tests::hello_then_authentication_deadline",
+          "server::tests::no_hello_times_out",
+          "server::tests::pl006_server",
+          "server::tests::pl006_server_capabilities",
+          "server::tests::rl002_a02",
+          "server::tests::rl002_s08",
+          "server::tests::rl002_w03",
+          "server::tests::rl002_w04"
+        ]
+      },
+      "w-plus.log": {
+        "sha256": "af92a2f84fc3bd11ad5eda3e439e5d7fe393e13f32a08f806c8800ecd97a1926",
+        "runs": [
+          {
+            "passed": 31,
+            "ignored": 1
+          }
+        ],
+        "profile": "Enhanced",
+        "tests": [
+          "attachment::rj005_stalled_cover_write",
+          "channel_data::tests::channel_record_separates_bulk_bytes_and_checks_the_envelope",
+          "channel_data::tests::terminal_data_in_both_directions_at_frame_boundaries",
+          "client::cover_tests::rj005_input_order_and_migration",
+          "client::cover_tests::rj005_replay_live_and_offset",
+          "client::tests::authentication_results",
+          "client::tests::missing_answer_times_out",
+          "client::tests::pl006_client",
+          "client::tests::request_result_correlation_and_fields",
+          "client::tests::rl007_request_scope",
+          "cover::tests::rj005_encoding_and_clock",
+          "cover::tests::rj005_negotiation_and_open",
+          "cover::tests::rl002_cell_frame_sizes",
+          "protocol_vectors::all_message_frames",
+          "protocol_vectors::capability_messages",
+          "protocol_vectors::length_boundaries",
+          "protocol_vectors::matches_protocol_checkout_when_present",
+          "protocol_vectors::negotiation_and_proof",
+          "protocol_vectors::pl005_candidate",
+          "protocol_vectors::pl005_selection_policy",
+          "protocol_vectors::rejected_frames",
+          "protocol_vectors::rl002_w01_w02",
+          "server::tests::file_channels_limit_close_and_control_independence",
+          "server::tests::hello_then_authentication_deadline",
+          "server::tests::no_hello_times_out",
+          "server::tests::pl006_server",
+          "server::tests::pl006_server_capabilities",
+          "server::tests::rl002_a02",
+          "server::tests::rl002_s08",
+          "server::tests::rl002_w03",
+          "server::tests::rl002_w04"
+        ]
+      },
+      "l-base.log": {
+        "sha256": "fccf3f048e96daccaa495bac2988b4031b97ff5ce36aad6a28c6b49d28e98ea5",
+        "runs": [
+          {
+            "passed": 34,
+            "ignored": 1
+          }
+        ],
+        "profile": "Baseline",
+        "tests": [
+          "attachment::rj005_stalled_cover_write",
+          "channel_data::tests::channel_record_separates_bulk_bytes_and_checks_the_envelope",
+          "channel_data::tests::terminal_data_in_both_directions_at_frame_boundaries",
+          "client::cover_tests::rj005_input_order_and_migration",
+          "client::cover_tests::rj005_replay_live_and_offset",
+          "client::tests::authentication_results",
+          "client::tests::missing_answer_times_out",
+          "client::tests::pl006_client",
+          "client::tests::request_result_correlation_and_fields",
+          "client::tests::rl007_request_scope",
+          "cover::tests::rj005_encoding_and_clock",
+          "cover::tests::rj005_negotiation_and_open",
+          "cover::tests::rl002_cell_frame_sizes",
+          "protocol_vectors::all_message_frames",
+          "protocol_vectors::capability_messages",
+          "protocol_vectors::length_boundaries",
+          "protocol_vectors::matches_protocol_checkout_when_present",
+          "protocol_vectors::negotiation_and_proof",
+          "protocol_vectors::pl005_candidate",
+          "protocol_vectors::pl005_selection_policy",
+          "protocol_vectors::rejected_frames",
+          "protocol_vectors::rl002_w01_w02",
+          "server::tests::file_channels_limit_close_and_control_independence",
+          "server::tests::hello_then_authentication_deadline",
+          "server::tests::no_hello_times_out",
+          "server::tests::pl006_server",
+          "server::tests::pl006_server_capabilities",
+          "server::tests::rl002_a02",
+          "server::tests::rl002_s08",
+          "server::tests::rl002_w03",
+          "server::tests::rl002_w04",
+          "server::tests::terminal_channel::rj005_detach_and_wrong_mode",
+          "server::tests::terminal_channel::rj005_real_pty",
+          "server::tests::terminal_channel::rj005_rejected_takeover_preserves_pipe"
+        ]
+      },
+      "l-plus.log": {
+        "sha256": "91a0fac35645a42b893501aaea2e61aa9fdb9e0abc7ba5e3b4bfd05d603b793c",
+        "runs": [
+          {
+            "passed": 34,
+            "ignored": 1
+          }
+        ],
+        "profile": "Enhanced",
+        "tests": [
+          "attachment::rj005_stalled_cover_write",
+          "channel_data::tests::channel_record_separates_bulk_bytes_and_checks_the_envelope",
+          "channel_data::tests::terminal_data_in_both_directions_at_frame_boundaries",
+          "client::cover_tests::rj005_input_order_and_migration",
+          "client::cover_tests::rj005_replay_live_and_offset",
+          "client::tests::authentication_results",
+          "client::tests::missing_answer_times_out",
+          "client::tests::pl006_client",
+          "client::tests::request_result_correlation_and_fields",
+          "client::tests::rl007_request_scope",
+          "cover::tests::rj005_encoding_and_clock",
+          "cover::tests::rj005_negotiation_and_open",
+          "cover::tests::rl002_cell_frame_sizes",
+          "protocol_vectors::all_message_frames",
+          "protocol_vectors::capability_messages",
+          "protocol_vectors::length_boundaries",
+          "protocol_vectors::matches_protocol_checkout_when_present",
+          "protocol_vectors::negotiation_and_proof",
+          "protocol_vectors::pl005_candidate",
+          "protocol_vectors::pl005_selection_policy",
+          "protocol_vectors::rejected_frames",
+          "protocol_vectors::rl002_w01_w02",
+          "server::tests::file_channels_limit_close_and_control_independence",
+          "server::tests::hello_then_authentication_deadline",
+          "server::tests::no_hello_times_out",
+          "server::tests::pl006_server",
+          "server::tests::pl006_server_capabilities",
+          "server::tests::rl002_a02",
+          "server::tests::rl002_s08",
+          "server::tests::rl002_w03",
+          "server::tests::rl002_w04",
+          "server::tests::terminal_channel::rj005_detach_and_wrong_mode",
+          "server::tests::terminal_channel::rj005_real_pty",
+          "server::tests::terminal_channel::rj005_rejected_takeover_preserves_pipe"
+        ]
+      },
+      "clean-win.log": {
+        "sha256": "97b1ec527686874b50e785adafebf13e3dba6b6084eac5d2732a75c6e2a861af",
+        "runs": [
+          {
+            "passed": 373,
+            "ignored": 16
+          }
+        ]
+      },
+      "clean-win-extra.log": {
+        "sha256": "4cb93e8f7d8fb555a9646700f689bd9bb34f542127ff9a0c5e1654797c48cc6f",
+        "runs": [
+          {
+            "passed": 2,
+            "ignored": 0
+          }
+        ]
+      },
+      "l-clean21.log": {
+        "sha256": "74bf61735f29a2b46ce97ecf46960b962ddeca400166d31586226b1ae2628aa4",
+        "runs": [
+          {
+            "passed": 29,
+            "ignored": 1
+          },
+          {
+            "passed": 2,
+            "ignored": 0
+          }
+        ]
+      },
+      "combined-w-base.log": {
+        "sha256": "a93b6ea81422987248410719536492cceaee487bfee81a1dd4a48450c89fef8f",
+        "runs": [
+          {
+            "passed": 35,
+            "ignored": 1
+          }
+        ],
+        "profile": "Baseline",
+        "tests": [
+          "attachment::rj005_stalled_cover_write",
+          "channel_data::tests::channel_record_separates_bulk_bytes_and_checks_the_envelope",
+          "channel_data::tests::terminal_data_in_both_directions_at_frame_boundaries",
+          "client::cover_tests::rj005_input_order_and_migration",
+          "client::cover_tests::rj005_replay_live_and_offset",
+          "client::tests::authentication_results",
+          "client::tests::missing_answer_times_out",
+          "client::tests::pl006_client",
+          "client::tests::request_result_correlation_and_fields",
+          "client::tests::rl002_w05_s08_client",
+          "client::tests::rl007_request_scope",
+          "cover::tests::rj005_encoding_and_clock",
+          "cover::tests::rj005_negotiation_and_open",
+          "cover::tests::rl002_cell_frame_sizes",
+          "protocol_vectors::all_message_frames",
+          "protocol_vectors::capability_messages",
+          "protocol_vectors::length_boundaries",
+          "protocol_vectors::matches_protocol_checkout_when_present",
+          "protocol_vectors::negotiation_and_proof",
+          "protocol_vectors::pl005_candidate",
+          "protocol_vectors::pl005_selection_policy",
+          "protocol_vectors::rejected_frames",
+          "protocol_vectors::rl002_w01_w02",
+          "server::tests::file_channels_limit_close_and_control_independence",
+          "server::tests::hello_then_authentication_deadline",
+          "server::tests::no_hello_times_out",
+          "server::tests::pl006_server",
+          "server::tests::pl006_server_capabilities",
+          "server::tests::rg_review::partial_channel_open_has_absolute_default_deadline_and_control_stays_live",
+          "server::tests::rg_review::rule_quota_is_shared_by_five_authenticated_connections_of_one_account",
+          "server::tests::rl002_a02",
+          "server::tests::rl002_s08",
+          "server::tests::rl002_w03",
+          "server::tests::rl002_w04",
+          "server::tests::rl002_w05_server"
+        ],
+        "deadline_ms": {
+          "AUTH_RESULT": 301.497,
+          "SERVER_HELLO": 305.4592,
+          "authentication": 303.6363,
+          "CLIENT_HELLO": 305.6277
+        },
+        "idle": {
+          "client_baseline": {
+            "client_packets": 23,
+            "server_packets": 22,
+            "seconds": 3.0090321
+          },
+          "client_enhanced": {
+            "client_packets": 21,
+            "server_packets": 24,
+            "seconds": 3.0031804
+          },
+          "server": {
+            "client_packets": 21,
+            "server_packets": 24,
+            "seconds": 3.0152757
+          }
+        }
+      },
+      "combined-w-plus.log": {
+        "sha256": "63e6a2123ec6dfac43544dbc719cb10336d7bf873785798c854f6560587b6e4f",
+        "runs": [
+          {
+            "passed": 35,
+            "ignored": 1
+          }
+        ],
+        "profile": "Enhanced",
+        "tests": [
+          "attachment::rj005_stalled_cover_write",
+          "channel_data::tests::channel_record_separates_bulk_bytes_and_checks_the_envelope",
+          "channel_data::tests::terminal_data_in_both_directions_at_frame_boundaries",
+          "client::cover_tests::rj005_input_order_and_migration",
+          "client::cover_tests::rj005_replay_live_and_offset",
+          "client::tests::authentication_results",
+          "client::tests::missing_answer_times_out",
+          "client::tests::pl006_client",
+          "client::tests::request_result_correlation_and_fields",
+          "client::tests::rl002_w05_s08_client",
+          "client::tests::rl007_request_scope",
+          "cover::tests::rj005_encoding_and_clock",
+          "cover::tests::rj005_negotiation_and_open",
+          "cover::tests::rl002_cell_frame_sizes",
+          "protocol_vectors::all_message_frames",
+          "protocol_vectors::capability_messages",
+          "protocol_vectors::length_boundaries",
+          "protocol_vectors::matches_protocol_checkout_when_present",
+          "protocol_vectors::negotiation_and_proof",
+          "protocol_vectors::pl005_candidate",
+          "protocol_vectors::pl005_selection_policy",
+          "protocol_vectors::rejected_frames",
+          "protocol_vectors::rl002_w01_w02",
+          "server::tests::file_channels_limit_close_and_control_independence",
+          "server::tests::hello_then_authentication_deadline",
+          "server::tests::no_hello_times_out",
+          "server::tests::pl006_server",
+          "server::tests::pl006_server_capabilities",
+          "server::tests::rg_review::partial_channel_open_has_absolute_default_deadline_and_control_stays_live",
+          "server::tests::rg_review::rule_quota_is_shared_by_five_authenticated_connections_of_one_account",
+          "server::tests::rl002_a02",
+          "server::tests::rl002_s08",
+          "server::tests::rl002_w03",
+          "server::tests::rl002_w04",
+          "server::tests::rl002_w05_server"
+        ],
+        "deadline_ms": {
+          "AUTH_RESULT": 307.6617,
+          "SERVER_HELLO": 307.7031,
+          "authentication": 312.2554,
+          "CLIENT_HELLO": 306.2537
+        },
+        "idle": {
+          "client_baseline": {
+            "client_packets": 19,
+            "server_packets": 22,
+            "seconds": 3.0095119
+          },
+          "client_enhanced": {
+            "client_packets": 20,
+            "server_packets": 24,
+            "seconds": 3.0025243
+          },
+          "server": {
+            "client_packets": 20,
+            "server_packets": 22,
+            "seconds": 2.9702914
+          }
+        }
+      },
+      "suite-l-base.log": {
+        "sha256": "33c4b610e578ffa6c0237a6e09040f90ab1f83201da66b397dea36085c3fc1c7",
+        "runs": [
+          {
+            "passed": 38,
+            "ignored": 1
+          }
+        ],
+        "profile": "Baseline",
+        "tests": [
+          "attachment::rj005_stalled_cover_write",
+          "channel_data::tests::channel_record_separates_bulk_bytes_and_checks_the_envelope",
+          "channel_data::tests::terminal_data_in_both_directions_at_frame_boundaries",
+          "client::cover_tests::rj005_input_order_and_migration",
+          "client::cover_tests::rj005_replay_live_and_offset",
+          "client::tests::authentication_results",
+          "client::tests::missing_answer_times_out",
+          "client::tests::pl006_client",
+          "client::tests::request_result_correlation_and_fields",
+          "client::tests::rl002_w05_s08_client",
+          "client::tests::rl007_request_scope",
+          "cover::tests::rj005_encoding_and_clock",
+          "cover::tests::rj005_negotiation_and_open",
+          "cover::tests::rl002_cell_frame_sizes",
+          "protocol_vectors::all_message_frames",
+          "protocol_vectors::capability_messages",
+          "protocol_vectors::length_boundaries",
+          "protocol_vectors::matches_protocol_checkout_when_present",
+          "protocol_vectors::negotiation_and_proof",
+          "protocol_vectors::pl005_candidate",
+          "protocol_vectors::pl005_selection_policy",
+          "protocol_vectors::rejected_frames",
+          "protocol_vectors::rl002_w01_w02",
+          "server::tests::file_channels_limit_close_and_control_independence",
+          "server::tests::hello_then_authentication_deadline",
+          "server::tests::no_hello_times_out",
+          "server::tests::pl006_server",
+          "server::tests::pl006_server_capabilities",
+          "server::tests::rg_review::partial_channel_open_has_absolute_default_deadline_and_control_stays_live",
+          "server::tests::rg_review::rule_quota_is_shared_by_five_authenticated_connections_of_one_account",
+          "server::tests::rl002_a02",
+          "server::tests::rl002_s08",
+          "server::tests::rl002_w03",
+          "server::tests::rl002_w04",
+          "server::tests::rl002_w05_server",
+          "server::tests::terminal_channel::rj005_detach_and_wrong_mode",
+          "server::tests::terminal_channel::rj005_real_pty",
+          "server::tests::terminal_channel::rj005_rejected_takeover_preserves_pipe"
+        ],
+        "deadline_ms": {
+          "AUTH_RESULT": 301.4951,
+          "SERVER_HELLO": 300.4379,
+          "authentication": 302.1713,
+          "CLIENT_HELLO": 301.6261
+        },
+        "idle": {
+          "client_baseline": {
+            "client_packets": 19,
+            "server_packets": 17,
+            "seconds": 3.0017643
+          },
+          "client_enhanced": {
+            "client_packets": 20,
+            "server_packets": 19,
+            "seconds": 3.000927
+          },
+          "server": {
+            "client_packets": 20,
+            "server_packets": 17,
+            "seconds": 2.9748559
+          }
+        }
+      },
+      "suite-l-plus.log": {
+        "sha256": "338a5766eae60c2338853891e8a45a8788bddbeb0ab2a64e622ec68666fe9f2e",
+        "runs": [
+          {
+            "passed": 38,
+            "ignored": 1
+          }
+        ],
+        "profile": "Enhanced",
+        "tests": [
+          "attachment::rj005_stalled_cover_write",
+          "channel_data::tests::channel_record_separates_bulk_bytes_and_checks_the_envelope",
+          "channel_data::tests::terminal_data_in_both_directions_at_frame_boundaries",
+          "client::cover_tests::rj005_input_order_and_migration",
+          "client::cover_tests::rj005_replay_live_and_offset",
+          "client::tests::authentication_results",
+          "client::tests::missing_answer_times_out",
+          "client::tests::pl006_client",
+          "client::tests::request_result_correlation_and_fields",
+          "client::tests::rl002_w05_s08_client",
+          "client::tests::rl007_request_scope",
+          "cover::tests::rj005_encoding_and_clock",
+          "cover::tests::rj005_negotiation_and_open",
+          "cover::tests::rl002_cell_frame_sizes",
+          "protocol_vectors::all_message_frames",
+          "protocol_vectors::capability_messages",
+          "protocol_vectors::length_boundaries",
+          "protocol_vectors::matches_protocol_checkout_when_present",
+          "protocol_vectors::negotiation_and_proof",
+          "protocol_vectors::pl005_candidate",
+          "protocol_vectors::pl005_selection_policy",
+          "protocol_vectors::rejected_frames",
+          "protocol_vectors::rl002_w01_w02",
+          "server::tests::file_channels_limit_close_and_control_independence",
+          "server::tests::hello_then_authentication_deadline",
+          "server::tests::no_hello_times_out",
+          "server::tests::pl006_server",
+          "server::tests::pl006_server_capabilities",
+          "server::tests::rg_review::partial_channel_open_has_absolute_default_deadline_and_control_stays_live",
+          "server::tests::rg_review::rule_quota_is_shared_by_five_authenticated_connections_of_one_account",
+          "server::tests::rl002_a02",
+          "server::tests::rl002_s08",
+          "server::tests::rl002_w03",
+          "server::tests::rl002_w04",
+          "server::tests::rl002_w05_server",
+          "server::tests::terminal_channel::rj005_detach_and_wrong_mode",
+          "server::tests::terminal_channel::rj005_real_pty",
+          "server::tests::terminal_channel::rj005_rejected_takeover_preserves_pipe"
+        ],
+        "deadline_ms": {
+          "AUTH_RESULT": 300.8652,
+          "SERVER_HELLO": 301.4354,
+          "authentication": 301.3934,
+          "CLIENT_HELLO": 301.624
+        },
+        "idle": {
+          "client_baseline": {
+            "client_packets": 19,
+            "server_packets": 17,
+            "seconds": 3.0019648
+          },
+          "client_enhanced": {
+            "client_packets": 20,
+            "server_packets": 19,
+            "seconds": 3.0019073
+          },
+          "server": {
+            "client_packets": 21,
+            "server_packets": 19,
+            "seconds": 2.9755282
+          }
+        }
+      }
+    }
+  },
+  "reattach": {
+    "version": "0.7.33-21",
+    "profiles": [
+      "Baseline",
+      "Enhanced"
+    ],
+    "patch": "tools/rl002-loop.patch",
+    "logs_sha256": {
+      "loop-win.log": "5690f4d9ce1ca9d4d373f0dbdb7b28de13c97c0e4cccd7b31655cec004e0aa31",
+      "loop-linux.log": "d870ca7be0538d2e4ea9f020bdb3e891b5e27d43c4a23022487555da5161d610"
+    }
+  },
+  "live_recovery_and_limits": {
+    "version": "0.7.33-21",
+    "wire": "0xff000001",
+    "serial": {
+      "all-w-base.log": {
+        "platform": "Windows 11",
+        "profile": "Baseline",
+        "passed": 18,
+        "resume_offset": 111,
+        "sha256": "7c19beebd7852da7691b59343f7b9517a6933ee5d9d98ab88b367e29464c5207"
+      },
+      "all-w-plus.log": {
+        "platform": "Windows 11",
+        "profile": "Enhanced",
+        "passed": 18,
+        "resume_offset": 111,
+        "sha256": "d30ab28c403db71644e7178dd654b7c83455201ea46bc013c31bb7bc9d796424"
+      },
+      "all-l-base.log": {
+        "platform": "Debian 12",
+        "profile": "Baseline",
+        "passed": 18,
+        "resume_offset": 11,
+        "sha256": "a28cf2a02c82d30ad02fb4743a18e8df81cf0876e75f4f9ff706e758f3d347ec"
+      },
+      "all-l-plus.log": {
+        "platform": "Debian 12",
+        "profile": "Enhanced",
+        "passed": 18,
+        "resume_offset": 11,
+        "sha256": "5e761689dea41f14f6d8677efc8f51d0eb2472215fd4ee04d6d03a050c459a74"
+      }
+    },
+    "cli": {
+      "platform": "Debian 12",
+      "log": "live4.log",
+      "sha256": "271a8c0c8615a4d0230c5f41bfaac5ea020b804af7fbe883ed9e517efb617c0f",
+      "seconds": {
+        "Baseline": 70.93,
+        "Enhanced": 71.75
+      }
+    },
+    "patches_sha256": {
+      "rl002-credit.patch": "436ae073ea534e8d0e321d3920e82e11d062e483f2516c5eafdf57339e152c08",
+      "rl002-enhanced.patch": "dbf66c0af80364ea0cac173ae1f1e83577ae606d1fae30a4bb80d7477a943cea",
+      "rl002-idle.patch": "d8d160c594cb29620278d79e3fb0461276876d82a1388ef2d59a27d5db064363",
+      "rl002-live.patch": "0dcb391851620ee5c86fab996749048a92ceb2aa86ed86eb25f88e8013f0c685",
+      "rl002-load.patch": "30f1ad4bd626bb991d3a6522dfab5370216b9561f2bdcc92097fa75e1127b946",
+      "rl002-loop.patch": "ed9024637918e37b6be57df2889842d3d0375d3315adcd7b1f9c89c55bcf436b",
+      "rl002-probes.patch": "419b7e302f71c85db9be7aff1242ef6664afa0873fcb371302e1fba338f5d6a1",
+      "rl002-pty.patch": "4bcb43015416f711f61d9011affa6dc50d5db26b1977dc0131d81360d1fda926",
+      "rl002-rules.patch": "d3d0afc9c9f051167ab35d7954e9ce1cd898a963391e34df1092eb9f450e63d8",
+      "rl002-timing.patch": "e82123ec9559f45981b972e922e45aec028cc3eaac4114d23bd7afeafd2fdc2b"
+    }
+  },
+  "joint_native_cli": {
+    "date": "2026-12-21",
+    "version": "0.7.33-21",
+    "wire": "0xff000001",
+    "profiles": [
+      "Baseline",
+      "Enhanced"
+    ],
+    "joint": {
+      "platforms": [
+        "Windows 11",
+        "Docker Debian 12"
+      ],
+      "tests_per_configuration": 4,
+      "admitted": 16,
+      "control_queue": 16,
+      "pty_events": 8,
+      "limit_replies": 2,
+      "unique_replies": 18
+    },
+    "windows_cli": {
+      "binary_sha256": "beabf0f59bf96a3cb5228e3dac30df2a459d473662d9a021bec3e7b285671c83",
+      "loss_notice_seconds": {
+        "Baseline": 60.04,
+        "Enhanced": 60.04
+      }
+    },
+    "g4": {
+      "platform": "Debian 13.8 VM",
+      "restartable": true,
+      "tests_per_profile": 2,
+      "lifecycle_per_profile": [
+        "account",
+        "denied",
+        "abandoned",
+        "local",
+        "detach",
+        "takeover",
+        "session",
+        "connection",
+        "helper",
+        "pending",
+        "server"
+      ],
+      "service_loss_per_profile": [
+        "broker",
+        "authorization"
+      ],
+      "binaries_sha256": {
+        "stpt": "3a53fa16d1cd2b84b9735fc3c411e9ad227d13728b902ec4b4bd5e814bb3f509",
+        "baseline": "0e42a5ec48746a1067690a88ff4cefe6c6d1aa86a004d3cc156e372142355738",
+        "enhanced": "40c36569ab7aabb83c570b70b42e0bc96b8a37ff4936356e5dc8c725e43ac17f"
+      }
+    },
+    "logs_sha256": {
+      "pressure-w-base.log": "75e9e2e942be6c4b51f81cb80de36fe3fd3e7efd80a14079a7303cae9ca5079c",
+      "pressure-w-plus.log": "237450de9cd4188c3d0c0471a379f356140c253833cc798bfe72615a860ffe1a",
+      "pressure-l-base.log": "bf62299793eddfa3551c973b32afb5c9bd9a70bb5d3cb40ec4b43cc04df40d8a",
+      "pressure-l-plus.log": "8dd71e84016a49ea6add97b26cfc6e6413c4571576b90bb9f5699a9541e4aa56",
+      "outage2.log": "4e45ec9bd28361c1492cfd8d6bd8ccce31bbf8055c51b7642c85fec534e463a0",
+      "g4-native.log": "1e35a71312b2a75eefb3dd081f70914760e0a818c9584f787a10372f35e420c7"
+    },
+    "tools_sha256": {
+      "rl002-joint.patch": "b7387644f0a2f34721ae4047b364ca898e36e308e26364000c904e18f82013e4",
+      "rl002-pressure.patch": "dea732cbf83f6cefbefbbc417035432a33ecc5c5f468b9d5e9e59f7682de6104",
+      "rl002-g4.patch": "65539db201b90854ea4e9e158c4710e2534503d0adaf0ae092469bd65b66144d",
+      "rl002_outage.py": "54ccb50b8e72821ce57f0407271cea8e42cd7fea5848147d782d5ae42286a7a9",
+      "rl003_loss.py": "0114bb67334dfaa5571b74c027a3101b30f37ac86f022555c51b3b8c04bb213b"
+    }
+  },
+  "rerun_21": {
+    "date": "2026-12-21",
+    "version": "0.7.33-21",
+    "wire": "0xff000001",
+    "revision": "working tree, unpatched dev builds, source.tar in target/rl002/bin21",
+    "status": "BLOCKED",
+    "matrix": [
+      {
+        "client": "Windows",
+        "server": "Windows",
+        "profile": "baseline",
+        "cli": "PASS",
+        "log": "Windows-baseline.log"
+      },
+      {
+        "client": "Debian",
+        "server": "Windows",
+        "profile": "baseline",
+        "cli": "PASS",
+        "log": "Windows-baseline.log"
+      },
+      {
+        "client": "Windows",
+        "server": "Debian",
+        "profile": "baseline",
+        "cli": "PASS",
+        "log": "Debian-baseline.log"
+      },
+      {
+        "client": "Debian",
+        "server": "Debian",
+        "profile": "baseline",
+        "cli": "PASS",
+        "log": "Debian-baseline.log"
+      },
+      {
+        "client": "Windows",
+        "server": "Windows",
+        "profile": "enhanced",
+        "cli": "PASS",
+        "log": "Windows-enhanced.log"
+      },
+      {
+        "client": "Debian",
+        "server": "Windows",
+        "profile": "enhanced",
+        "cli": "PASS",
+        "log": "Windows-enhanced.log"
+      },
+      {
+        "client": "Windows",
+        "server": "Debian",
+        "profile": "enhanced",
+        "cli": "PASS",
+        "log": "Debian-enhanced.log"
+      },
+      {
+        "client": "Debian",
+        "server": "Debian",
+        "profile": "enhanced",
+        "cli": "PASS",
+        "log": "Debian-enhanced.log"
+      }
+    ],
+    "tests": {
+      "wtest.log": 16,
+      "ltest.log": 17,
+      "wcore.log": 50,
+      "lcore.log": 51,
+      "wzero.log": 3,
+      "lzero.log": 3
+    },
+    "sha256": {
+      "Debian-baseline.log": "0cd8c2c13f70177357fa9f100b9cab12a4b1c536e26837123c540dd25076c882",
+      "Debian-enhanced.log": "18026436b6767ac8ee8b4acc6513d4a341755fb4ff673df8c0f2006aaa0c21d9",
+      "lbuild.log": "c9e75c4898b0c591329d2a8077d7205fd5cec1b703950d6bfd1a893ce4f5f4e3",
+      "lcore.log": "4ce991a285daad7f7ba06e4a641c8c5d72234bfa1f0c8bd9e30eb839cae8ce60",
+      "ltest.log": "7b02ae80bef0d692da5ab6037592e164ea6b3eb6b243c41aa5f5762c0a7cdf69",
+      "lzero.log": "f31a1fc4daa35731a8ebc8d2e155adccc7334a196fb0782537bdb73c55363767",
+      "source.tar": "86c237b4b1bd769658066dea636a06cd096e6ec82e73b4c4479d25be2f726fa7",
+      "stpt": "3a53fa16d1cd2b84b9735fc3c411e9ad227d13728b902ec4b4bd5e814bb3f509",
+      "stpt.exe": "8ff98af1f122aea60934479c1a49cf7279478fc59e40ec0f6499ab903311b1a4",
+      "wbuild.log": "336f529890257d321f110dbbc6aec5a9a6e63fca6362e41619c977c282c649ca",
+      "wcore.log": "e3257cadf2f006ebb95d706f9c10649989d22ebe049ac54a5b0a8f2d67c4301d",
+      "Windows-baseline.log": "c83c5e51e51cb7ccbb8f5be1677a156668ed482bd9883454ee843f08901baac1",
+      "Windows-enhanced.log": "a789d8378794d8d03afcce5b0b4114a72dafa892ee4d5d807b931eb66b97acf7",
+      "wtest.log": "96e90149b10bf23710390f06df574055607c0c631c29ebda2ff4edaed5531f22",
+      "wzero.log": "2f3870179a9395abb20d7fe1752204afc1f8eb1411c5afe2ffc510273a911ec9"
+    },
+    "tools_sha256": {
+      "rl002.py": "e81964f35dccbee902e20bb23abda4a518b42f571027e5fad0fec6a1a14ecd1c",
+      "rl002_client.py": "74828b661c265c539b1bf49c8924ef37795d24d1b008fae42bff88b2fe7083c2",
+      "rl002-zero.patch": "191d432c3d903367c8b61e82bea58fc357cd3ae72d03da8989bf280309ce587d"
+    }
+  },
+  "handshake_22": {
+    "date": "2026-12-21",
+    "version": "0.7.33-22",
+    "wire": "0xff000001",
+    "status": "BLOCKED",
+    "directory": "target/rl002/auth22",
+    "occurrences": {
+      "L174.1": "BOTH",
+      "L178.1": "BOTH",
+      "L178.2": "BOTH",
+      "L178.3": "BOTH",
+      "L181.1": "BOTH",
+      "L181.2": "BOTH",
+      "L181.3": "BOTH",
+      "L182.1": "BOTH",
+      "L186.1": "BOTH",
+      "L188.1": "SAMPLE",
+      "L192.1": "BOTH",
+      "L192.2": "BOTH",
+      "L192.3": "BOTH",
+      "L514.2": "BOTH",
+      "L514.3": "BOTH"
+    },
+    "tests": {
+      "wclean.log": 373,
+      "wca.log": 2,
+      "wplusca.log": 1,
+      "wfinal.log": 6,
+      "lfinal.log": 6,
+      "lbase2ca.log": 1,
+      "lplus2ca.log": 1
+    },
+    "sha256": {
+      "source.tar": "d8f3d96850ead51d7b3d493521c864feaf14bda8840996822217f0828c0eb3c8",
+      "red2.log": "32c6960e575f687f31f6c85f8b5ecb00e8decd60c1abf05b63651dbfdc6ae66b",
+      "wclean.log": "10245a2737c915d11f0be8acac6c387e465e6f78cc8d0ca3a4dbac1e2a7545dd",
+      "wca.log": "e3e62805968a451af07551aa815d5f82e3bde2085163cbda323e16702f978457",
+      "wplusca.log": "0d4a8e62f9de6e000a67d8ef62119edbf959acf60dadeb0f5ecafc3b6ff11f5b",
+      "wfinal.log": "648d7a4e44483c766b5f3c9772b06fed612763405466f908ae0d6dc97e722eda",
+      "lfinal.log": "cd993be6532a63c9cd0a0dd42d36fe1ef2fb2890e777dfc49fad64a1bea20121",
+      "lbase2ca.log": "722333a5800bf435a7f9099e3920e5eb2b82436f3fe2417dcbd916743146dff5",
+      "lplus2ca.log": "1df1579b3217d373e5f4c53d87b1576df0b740b8dc1fd9abd6b151c980a051e3"
+    },
+    "tools_sha256": {
+      "rl002-handshake.patch": "9588d2a0ae5548fb59854bd4eabfb47f8b6a5ca1f767ee12e297aa0a61670b97",
+      "rl002-ca-enhanced.patch": "be30851adecdf2a45eb952fe5f473e502ebd2abdf4e4fc936d6a1eac78c67267"
+    }
+  },
+  "rerun_22": {
+    "date": "2026-12-21",
+    "version": "0.7.33-22",
+    "wire": "0xff000001",
+    "status": "BLOCKED",
+    "directory": "target/rl002/bin22",
+    "build": "unpatched dev builds from handshake_22 source, Linux stripped of debug sections",
+    "matrix": [
+      {
+        "client": "Windows",
+        "server": "Windows",
+        "profile": "baseline",
+        "cli": "PASS",
+        "log": "Windows-baseline.log"
+      },
+      {
+        "client": "Debian",
+        "server": "Windows",
+        "profile": "baseline",
+        "cli": "PASS",
+        "log": "Windows-baseline.log"
+      },
+      {
+        "client": "Windows",
+        "server": "Windows",
+        "profile": "enhanced",
+        "cli": "PASS",
+        "log": "Windows-enhanced.log"
+      },
+      {
+        "client": "Debian",
+        "server": "Windows",
+        "profile": "enhanced",
+        "cli": "PASS",
+        "log": "Windows-enhanced.log"
+      },
+      {
+        "client": "Windows",
+        "server": "Debian",
+        "profile": "baseline",
+        "cli": "PASS",
+        "log": "Debian-baseline.log"
+      },
+      {
+        "client": "Debian",
+        "server": "Debian",
+        "profile": "baseline",
+        "cli": "PASS",
+        "log": "Debian-baseline.log"
+      },
+      {
+        "client": "Windows",
+        "server": "Debian",
+        "profile": "enhanced",
+        "cli": "PASS",
+        "log": "Debian-enhanced.log"
+      },
+      {
+        "client": "Debian",
+        "server": "Debian",
+        "profile": "enhanced",
+        "cli": "PASS",
+        "log": "Debian-enhanced.log"
+      }
+    ],
+    "firewall": {
+      "service": "Running",
+      "networks": [
+        "Private"
+      ],
+      "profiles": [
+        {
+          "name": "Domain",
+          "enabled": "True",
+          "inbound": "Block",
+          "outbound": "Allow"
+        },
+        {
+          "name": "Private",
+          "enabled": "True",
+          "inbound": "Block",
+          "outbound": "Allow"
+        },
+        {
+          "name": "Public",
+          "enabled": "True",
+          "inbound": "Block",
+          "outbound": "Allow"
+        }
+      ],
+      "rules": [],
+      "start": "2026-12-21T20:04:47.4249986+03:00",
+      "end": "2026-12-21T20:10:56.9369238+03:00",
+      "scope": "ActiveStore exact program path. Same host, Windows Server on loopback only. No LAN ingress tested.",
+      "matching_events": 0
+    },
+    "sha256": {
+      "source.tar": "d8f3d96850ead51d7b3d493521c864feaf14bda8840996822217f0828c0eb3c8",
+      "stpt.exe": "392c8f02630a5b4dfb8be47bec6a2ee6f25b5d41e14c1d2b83f6808067272dc3",
+      "stpt": "4689f27fcf3921115fdd25ed6dd20ddeaf1d13886d9bc1e3616e4aae8ae80f63",
+      "lbuild.log": "6537c6943a1cc09488316cacd3406473c4ba66a46b9b1690db397b86ef0f3677",
+      "wbuild.log": "22dab893de5092a3c1973b8a9c6a9801d4ab960ff4014e835d28d757b6ac0d0e",
+      "fw-before.json": "ed01582df493be4b06f6915ec4ad118a9895c349938819699dee0bd982beb311",
+      "fw-after.json": "05f33da9532577a34ba9bf36d91cf287d7c80b33e8f754560474b66da1fe0b29",
+      "udp-live.json": "b0e45d08f8808cc78b6dc1e23b9de414324520192bf8aa7752ffbbb2eae3cd8b",
+      "fw-events.json": "aeef1f5fd58de1f992eee6cc987ce0f1108ea7b35039384067d27c6d99579ffd",
+      "Windows-baseline.log": "e85ba5130bc3476c9534257599457580650d3b2d5d6210162cd16caebc361c3e",
+      "fw-Windows-baseline.json": "e5aaac860c8a9be1dfe07996f47d57be8482a000a04b91d4848f4a6c84871c87",
+      "Windows-enhanced.log": "79104cea58050301dbe886c941f8faecd453d3546c882ec982f6b188a8435729",
+      "fw-Windows-enhanced.json": "557227cd9029b4cee76b6a035cbeb88ee586a82c3f230128128766e1745f45c8",
+      "Debian-baseline.log": "ed4c093e8f5f21c88f9099fa6bd728f3a7b6f345da3f800884a718ab2f219d8f",
+      "fw-Debian-baseline.json": "31c528e2df74ff667d3ea09a9ed9e7fa7ef779d2e8abfbcb3bd44cd24756b445",
+      "Debian-enhanced.log": "48ace32d8c808ab76e0f1eb16e9a13a75012e31c2b6aa9efbf2c1c091b39673f",
+      "fw-Debian-enhanced.json": "b69f147ccdb1b231ad759c8bc1d1481a5b4c3fd09e7022e19bcb160bf135b959"
+    },
+    "tools_sha256": {
+      "rl002.py": "e81964f35dccbee902e20bb23abda4a518b42f571027e5fad0fec6a1a14ecd1c",
+      "rl002_client.py": "74828b661c265c539b1bf49c8924ef37795d24d1b008fae42bff88b2fe7083c2",
+      "rl002-firewall.ps1": "0b6d1d1dcb7900a6c68e8d61f22d283ea1d2d939b9f416b439ead315ca1e1228"
+    }
+  },
+  "linux_22": {
+    "date": "2026-12-22",
+    "version": "0.7.33-22",
+    "directory": "target/rl002/linux22",
+    "occurrences": {
+      "L441.1": "SHARED",
+      "L448.1": "SAMPLE",
+      "L502.1": "SHARED",
+      "L502.2": "SHARED",
+      "L666.1": "SHARED",
+      "L666.2": "SAMPLE"
+    },
+    "suites": {
+      "clean.log": {
+        "status": "FAILED",
+        "passed": 432,
+        "failed": 3,
+        "ignored": 18
+      },
+      "debian.log": {
+        "status": "FAILED",
+        "passed": 434,
+        "failed": 1,
+        "ignored": 18
+      },
+      "audit-root.log": {
+        "status": "FAILED",
+        "passed": 0,
+        "failed": 1,
+        "ignored": 0
+      },
+      "nonroot.log": {
+        "status": "ok",
+        "passed": 435,
+        "failed": 0,
+        "ignored": 18
+      },
+      "extra.log": {
+        "status": "ok",
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0
+      },
+      "native.log": {
+        "status": "ok",
+        "passed": 4,
+        "failed": 0,
+        "ignored": 0
+      },
+      "hello.log": {
+        "status": "ok",
+        "passed": 12,
+        "failed": 0,
+        "ignored": 0
+      }
+    },
+    "integration": {
+      "status": "BLOCKED",
+      "failed_targets": 10,
+      "log": "integration.log",
+      "reason": "Reused /build/tmp with stale files and permission errors. Fresh run pending.",
+      "targets": {
+        "auth": {
+          "passed": 2,
+          "failed": 1,
+          "ignored": 0
+        },
+        "binding_prototype": "FAILED",
+        "certificates": {
+          "passed": 0,
+          "failed": 0,
+          "ignored": 2
+        },
+        "cli_reference": {
+          "passed": 1,
+          "failed": 1,
+          "ignored": 0
+        },
+        "config": {
+          "passed": 1,
+          "failed": 3,
+          "ignored": 0
+        },
+        "fido_cli": "PASS",
+        "forwarding": {
+          "passed": 0,
+          "failed": 8,
+          "ignored": 1
+        },
+        "fs": {
+          "passed": 61,
+          "failed": 14,
+          "ignored": 4
+        },
+        "logging": {
+          "passed": 3,
+          "failed": 2,
+          "ignored": 0
+        },
+        "roles": {
+          "passed": 3,
+          "failed": 1,
+          "ignored": 0
+        },
+        "terminal": {
+          "passed": 1,
+          "failed": 10,
+          "ignored": 9
+        },
+        "trust": {
+          "passed": 2,
+          "failed": 4,
+          "ignored": 0
+        }
+      }
+    },
+    "sha256": {
+      "source.tar": "d8f3d96850ead51d7b3d493521c864feaf14bda8840996822217f0828c0eb3c8",
+      "rl002-hello.rs": "45c471226e9541c9eb6b45ec79241f5f10daca8858de4be96f0d7e2905a95af8",
+      "packages.log": "75cfa88f2b4ab3365cad059175cc981738174b8a86446ef8b03fa70865000596",
+      "clean.log": "00534d7afeb9725d400523cc9a953943d70df4cf40116ad5156b7439b5892b05",
+      "debian.log": "ddd488694f8f354c04cfbb440bbca5977cc73fb0a811816b5acaa6a380b66079",
+      "audit-root.log": "b48aeaa98431ac418efabefeefb92a4f709c492c82fcd8a4bb013034e7a5da06",
+      "nonroot.log": "04457716bb7eff1b8a0ffe4032282f248f9f6d6ea642c11557446a519514c23e",
+      "extra.log": "a659b7bb3cbc7dd2f5fc2bedb100879ad65cf4eb31fd050c1b78d449566f5599",
+      "native.log": "40b96771751139ff8402db0387fe1c21749d574e1a3162984bfc1a799cf23590",
+      "hello.log": "dbfe1771b8d4a84d5db6c6525242f9086861025176690fc3fa9f557bed1a1f52",
+      "integration.log": "007db2856901f3ac61c16c883b1425ffcd19ed4e731d07b7ca36b724ad517188"
+    }
+  }
+}

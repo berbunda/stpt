@@ -44,6 +44,7 @@ impl TransportProfile {
             cipher_suites: vec![
                 cipher_suite::TLS13_AES_256_GCM_SHA384,
                 cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+                cipher_suite::TLS13_AES_128_GCM_SHA256,
             ],
             kx_groups: vec![group],
             ..provider::default_provider()
@@ -456,7 +457,7 @@ mod tests {
             let key = ServerKey::generate_for(profile.algorithm());
             let provider = profile.provider();
             assert_eq!(provider.kx_groups.len(), 1);
-            assert_eq!(provider.cipher_suites.len(), 2);
+            assert_eq!(provider.cipher_suites.len(), 3);
             for suite in [
                 TLS13_AES_256_GCM_SHA384,
                 TLS13_CHACHA20_POLY1305_SHA256,
@@ -477,16 +478,12 @@ mod tests {
                     ),
                     server_config_with(provider.clone(), &key),
                 );
-                if suite.suite() == rustls::CipherSuite::TLS13_AES_128_GCM_SHA256 {
-                    assert!(result.is_err());
-                } else {
-                    let (c, _) = result.unwrap();
-                    assert_eq!(
-                        u16::from(c.negotiated_key_exchange_group().unwrap().name()),
-                        id
-                    );
-                    assert_eq!(c.negotiated_cipher_suite().unwrap().suite(), suite.suite());
-                }
+                let (c, _) = result.unwrap();
+                assert_eq!(
+                    u16::from(c.negotiated_key_exchange_group().unwrap().name()),
+                    id
+                );
+                assert_eq!(c.negotiated_cipher_suite().unwrap().suite(), suite.suite());
             }
         }
     }

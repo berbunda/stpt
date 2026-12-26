@@ -369,9 +369,13 @@ async fn scenario() {
         Arc::new(RemoteSigner(Arc::new(Mutex::new(signer)))),
     );
     let mut provider = (*tls::crypto_provider()).clone();
-    provider
-        .cipher_suites
-        .retain(|suite| suite.suite() == rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256); // Pin the SHA-256 handshake profile of the prototype signer.
+    provider.cipher_suites.retain(|suite| {
+        matches!(
+            suite.suite(),
+            rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                | rustls::CipherSuite::TLS13_AES_128_GCM_SHA256
+        )
+    }); // Pin the SHA-256 handshake profile of the prototype signer.
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()

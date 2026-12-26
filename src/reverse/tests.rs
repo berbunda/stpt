@@ -1183,6 +1183,14 @@ async fn server_deadlines_cover_pending_and_consent_and_reject_duplicate_approva
 
 #[tokio::test]
 async fn channel_open_mount_requires_selected_capability_3() {
+    for offered in [false, true] {
+        crate::hello::TEST_VERSIONS
+            .scope(&[1], rejected_mount(offered))
+            .await;
+    }
+}
+
+async fn rejected_mount(offered: bool) {
     timeout(WAIT, async {
         use crate::hello::{ClientHello, ServerHello};
         let q = Quic::start().await;
@@ -1190,7 +1198,10 @@ async fn channel_open_mount_requires_selected_capability_3() {
         let receiver = async {
             let (mut tx, mut rx) = q.client.open_bi().await.unwrap();
             let mut offer = ClientHello::ours();
-            offer.capabilities = vec![(2, crate::files::parameters(1)), (3, Value::Uint(1))];
+            offer.capabilities = vec![(2, crate::files::parameters(1))];
+            if offered {
+                offer.capabilities.push((3, Value::Uint(1)));
+            }
             wire::write_message(&mut tx, &offer.to_message(), LIMIT)
                 .await
                 .unwrap();
