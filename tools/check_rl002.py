@@ -110,14 +110,19 @@ def verify_followup(history, folder):
 def integration_results(log):
     targets = {"auth", "binding_prototype", "certificates", "cli_reference", "config",
                "fido_cli", "forwarding", "fs", "logging", "roles", "terminal", "trust"}
+    # Cargo writes target headers to stderr. In a merged Docker log the next
+    # header can precede the previous stdout summary, before the next test run.
+    log = re.sub(r"^( +Running tests/\w+\.rs [^\n]*\n)(\n*test result: [^\n]*\n)"
+                 r"(?=\n*running \d+ tests?\n)", r"\2\1", log, flags=re.M)
     parts = re.split(r"^ +Running tests/(\w+)\.rs .*?$", log, flags=re.M)
     names = parts[1::2]
     check(len(names) == len(targets) and set(names) == targets, "Integration target inventory")
     failures = re.findall(r"^error: test failed, to rerun pass `--test (\w+)`$", log, re.M)
     if failures:
         listed = re.findall(r"^ +`--test (\w+)`$", log, re.M)
+        noun = "target" if len(failures) == 1 else "targets"
         check(sorted(failures) == sorted(listed) and set(failures) <= targets and
-              f"error: {len(failures)} targets failed:" in log and "RL002_INTEGRATION_OK" not in log,
+              f"error: {len(failures)} {noun} failed:" in log and "RL002_INTEGRATION_OK" not in log,
               "Incomplete integration failure report")
     else:
         check(log.rstrip().endswith("RL002_INTEGRATION_OK") and "error:" not in log,
@@ -199,6 +204,58 @@ def verify_linux(history, rows):
     print("Verified Debian -22 suites, root audit failure and HELLO evidence")
 
 
+def verify_recheck(result, rows, platforms, cells):
+    folder = ROOT / "target/rl002/recheck23"
+    check(result["version"] == "0.7.33-23", "Unexpected recheck revision")
+    verify_matrix(result, folder, platforms, cells)
+    tests = {"L783.1": "client_locale_allowlist", "L787.1": "client_locale_allowlist",
+             "L813.2": "pty_eof_is_in_band"}
+    for row in rows:
+        if row[0] in tests:
+            check(row[3:8] == ["PASS", "PASS", "-", "-", "SHARED"] and
+                  row[9] == tests[row[0]], f"Client evidence mismatch: {row[0]}")
+    check(set(result["integration"]) == {"debian.log", "clean.log"}, "Integration runs")
+    initial, clean = (result["integration"][n] for n in ("debian.log", "clean.log"))
+    check(len(clean) == 12 and initial.keys() == clean.keys() and
+          {k for k in clean if initial[k] != clean[k]} == {"forwarding"},
+          "Unexpected changes between integration runs")
+    check(initial["forwarding"] == dict(passed=7, failed=1, ignored=1) and
+          clean["forwarding"] == dict(passed=8, failed=0, ignored=1),
+          "Unexpected forwarding results")
+    totals = [sum(v[key] for v in clean.values() if isinstance(v, dict))
+              for key in ("passed", "failed", "ignored")]
+    check(totals == [119, 0, 16] and clean["binding_prototype"] == clean["fido_cli"] == "PASS",
+          "Incomplete clean integration run")
+    check({"rl002.py", "rl002_client.py", "rl002-terminal.rs", "rl002-integration.sh"}
+          <= result["tools_sha256"].keys(), "Missing fixture digest")
+    check({"source.tar", "windows.log", "linux.log", "debian.log", "clean.log",
+           "windows-integration.log"} |
+          {r["log"] for r in result["matrix"]} <= result["sha256"].keys(), "Missing log digest")
+    if "--logs" not in sys.argv:
+        return
+    win = (folder / "windows-integration.log").read_text(encoding="utf-8-sig")
+    targets = re.findall(r"^ +Running tests[\\/](\w+)\.rs ", win, re.M)
+    passed = re.findall(r"^test result: ok\. (\d+) passed; 0 failed; 0 ignored;", win, re.M)
+    check(len(targets) == len(passed) == 6 and
+          dict(zip(targets, map(int, passed))) == result["windows_integration"] and
+          "test explicit_ports_required ... ok" in win, "Windows integration results")
+    for name, targets in result["integration"].items():
+        log = (folder / name).read_text(encoding="utf-8-sig")
+        check(integration_results(log) == targets, name)
+        if name == "clean.log":
+            check("RL002_INTEGRATION_OK" in log and
+                  "test socks_server_dns_and_policy_refusal ... ok" in log, name)
+        else:
+            check("test socks_server_dns_and_policy_refusal ... FAILED" in log and
+                  "error: 1 target failed:" in log, name)
+    for name in ("windows.log", "linux.log"):
+        log = (folder / name).read_text(encoding="utf-8-sig")
+        check("test result: ok. 2 passed; 0 failed; 0 ignored;" in log, name)
+        for test in set(tests.values()):
+            check(f"test client::rl002_terminal::{test} ... ok" in log, name)
+    print("Verified -23 CLI matrix, both integration runs and terminal probes")
+
+
 def main():
     subprocess.run([sys.executable, PROTOCOL / "check_pl006.py"], check=True)
     index = (PROTOCOL / "PL006_INDEX.md").read_text(encoding="utf-8")
@@ -240,6 +297,7 @@ def main():
     verify_matrix(current, ROOT / "target/rl002/bin22", platforms, cells)
     verify_firewall(current, ROOT / "target/rl002/bin22")
     verify_linux(history, rows)
+    verify_recheck(history["recheck_23"], rows, platforms, cells)
     if "--logs" in sys.argv:
         verify_followup(history, ROOT / "target/rl002")
         print("Verified 11 followup logs and 8 reattach and joint_native_cli digests")

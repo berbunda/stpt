@@ -1,6 +1,38 @@
 # RL002 — A2 review
 
-2026-12-22 · Codex · **A2 BLOCKED**. Version 0.7.33-22 fixes L514.2. Of 15 occurrences reviewed, 14 passed in the scopes below. L188.1 remains BLOCKED. All eight CLI cells passed again on -22 with Windows Firewall enabled. Overall, 408 PL006 occurrences, PK003 variants and native checks remain open.
+2026-12-28 · Codex · **A2 BLOCKED**. The [ledger](RL002_PL006.csv) now covers 41 of 446 PL006 occurrences across the recorded revisions. The remaining 405 occurrences, further PK003 variants and native checks are open. This review uses draft-118 and program 0.7.33-23, commit `a4a615f2117c777abe82777d28e8099fe7ecd802`. See `recheck_23` in [results](RL002_RESULTS.json) for the individual runs and SHA-256 digests.
+
+## Debian integration on -23
+
+[Run all 12 integration targets](../tools/rl002-integration.sh) in a disposable Debian 12 container as tester with fresh Cargo directories. The first run (`debian.log`) passed 118 tests with 16 ignored and one failure at `tests/forwarding.rs:205`. The allowed SOCKS request returned 4 instead of 0. The earlier permission errors did not recur.
+
+The resolver in [native.rs](../src/forwarding/native.rs) uses absolute names. With networking disabled, `getent ahosts localhost` succeeded but `getent ahosts localhost.` exited 2. Adding the absolute loopback alias in the container made the latter succeed. With that one change, all 12 targets passed (`clean.log`). The ten standard harnesses reported 119 passed and 16 ignored. The two custom targets were binding_prototype and fido_cli. The SOCKS test covered both allow and deny. No host DNS or program change was needed.
+
+Run from the program repository with the local image and cached registry. Omit `--add-host localhost.:127.0.0.1` to reproduce the first run.
+
+```sh
+git archive --format=tar --output=source.tar a4a615f2117c777abe82777d28e8099fe7ecd802
+docker run --rm --init --network none --pull=never --add-host localhost.:127.0.0.1 \
+  -v "$PWD/source.tar:/source.tar:ro" -v "$PWD/tools/rl002-integration.sh:/run-tests.sh:ro" \
+  -v stpt-registry:/registry:ro -w / stpt-rl002:bookworm sh /run-tests.sh
+```
+
+## Client terminal checks on -23
+
+Append [the fixture](../tools/rl002-terminal.rs) to `src/client.rs` in a disposable copy only. Run `cargo test --locked --offline --bin stpt -- rl002_terminal:: --test-threads=1`. Both tests passed on Windows and Debian. SHARED covers profile-independent Client logic. The loopback PTY probe used the default transport.
+
+- L783.1 and L787.1. In a child with a controlled environment, the interactive, shell and direct command constructors produced decodable CHANNEL_OPEN messages. Only LANG, LC_TIME and the empty LC_EMPTY survived in the environment. The decoder rejects attach-only keys 7–9 on creation. The CLI adds only detach timeout and, for the interactive case, cover. Existing Session attachment remains separate (L786.1).
+- L813.2. The real input sender received two local EOF events interleaved with Ctrl-D and binary data. The peer read through FIN and recovered exactly `04 ff 41` in plain and covered PTY modes with no TERMINAL_EOF. This does not cover non-PTY EOF (L813.1) or native terminal drivers.
+
+## CLI matrix on -23
+
+All eight combinations passed on one host with Windows 11 and Docker Debian. Each of four Client/Server pairs ran Baseline and Enhanced. The [runner](../tools/rl002.py) checked login, commands, files, TCP forwarding, plain and covered reattachment, G4 refusal before prompting and login after a profile mismatch. Each run recorded the version and SHA-256 of both binaries. Build both from the same unmodified archive using `cargo build --locked --offline --bin stpt`, with `CARGO_PROFILE_DEV_DEBUG=0` on Debian 12. The wire version was `0xFF000001`. External ingress and native FUSE were outside this run.
+
+Windows separately passed 38 tests across six targets (auth, cli_reference, config, logging, roles, trust) including mandatory explicit ports. Local logs are in `target/rl002/recheck23`. Run `python tools/check_rl002.py --logs` with the earlier evidence directories also present.
+
+## Earlier evidence on -22
+
+2026-12-22 · Codex · **A2 BLOCKED**. Version 0.7.33-22 fixes L514.2. Of 15 occurrences reviewed, 14 passed in the scopes below. L188.1 remains BLOCKED. All eight CLI cells passed again on -22 with Windows Firewall enabled.
 
 ## Debian 12 and HELLO on -22
 
@@ -8,7 +40,7 @@ See `linux_22` in [results](RL002_RESULTS.json) for hashes and summaries. All 30
 
 As an ordinary user the binary suite passed 435 tests with 18 ignored. Separate runs passed seven of those 18, including RJ005, 61 seconds of idle TCP and the parser campaign. Four ran as root covering RH002 protected storage, process launch and signals across accounts, and RH003 with the CLI and `SUDO_USER=tester` for an ordinary Session account.
 
-The separate integration run failed on 10 targets. The reused Cargo directory /build/tmp contained existing files and produced permission errors. Repeat with a fresh writable directory before attributing individual failures to the product. See `linux_22.integration.targets` for all 12 target results. The [rerun script](../tools/rl002-integration.sh) creates fresh Cargo directories inside a disposable container, copies the local registry and runs the tests as tester. The clean run is still pending.
+The separate integration run failed on 10 targets. The reused Cargo directory /build/tmp contained existing files and produced permission errors. Repeat with a fresh writable directory before attributing individual failures to the product. See `linux_22.integration.targets` for all 12 target results. The [rerun script](../tools/rl002-integration.sh) creates fresh Cargo directories inside a disposable container, copies the local registry and runs the tests as tester. See the -23 rerun above.
 
 Append the [HELLO tests](../tools/rl002-hello.rs) to `src/hello.rs` in a disposable copy only. The command below passed 12 tests. The shared checks are independent of TLS profile.
 
@@ -70,8 +102,8 @@ Repeated the entire pair table below with unpatched working-tree dev builds on W
 
 The [ledger](RL002_PL006.csv) follows the English PL006 index. Each of 304 MUST (M) and 142 MUST NOT (N) entries has a line, left-to-right ordinal, section and Client and Server results for both profiles. A dash excludes a role from the current check. The original clause conditions apply. Shared format rules include emission and receiver validation.
 
-- PASS is scoped to the listed branch and revision. SHARED (17) uses common code across profiles. BOTH (21) uses explicit profile exercises. These cover 38 distinct occurrences.
-- BLOCKED includes 33 partial observations (SAMPLE), 8 source observations (SOURCE), one isolated wire 1 result (V1) and 366 inspection routes (ROUTE). ROUTE names modules and related tests to inspect. Binding assertions to individual conditions remains open. CLI success cannot qualify the remaining branches.
+- PASS is scoped to the listed branch and revision. SHARED (20) uses common code across profiles. BOTH (21) uses explicit profile exercises. These cover 41 distinct occurrences.
+- BLOCKED includes 33 partial observations (SAMPLE), 6 source observations (SOURCE), one isolated wire 1 result (V1) and 365 inspection routes (ROUTE). ROUTE names modules and related tests to inspect. Binding assertions to individual conditions remains open. CLI success cannot qualify the remaining branches.
 
 L232.1 covers rejection of zero lengths with 1-, 2-, 4- and 8-byte prefixes in both directions. On send, `Message::encode` always produces a two-element array. Terminal, Channel and forwarding paths use `Codec::encode` with that encoder or a worker. `Parser::request` rejects empty replies before framing.
 

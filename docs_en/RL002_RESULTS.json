@@ -1285,5 +1285,209 @@
       "hello.log": "dbfe1771b8d4a84d5db6c6525242f9086861025176690fc3fa9f557bed1a1f52",
       "integration.log": "007db2856901f3ac61c16c883b1425ffcd19ed4e731d07b7ca36b724ad517188"
     }
+  },
+  "recheck_23": {
+    "revision": "a4a615f2117c777abe82777d28e8099fe7ecd802",
+    "version": "0.7.33-23",
+    "date": "2026-12-28",
+    "matrix": [
+      {
+        "client": "Windows",
+        "server": "Windows",
+        "profile": "baseline",
+        "cli": "PASS",
+        "log": "Windows-baseline.log"
+      },
+      {
+        "client": "Windows",
+        "server": "Windows",
+        "profile": "enhanced",
+        "cli": "PASS",
+        "log": "Windows-enhanced.log"
+      },
+      {
+        "client": "Windows",
+        "server": "Debian",
+        "profile": "baseline",
+        "cli": "PASS",
+        "log": "Debian-baseline.log"
+      },
+      {
+        "client": "Windows",
+        "server": "Debian",
+        "profile": "enhanced",
+        "cli": "PASS",
+        "log": "Debian-enhanced.log"
+      },
+      {
+        "client": "Debian",
+        "server": "Windows",
+        "profile": "baseline",
+        "cli": "PASS",
+        "log": "Windows-baseline.log"
+      },
+      {
+        "client": "Debian",
+        "server": "Windows",
+        "profile": "enhanced",
+        "cli": "PASS",
+        "log": "Windows-enhanced.log"
+      },
+      {
+        "client": "Debian",
+        "server": "Debian",
+        "profile": "baseline",
+        "cli": "PASS",
+        "log": "Debian-baseline.log"
+      },
+      {
+        "client": "Debian",
+        "server": "Debian",
+        "profile": "enhanced",
+        "cli": "PASS",
+        "log": "Debian-enhanced.log"
+      }
+    ],
+    "windows_integration": {
+      "auth": 5,
+      "cli_reference": 5,
+      "config": 7,
+      "logging": 7,
+      "roles": 7,
+      "trust": 7
+    },
+    "tools_sha256": {
+      "rl002.py": "e81964f35dccbee902e20bb23abda4a518b42f571027e5fad0fec6a1a14ecd1c",
+      "rl002_client.py": "74828b661c265c539b1bf49c8924ef37795d24d1b008fae42bff88b2fe7083c2",
+      "rl002-terminal.rs": "5938378fd70d4c2635d6c2dac0ad6872dc246c7fc0651edde8462b1ff248d0e9",
+      "rl002-integration.sh": "fbee0a9d92f92ed553c1cab35b7ea62766ef77d236af3351fd714c40d78a63d3"
+    },
+    "sha256": {
+      "windows-integration.log": "73ac307cf7b6715c6b9db388aaefa4759b903fe0e69a824e460b782bdc4f7107",
+      "source.tar": "388889e228d2d81a5be3efea355d3fee4d91ffe8a71167c36deedb767c9eea41",
+      "stpt.exe": "f33369e16862b7120b49e5092c6040b8a0b5e8d77583748810c831f6c3d9880a",
+      "stpt": "a2f015e8e8bd773c1b1c828ef5213cc14bcd0ddf6aae3d553771e8430fd13e6a",
+      "windows.log": "526217b5ff509da0739b06aec766b6e74a7be68002e6c23cc19555dbbc1ee68a",
+      "linux.log": "f8671f3ee6b5b5957a836a79ebb7c8779bfdd6e73fdcefb357ab4f355a03b9b2",
+      "build-linux.log": "a1a96f22ad7cd16d4f2bbeb5fe758302e9d6ffa6e222c9447de2f6b6119f00c4",
+      "build-windows.log": "e84601cd9f0df8f68ffcf8a04d9ef0eb95f454981b67c5f568c0c900e5e1ca60",
+      "clean.log": "940dc70b5a110b4e482b1a7aa3c78c54373394ed1d71a992a518933a8eeb07d2",
+      "debian.log": "708d602cdee2977c5a2025d7ada3ce922cd67dfa5e912860cee66731dc6888e2",
+      "Debian-baseline.log": "7357615f96196e5c6f035399d694468ef9643a6bea33ea868b667dd0a1a9aa69",
+      "Debian-enhanced.log": "96153b7c727da3273a52b5f1fb6c147e05a5b26f75f6f3ec0b6ab3861fee5a29",
+      "Windows-baseline.log": "148da9710be5222b03443621c6f80a1407c30224ead22bcea044c928a5338336",
+      "Windows-enhanced.log": "c03cc45191e07c48c9344a081477191d7ecb4d9851ea8c4b621d9c99c595b35a"
+    },
+    "debian_image": "sha256:447d7322aaa8403a2aa47f2d4ee1163132743b04c8749ad766856548024ed85a",
+    "integration": {
+      "debian.log": {
+        "auth": {
+          "passed": 3,
+          "failed": 0,
+          "ignored": 0
+        },
+        "binding_prototype": "PASS",
+        "certificates": {
+          "passed": 0,
+          "failed": 0,
+          "ignored": 2
+        },
+        "cli_reference": {
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0
+        },
+        "config": {
+          "passed": 5,
+          "failed": 0,
+          "ignored": 0
+        },
+        "fido_cli": "PASS",
+        "forwarding": {
+          "passed": 7,
+          "failed": 1,
+          "ignored": 1
+        },
+        "fs": {
+          "passed": 75,
+          "failed": 0,
+          "ignored": 4
+        },
+        "logging": {
+          "passed": 5,
+          "failed": 0,
+          "ignored": 0
+        },
+        "roles": {
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0
+        },
+        "terminal": {
+          "passed": 11,
+          "failed": 0,
+          "ignored": 9
+        },
+        "trust": {
+          "passed": 6,
+          "failed": 0,
+          "ignored": 0
+        }
+      },
+      "clean.log": {
+        "auth": {
+          "passed": 3,
+          "failed": 0,
+          "ignored": 0
+        },
+        "binding_prototype": "PASS",
+        "certificates": {
+          "passed": 0,
+          "failed": 0,
+          "ignored": 2
+        },
+        "cli_reference": {
+          "passed": 2,
+          "failed": 0,
+          "ignored": 0
+        },
+        "config": {
+          "passed": 5,
+          "failed": 0,
+          "ignored": 0
+        },
+        "fido_cli": "PASS",
+        "forwarding": {
+          "passed": 8,
+          "failed": 0,
+          "ignored": 1
+        },
+        "fs": {
+          "passed": 75,
+          "failed": 0,
+          "ignored": 4
+        },
+        "logging": {
+          "passed": 5,
+          "failed": 0,
+          "ignored": 0
+        },
+        "roles": {
+          "passed": 4,
+          "failed": 0,
+          "ignored": 0
+        },
+        "terminal": {
+          "passed": 11,
+          "failed": 0,
+          "ignored": 9
+        },
+        "trust": {
+          "passed": 6,
+          "failed": 0,
+          "ignored": 0
+        }
+      }
+    }
   }
 }

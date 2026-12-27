@@ -108,13 +108,13 @@ L725.1,N,14.3,BLOCKED,BLOCKED,-,-,ROUTE,channel_open terminal,channel_must_start
 L726.1,N,14.3,-,-,BLOCKED,BLOCKED,ROUTE,channel_open terminal,channel_must_start_with_channel_open
 L773.1,N,14.6,BLOCKED,BLOCKED,BLOCKED,BLOCKED,SAMPLE,terminal::Open::from_message,invalid_parameters_reject_the_channel
 L773.2,N,14.6,BLOCKED,BLOCKED,BLOCKED,BLOCKED,SAMPLE,terminal::Open::from_message,invalid_parameters_reject_the_channel
-L783.1,N,14.6,BLOCKED,BLOCKED,-,-,SOURCE,client::locale,environment_rules
+L783.1,N,14.6,PASS,PASS,-,-,SHARED,client::locale client::interactive client::exec,client_locale_allowlist
 L786.1,N,14.6,BLOCKED,BLOCKED,-,-,ROUTE,terminal,invalid_parameters_reject_the_channel
-L787.1,N,14.6,BLOCKED,BLOCKED,-,-,ROUTE,terminal,invalid_parameters_reject_the_channel
+L787.1,N,14.6,PASS,PASS,-,-,SHARED,client::interactive client::exec terminal::Open::from_message,client_locale_allowlist
 L811.1,N,14.7,BLOCKED,BLOCKED,BLOCKED,BLOCKED,SAMPLE,attachment::input client::receive_output_to,terminal_data_in_both_directions_at_frame_boundaries text_and_maximal_subparts terminal_output_filters_replay_and_live_by_destination
 L812.1,M,14.7,BLOCKED,BLOCKED,BLOCKED,BLOCKED,ROUTE,terminal attachment,terminal_data_in_both_directions_at_frame_boundaries
 L813.1,N,14.7,BLOCKED,BLOCKED,-,-,ROUTE,terminal attachment,terminal_data_in_both_directions_at_frame_boundaries
-L813.2,N,14.7,BLOCKED,BLOCKED,-,-,SOURCE,client::send_input client::covered_input,command_on_pty
+L813.2,N,14.7,PASS,PASS,-,-,SHARED,client::send_input client::covered_input,pty_eof_is_in_band
 L818.1,N,14.7,BLOCKED,BLOCKED,BLOCKED,BLOCKED,ROUTE,terminal attachment,terminal_data_in_both_directions_at_frame_boundaries
 L876.1,M,14.9,-,-,BLOCKED,BLOCKED,ROUTE,terminal session,terminal_signal_ids_and_types
 L876.2,N,14.9,-,-,BLOCKED,BLOCKED,ROUTE,terminal session,terminal_signal_ids_and_types

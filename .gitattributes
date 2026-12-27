@@ -10,4 +10,5 @@ tools/rl002.py -text whitespace=cr-at-eol
 tools/rl002_client.py -text whitespace=cr-at-eol
 tools/rl002_outage.py -text whitespace=cr-at-eol
 tools/rl002-firewall.ps1 text eol=lf
+tools/rl002-terminal.rs text eol=lf
 tools/rl003_loss.py text eol=lf
