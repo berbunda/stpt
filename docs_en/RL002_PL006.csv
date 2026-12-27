@@ -293,14 +293,14 @@ L1566.1,N,17.7,BLOCKED,BLOCKED,BLOCKED,BLOCKED,ROUTE,reverse,server_deadlines_co
 L1570.1,N,17.7,BLOCKED,BLOCKED,BLOCKED,BLOCKED,ROUTE,reverse,rl002_reverse_limit
 L1574.1,M,17.8,BLOCKED,BLOCKED,-,-,SOURCE,client::login_to_offer,channel_open_client_access_requires_selected_profiles
 L1574.2,M,17.8,-,-,BLOCKED,BLOCKED,SAMPLE,hello::mount,mount_selection_requires_both_offered_profiles
-L1580.1,M,17.8,-,-,BLOCKED,BLOCKED,ROUTE,fuse_mount reverse,fuse_mount_revokes
-L1580.2,M,17.8,-,-,BLOCKED,BLOCKED,ROUTE,fuse_mount reverse,fuse_mount_revokes
-L1608.1,M,17.10,BLOCKED,BLOCKED,-,-,ROUTE,fuse_mount reverse,fuse_mount_revokes
-L1608.2,M,17.10,-,-,BLOCKED,BLOCKED,ROUTE,fuse_mount reverse,fuse_mount_revokes
+L1580.1,M,17.8,-,-,PASS,PASS,BOTH,fuse_mount::Target::spawn fuse_mount::helper,fuse_mount_revokes_an_open_descriptor_and_preserves_session_isolation
+L1580.2,M,17.8,-,-,BLOCKED,BLOCKED,SAMPLE,fuse_mount::available fuse_mount::helper,fuse_mount_revokes_an_open_descriptor_and_preserves_session_isolation
+L1608.1,M,17.10,PASS,PASS,-,-,BOTH,consent::line_or_cancel reverse::client,fuse_mount_revokes_an_open_descriptor_and_preserves_session_isolation
+L1608.2,M,17.10,-,-,BLOCKED,BLOCKED,SAMPLE,fuse_mount::Worker::stop reverse,fuse_mount_revokes_an_open_descriptor_and_preserves_session_isolation
 L1610.1,M,17.10,BLOCKED,BLOCKED,BLOCKED,BLOCKED,ROUTE,fuse_mount reverse,fuse_mount_revokes
 L1610.2,N,17.10,BLOCKED,BLOCKED,BLOCKED,BLOCKED,ROUTE,fuse_mount reverse,fuse_mount_revokes
-L1610.3,N,17.10,-,-,BLOCKED,BLOCKED,ROUTE,fuse_mount reverse,fuse_mount_revokes
-L1610.4,M,17.10,-,-,BLOCKED,BLOCKED,ROUTE,fuse_mount reverse,fuse_mount_revokes
+L1610.3,N,17.10,-,-,PASS,PASS,BOTH,fuse_mount::Worker::stop fuse_mount::View::read,fuse_mount_revokes_an_open_descriptor_and_preserves_session_isolation
+L1610.4,M,17.10,-,-,BLOCKED,BLOCKED,SAMPLE,fuse_mount::Worker::stop,fuse_mount_revokes_an_open_descriptor_and_preserves_session_isolation
 L1619.1,N,18.1,BLOCKED,BLOCKED,BLOCKED,BLOCKED,ROUTE,forwarding/runtime,cancellation_and_connection_loss_release_server_slots
 L1621.1,N,18.1,BLOCKED,BLOCKED,-,-,ROUTE,forwarding,policy_denies_by_default_and_normalizes_candidates
 L1636.1,M,18.2,BLOCKED,BLOCKED,-,-,SAMPLE,forwarding::Selection::parse forwarding::check,negotiation_does_not_widen_authority

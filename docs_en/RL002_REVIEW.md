@@ -1,6 +1,19 @@
 # RL002 — A2 review
 
-2026-12-28 · Codex · **A2 BLOCKED**. The [ledger](RL002_PL006.csv) now covers 41 of 446 PL006 occurrences across the recorded revisions. The remaining 405 occurrences, further PK003 variants and native checks are open. This review uses draft-118 and program 0.7.33-23, commit `a4a615f2117c777abe82777d28e8099fe7ecd802`. See `recheck_23` in [results](RL002_RESULTS.json) for the individual runs and SHA-256 digests.
+2026-12-28 · Codex · **A2 BLOCKED**. The [ledger](RL002_PL006.csv) now covers 44 of 446 PL006 occurrences across the recorded revisions. The remaining 402 occurrences, further PK003 variants and native checks are open. This review uses draft-118 and program 0.7.33-23, source commit `a4a615f2117c777abe82777d28e8099fe7ecd802`. See `recheck_23` and `native_g4_23` in [results](RL002_RESULTS.json) for the individual runs and SHA-256 digests.
+
+## Native G4 on -23
+
+2026-12-28 · Debian 13.8 amd64 VM with systemd and /dev/fuse. Both [terminal tests](../tests/terminal.rs) passed on Baseline and Enhanced. The [results](RL002_RESULTS.json) under `native_g4_23` record commit `b6e5505`, the profile runs and hashes. Both builds produced the same STPT executable as the -23 Debian CLI matrix. Only the Enhanced test harness used the [G4 patch](../tools/rl002-g4.patch).
+
+Each profile exercised 11 mount lifecycle paths. In the local, detach and Session termination cases a neighboring mount continued to read new data. Separately, losing the broker or authorization service removed both mounts, their controls, kernel connections and all 14 tracked processes per case. A replacement Server authenticated on the same loopback port. After both runs we checked that the two temporary Accounts, staging directories and the 12 logged mount paths and their controls were absent.
+
+- **L1580.1 · Server · BOTH.** [Target::spawn and helper](../src/fuse_mount.rs) create fresh root-owned directories in a checked /tmp, reject existing names and recheck ownership, type and permissions. The worker enters the pinned private mount namespace. The test checked different paths and namespaces for neighboring Sessions and denied reads from outside the target.
+- **L1608.1 · Client · BOTH.** The [consent UI](../src/consent.rs) keeps the revocation prompt live. The [Client](../src/reverse.rs) observes its closure while waiting for START and during service. Enter revoked both an idle mount and one with a read pending.
+- **L1610.3 · Server · BOTH.** Direct I/O, zero entry and attribute lifetimes and rejection of mapped reads prevent serving cached content. Neither shared nor private mappings could populate pages. After revocation, attempts to read through a previously used descriptor and by relative name in the busy directory failed.
+- **SAMPLE.** L1580.2 still needs negative installation cases for missing isolation or protection. L1608.2 needs independent teardown observations for all triggers. L1610.4 needs a deliberately delayed native unmount and a read before removal. These three remain BLOCKED.
+
+Repeat the -21 native procedure below with -23 sources, `CARGO_PROFILE_DEV_DEBUG=0` and an isolated Cargo target directory. Keep the executable and temporary directory at the compiled paths. Store the merged run log and binaries under `target/rl002/g4-23` for `python tools/check_rl002.py --logs`.
 
 ## Debian integration on -23
 
@@ -102,8 +115,8 @@ Repeated the entire pair table below with unpatched working-tree dev builds on W
 
 The [ledger](RL002_PL006.csv) follows the English PL006 index. Each of 304 MUST (M) and 142 MUST NOT (N) entries has a line, left-to-right ordinal, section and Client and Server results for both profiles. A dash excludes a role from the current check. The original clause conditions apply. Shared format rules include emission and receiver validation.
 
-- PASS is scoped to the listed branch and revision. SHARED (20) uses common code across profiles. BOTH (21) uses explicit profile exercises. These cover 41 distinct occurrences.
-- BLOCKED includes 33 partial observations (SAMPLE), 6 source observations (SOURCE), one isolated wire 1 result (V1) and 365 inspection routes (ROUTE). ROUTE names modules and related tests to inspect. Binding assertions to individual conditions remains open. CLI success cannot qualify the remaining branches.
+- PASS is scoped to the listed branch and revision. SHARED (20) uses common code across profiles. BOTH (24) uses explicit profile exercises. These cover 44 distinct occurrences.
+- BLOCKED includes 36 partial observations (SAMPLE), 6 source observations (SOURCE), one isolated wire 1 result (V1) and 359 inspection routes (ROUTE). ROUTE names modules and related tests to inspect. Binding assertions to individual conditions remains open. CLI success cannot qualify the remaining branches.
 
 L232.1 covers rejection of zero lengths with 1-, 2-, 4- and 8-byte prefixes in both directions. On send, `Message::encode` always produces a two-element array. Terminal, Channel and forwarding paths use `Codec::encode` with that encoder or a worker. `Parser::request` rejects empty replies before framing.
 
@@ -261,7 +274,7 @@ cargo test --locked --offline --bin stpt -- pl005 pl006 pl009 rl007 key_rights_a
 
 - G1 — both roles refused `ech=true` as an unknown field. Server ECH unavailable.
 - G2, G3 — Windows ConPTY and native file transfer succeeded in both profiles.
-- G4 — mount refused without capability 3 in all eight runs on each revision. No pending consent connection in 200 ms. Native Debian FUSE passed on -21 in both profiles above.
+- G4 — mount refused without capability 3 in all eight runs on each revision. No pending consent connection in 200 ms. Native Debian FUSE passed on -21 and -23 in both profiles above.
 - G5 — no atomic echo evidence on either backend. Input recording stays suppressed. See [recording](../src/audit/recording.rs) and H02.
 - G6 — retired. [FIDO CLI](../tests/fido_cli.rs) and legacy key rejection passed.
 - G7 — explicit trust, issuer binding and revocation exercised in [certificate tests](../tests/certificates.rs) with OpenSSL 4.1.1 on Windows and 3.5.10 on Debian.

@@ -1489,5 +1489,80 @@
         }
       }
     }
+  },
+  "native_g4_23": {
+    "revision": "b6e5505e016aa1a458cb0dc06435d56801517bca",
+    "version": "0.7.33-23",
+    "date": "2026-12-28",
+    "platform": "Debian 13.8 amd64 VM",
+    "profiles": {
+      "baseline": {
+        "lifecycle": [
+          "account",
+          "denied",
+          "abandoned",
+          "local",
+          "detach",
+          "takeover",
+          "session",
+          "connection",
+          "helper",
+          "pending",
+          "server"
+        ],
+        "neighbors": [
+          "local",
+          "detach",
+          "session"
+        ],
+        "processes": {
+          "broker": 14,
+          "authorization": 14
+        }
+      },
+      "enhanced": {
+        "lifecycle": [
+          "account",
+          "denied",
+          "abandoned",
+          "local",
+          "detach",
+          "takeover",
+          "session",
+          "connection",
+          "helper",
+          "pending",
+          "server"
+        ],
+        "neighbors": [
+          "local",
+          "detach",
+          "session"
+        ],
+        "processes": {
+          "broker": 14,
+          "authorization": 14
+        }
+      }
+    },
+    "occurrences": {
+      "L1580.1": "BOTH",
+      "L1580.2": "SAMPLE",
+      "L1608.1": "BOTH",
+      "L1608.2": "SAMPLE",
+      "L1610.3": "BOTH",
+      "L1610.4": "SAMPLE"
+    },
+    "patch_sha256": "65539db201b90854ea4e9e158c4710e2534503d0adaf0ae092469bd65b66144d",
+    "sha256": {
+      "source.tar": "20b45ad317a6d1a555b9bb13c047dbaaa2df9d00bf2d9781b3982e80d0ad1f17",
+      "stpt-baseline": "a2f015e8e8bd773c1b1c828ef5213cc14bcd0ddf6aae3d553771e8430fd13e6a",
+      "stpt-enhanced": "a2f015e8e8bd773c1b1c828ef5213cc14bcd0ddf6aae3d553771e8430fd13e6a",
+      "baseline": "905a956237bdaff5b55728be0751eb7f755882210dcb6bdf37d567058fc9e654",
+      "enhanced": "567a298ffb5bf74784143027393d52b134ed41ba2a0dd83106ac015a1c06ad1b",
+      "payload.tar.gz": "7564ba2b7bdb2c54ceefaa948470eb130d3f5d968a364477141e7b210db59579",
+      "native.log": "129b758875fb0f21b61e328e7916af0e9f85217b31d526baf452d44d9a0b5cae",
+      "build.log": "ebd4e667f5ad75ae89acbf1af1997066317c7c68449b1a21d9cabb74207cbf17"
+    }
   }
 }

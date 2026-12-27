@@ -256,6 +256,62 @@ def verify_recheck(result, rows, platforms, cells):
     print("Verified -23 CLI matrix, both integration runs and terminal probes")
 
 
+def native_mount_results(log):
+    """Parse both native runs, including cleanup and the controls for isolation."""
+    profiles = re.split(r"^(baseline|enhanced)$", log, flags=re.M)
+    check(profiles[1::2] == ["baseline", "enhanced"], "G4 profile order")
+    for name in ("input.tar.gz", "debug/stpt", "baseline", "enhanced"):
+        check(f"{name}: OK" in profiles[0], f"G4 checksum: {name}")
+    check("stpt 0.7.33-23" in profiles[0] and log.rstrip().endswith("RL002_VM_CLEAN"),
+          "G4 version or VM cleanup")
+    results = {}
+    for profile, section in zip(profiles[1::2], profiles[2::2]):
+        events = re.findall(r"native FUSE lifecycle: (\w+)", section)
+        check(events == "account denied abandoned local detach takeover session connection "
+              "helper pending server".split(), f"G4 lifecycle: {profile}")
+        check(section.count("test result: ok. 2 passed; 0 failed; 0 ignored;") == 1
+              and "fuse_mount_revokes_an_open_descriptor_and_preserves_session_isolation" in section
+              and "service_loss_releases_two_live_fuse_mounts" in section, profile)
+        neighbors = re.findall(r"^(\w+): target (\S+) removed; neighbor PID \d+ "
+                               r"read fresh data through (\S+)$", section, re.M)
+        check([n for n, _, _ in neighbors] == ["local", "detach", "session"] and
+              all(target != other for _, target, other in neighbors), f"G4 isolation: {profile}")
+        losses = re.findall(r"(broker|authorization): both mounts, controls and kernel "
+                            r"connections removed, (\d+) tracked PIDs gone, replacement "
+                            r"authenticated on 127\.0\.0\.1:\d+", section)
+        check([role for role, _ in losses] == ["broker", "authorization"], profile)
+        results[profile] = dict(lifecycle=events, neighbors=[n for n, _, _ in neighbors],
+                                processes={role: int(count) for role, count in losses})
+    return results
+
+
+def verify_native_mounts(history, rows):
+    result = history["native_g4_23"]
+    check(result["version"] == history["recheck_23"]["version"], "G4 revision mismatch")
+    check(result["sha256"]["stpt-baseline"] == result["sha256"]["stpt-enhanced"] ==
+          history["recheck_23"]["sha256"]["stpt"], "Native G4 binary mismatch")
+    expected = {"L1580.1": "BOTH", "L1580.2": "SAMPLE", "L1608.1": "BOTH",
+                "L1608.2": "SAMPLE", "L1610.3": "BOTH", "L1610.4": "SAMPLE"}
+    check({r[0]: r[7] for r in rows if r[0] in expected} == result["occurrences"] == expected,
+          "G4 scope mismatch")
+    check(set(result["profiles"]) == {"baseline", "enhanced"} and
+          all(p["processes"] == {"broker": 14, "authorization": 14}
+              for p in result["profiles"].values()), "G4 service loss evidence")
+    check({"source.tar", "baseline", "enhanced", "native.log", "payload.tar.gz"}
+          <= result["sha256"].keys(), "G4 input digests")
+    if "--logs" not in sys.argv:
+        return
+    folder = ROOT / "target/rl002/g4-23"
+    for name, digest in result["sha256"].items():
+        with (folder / name).open("rb") as stream:
+            check(hashlib.file_digest(stream, "sha256").hexdigest() == digest, name)
+    check(hashlib.sha256((ROOT / "tools/rl002-g4.patch").read_bytes()).hexdigest() ==
+          result["patch_sha256"], "G4 fixture")
+    log = (folder / "native.log").read_text(encoding="utf-8-sig")
+    check(native_mount_results(log) == result["profiles"], "Native G4 results mismatch")
+    print("Verified native Debian G4 lifecycle and service loss on -23 in both profiles")
+
+
 def main():
     subprocess.run([sys.executable, PROTOCOL / "check_pl006.py"], check=True)
     index = (PROTOCOL / "PL006_INDEX.md").read_text(encoding="utf-8")
@@ -298,6 +354,7 @@ def main():
     verify_firewall(current, ROOT / "target/rl002/bin22")
     verify_linux(history, rows)
     verify_recheck(history["recheck_23"], rows, platforms, cells)
+    verify_native_mounts(history, rows)
     if "--logs" in sys.argv:
         verify_followup(history, ROOT / "target/rl002")
         print("Verified 11 followup logs and 8 reattach and joint_native_cli digests")
