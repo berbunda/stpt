@@ -1,0 +1,84 @@
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -3034,7 +3034,18 @@
+         version_login(&[F], None, true).await;
+     }
+ 
++    #[tokio::test]
++    async fn rl002_mount_offer() {
++        for consent in [false, true] {
++            mount_login(consent, &[crate::hello::WIRE_VERSION], Some(crate::hello::WIRE_VERSION), false).await;
++        }
++    }
++
+     async fn version_login(enabled: &'static [u64], selection: Option<u64>, invalid: bool) {
++        mount_login(false, enabled, selection, invalid).await;
++    }
++
++    async fn mount_login(consent: bool, enabled: &'static [u64], selection: Option<u64>, invalid: bool) {
+         let key = ServerKey::generate();
+         let endpoint = quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap();
+         let addr = endpoint.local_addr().unwrap();
+@@ -3053,6 +3064,11 @@
+                     .unwrap()
+             };
+             let offer = ClientHello::from_message(&read(&mut recv).await).unwrap();
++            let has = |id| offer.capabilities.iter().any(|(k, _)| *k == id);
++            assert_eq!(has(2), consent);
++            assert_eq!(has(3), consent && cfg!(target_os = "linux"));
++            assert_eq!(crate::hello::mount(&offer.capabilities), has(3));
++            eprintln!("offer consent={consent} access={} mount={}", has(2), has(3));
+             let (&grease, actual) = offer.versions.split_last().unwrap();
+             assert_eq!(actual, enabled);
+             assert!(crate::hello::select_version(&[grease], &[grease]).is_none());
+@@ -3114,7 +3130,7 @@
+                     &LoginKey::Software(user),
+                     never_asked,
+                     (false, false, false, false),
+-                    None,
++                    consent.then(|| crate::consent::Pair::new(0).unwrap()),
+                 ),
+             )
+             .await;
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -2041,6 +2041,39 @@
+     }
+ 
+     #[tokio::test]
++    async fn rl002_mount_selection() {
++        use Value::{Null, Text, Uint};
++        let backend = std::env::var("RL002_BACKEND").unwrap().parse::<bool>().unwrap();
++        #[cfg(target_os = "linux")]
++        assert_eq!(crate::fuse_mount::available(), backend);
++        #[cfg(not(target_os = "linux"))]
++        assert!(!backend);
++        for (limit, access) in [(None, false), (Some(0), false), (Some(1), true),
++                                (Some(65535), true), (Some(65536), false)] {
++            for (value, valid) in [(None, false), (Some(Null), false), (Some(Text("1".into())), false),
++                                   (Some(Uint(0)), false), (Some(Uint(2)), false), (Some(Uint(1)), true)] {
++                let mut offer = ClientHello::ours();
++                if let Some(n) = limit {
++                    offer.capabilities.push((2, crate::files::parameters(n)));
++                }
++                if let Some(v) = value {
++                    offer.capabilities.push((3, v));
++                }
++                let peer = Peer::start(Deadlines::default()).await;
++                let (mut send, mut recv) = peer.connection.open_bi().await.unwrap();
++                send.write_all(&hello_frame(&offer)).await.unwrap();
++                let reply = wire::read_message(&mut recv, DEFAULT_MESSAGE_LIMIT).await.unwrap().unwrap();
++                let answer = ServerHello::from_message(&reply).unwrap();
++                answer.check(&offer).unwrap();
++                let has = |id| answer.capabilities.iter().any(|(k, _)| *k == id);
++                assert_eq!(has(2), access);
++                assert_eq!(has(3), access && valid && backend);
++            }
++        }
++        eprintln!("selection backend={backend} cases=30");
++    }
++
++    #[tokio::test]
+     async fn client_hello_fields_and_negotiation() {
+         use Value::{Array, Map, Null, Text, Uint};
+         let version = Array(vec![Uint(WIRE_VERSION)]);

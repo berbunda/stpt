@@ -1,0 +1,64 @@
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -3046,7 +3046,7 @@
+     }
+ 
+     async fn mount_login(consent: bool, enabled: &'static [u64], selection: Option<u64>, invalid: bool) {
+-        let key = ServerKey::generate();
++        let key = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm());
+         let endpoint = quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap();
+         let addr = endpoint.local_addr().unwrap();
+         let user = UserKey::generate();
+@@ -3118,7 +3118,7 @@
+             require_ml_dsa_65: false,
+             user_certificate: None,
+             server_ca: None,
+-            transport_profile: Default::default(),
++            transport_profile: crate::tls::TransportProfile::Enhanced,
+         };
+         let result = crate::hello::TEST_VERSIONS
+             .scope(
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -1196,7 +1196,7 @@
+         ) -> Self {
+             use std::sync::atomic::{AtomicUsize, Ordering};
+             static SERVERS: AtomicUsize = AtomicUsize::new(0);
+-            let key = ServerKey::generate();
++            let key = ServerKey::generate_for(crate::tls::TransportProfile::Enhanced.algorithm());
+             let server = quic::listen("127.0.0.1:0".parse().unwrap(), &key).unwrap();
+             let addr = server.local_addr().unwrap();
+             let user = Arc::new(UserKey::generate());
+@@ -1238,10 +1238,10 @@
+             account: &str,
+         ) -> Self {
+             let endpoint = quic::client(addr).unwrap();
+-            let check = ServerKeyCheck::new(Expected {
++            let check = ServerKeyCheck::for_profile(Expected {
+                 stored: Some(server_key.clone()),
+                 fingerprint: None,
+-            });
++            },crate::tls::TransportProfile::Enhanced);
+             let connection = quic::connect(&endpoint, addr, "localhost", check)
+                 .await
+                 .unwrap();
+--- a/src/quic.rs
++++ b/src/quic.rs
+@@ -92,7 +92,7 @@
+ 
+ #[cfg(test)]
+ pub fn listen(addr: SocketAddr, key: &ServerKey) -> Result<Endpoint, Error> {
+-    listen_profile(addr, key, TransportProfile::Baseline)
++    listen_profile(addr, key, TransportProfile::Enhanced)
+ }
+ 
+ /// Server Endpoint on `addr`; `[::]` also accepts IPv4 (dual-stack). Needs the runtime.
+@@ -182,7 +182,7 @@
+         addr,
+         server_name,
+         check,
+-        TransportProfile::Baseline,
++        TransportProfile::Enhanced,
+     )
+     .await
+ }

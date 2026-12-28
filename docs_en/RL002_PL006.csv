@@ -291,8 +291,8 @@ L1564.2,M,17.7,BLOCKED,BLOCKED,-,-,ROUTE,reverse,caller_and_binding_loss_cancel_
 L1564.3,M,17.7,BLOCKED,BLOCKED,BLOCKED,BLOCKED,ROUTE,reverse,caller_and_binding_loss_cancel_before_start_and_lost_result_is_unknown
 L1566.1,N,17.7,BLOCKED,BLOCKED,BLOCKED,BLOCKED,ROUTE,reverse,server_deadlines_cover_pending_and_consent_and_reject_duplicate_approval
 L1570.1,N,17.7,BLOCKED,BLOCKED,BLOCKED,BLOCKED,ROUTE,reverse,rl002_reverse_limit
-L1574.1,M,17.8,BLOCKED,BLOCKED,-,-,SOURCE,client::login_to_offer,channel_open_client_access_requires_selected_profiles
-L1574.2,M,17.8,-,-,BLOCKED,BLOCKED,SAMPLE,hello::mount,mount_selection_requires_both_offered_profiles
+L1574.1,M,17.8,PASS,PASS,-,-,BOTH,client::login_to_offer,rl002_mount_offer
+L1574.2,M,17.8,-,-,PASS,PASS,BOTH,server::negotiate hello::mount fuse_mount::available,rl002_mount_selection
 L1580.1,M,17.8,-,-,PASS,PASS,BOTH,fuse_mount::Target::spawn fuse_mount::helper,fuse_mount_revokes_an_open_descriptor_and_preserves_session_isolation
 L1580.2,M,17.8,-,-,BLOCKED,BLOCKED,SAMPLE,fuse_mount::available fuse_mount::helper,fuse_mount_revokes_an_open_descriptor_and_preserves_session_isolation
 L1608.1,M,17.10,PASS,PASS,-,-,BOTH,consent::line_or_cancel reverse::client,fuse_mount_revokes_an_open_descriptor_and_preserves_session_isolation
