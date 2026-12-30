@@ -351,12 +351,16 @@ async fn connection(incoming: Incoming, shared: Arc<Shared>, slot: crate::preaut
         ..Default::default()
     };
     let remote = incoming.remote_address();
-    let connection = match quic::accept(incoming).await {
-        Ok(connection) => connection,
-        Err(error) => {
+    let handshake_deadline = slot.deadline(crate::preauth::HANDSHAKE_IDLE);
+    let connection = match timeout_at(handshake_deadline, quic::accept(incoming)).await {
+        Ok(Ok(connection)) => connection,
+        result => {
             let timeout = matches!(
-                error,
-                quic::Error::Connection(quinn::ConnectionError::TimedOut)
+                result,
+                Err(_)
+                    | Ok(Err(quic::Error::Connection(
+                        quinn::ConnectionError::TimedOut
+                    )))
             );
             audit.event(
                 0,
@@ -429,12 +433,32 @@ impl From<StreamError> for End {
     }
 }
 
+fn stage_deadline(
+    connection: &Connection,
+    slot: &mut Option<crate::preauth::Permit>,
+    stage: crate::preauth::Stage,
+    maximum_idle: Duration,
+) -> Result<Instant, End> {
+    if let Some(slot) = slot {
+        if !slot.advance(stage) {
+            return Err(Failure::new(Code::LimitExceeded, "pre-authentication stage limit").into());
+        }
+        return Ok(slot.deadline(maximum_idle));
+    }
+    if let Some(absolute) = crate::transport_process::preauth_stage(connection, stage) {
+        return Ok((Instant::now() + maximum_idle).min(absolute));
+    }
+    // In-process test peers enter through `established` without a public permit.
+    Ok(Instant::now() + maximum_idle)
+}
+
 async fn negotiate(
     connection: &Connection,
     shared: &Shared,
+    deadline: Instant,
 ) -> Result<(quinn::SendStream, quinn::RecvStream, ServerHello, u64), End> {
     let deadlines = shared.deadlines;
-    let (mut send, recv, message) = timeout(deadlines.hello, async {
+    let (mut send, recv, message) = timeout_at(deadline, async {
         let (send, mut recv) = connection.accept_bi().await.map_err(StreamError::Lost)?;
         // §8.1: control messages go before Channel data.
         let _ = send.set_priority(control::CONTROL_PRIORITY);
@@ -481,7 +505,12 @@ async fn negotiate(
         answer
     };
     let peer_limit = hello.limits.max_message;
-    wire::write_message(&mut send, &answer.to_message(), peer_limit).await?;
+    timeout_at(
+        deadline,
+        wire::write_message(&mut send, &answer.to_message(), peer_limit),
+    )
+    .await
+    .map_err(|_| Failure::new(Code::Timeout, "CLIENT_HELLO response deadline"))??;
     Ok((send, recv, answer, peer_limit))
 }
 
@@ -490,12 +519,19 @@ async fn serve_connection(
     connection: &Connection,
     shared: &Arc<Shared>,
     audit: &mut crate::audit::Context,
-    slot: Option<crate::preauth::Permit>,
+    mut slot: Option<crate::preauth::Permit>,
 ) -> Result<Infallible, End> {
     let deadlines = shared.deadlines;
     let hello_operation = crate::audit::reference();
-    let (mut send, mut recv, answer, peer_limit) =
-        negotiate(connection, shared).await.inspect_err(|end| {
+    let hello_deadline = stage_deadline(
+        connection,
+        &mut slot,
+        crate::preauth::Stage::Hello,
+        deadlines.hello,
+    )?;
+    let (mut send, mut recv, answer, peer_limit) = negotiate(connection, shared, hello_deadline)
+        .await
+        .inspect_err(|end| {
             let code = match end {
                 End::Close(f) => f.code,
                 End::Lost(quinn::ConnectionError::TimedOut) => Code::Timeout,
@@ -512,7 +548,6 @@ async fn serve_connection(
                 code as u64,
             );
         })?;
-    let established = Instant::now();
     audit.event(hello_operation, "connection", "established", 0);
     tracing::info!(remote = %crate::transport_process::remote(connection),version = format_args!("{:#x}",answer.version),"Connection established");
     let control = Control {
@@ -521,25 +556,34 @@ async fn serve_connection(
         recv: &mut recv,
         peer_limit,
     };
-    let (key, account, rights) = authenticate(
-        control,
-        shared,
-        &answer.auth_methods,
-        established + deadlines.auth,
-        audit,
-    )
-    .await?;
+    let auth_deadline = stage_deadline(
+        connection,
+        &mut slot,
+        crate::preauth::Stage::Authentication,
+        deadlines.auth.min(crate::preauth::AUTH_IDLE),
+    )?;
+    let (key, account, rights) =
+        authenticate(control, shared, &answer.auth_methods, auth_deadline, audit).await?;
     #[cfg(any(target_os = "linux", windows))]
-    let worker = crate::connection_worker::Worker::start()
+    let worker = timeout_at(auth_deadline, crate::connection_worker::Worker::start())
         .await
+        .map_err(|_| authentication_timeout())?
         .inspect_err(|e| tracing::warn!(reason=%e,"Connection worker admission failed"))?;
     #[cfg(any(target_os = "linux", windows))]
     let parser = worker.bind(connection.clone());
+    let client_files = timeout_at(
+        auth_deadline,
+        rights.permits(connection, Right::ClientFiles, &account),
+    )
+    .await
+    .map_err(|_| authentication_timeout())??;
+    timeout_at(
+        auth_deadline,
+        wire::write_message(&mut send, &auth::result_message(true), peer_limit),
+    )
+    .await
+    .map_err(|_| authentication_timeout())??;
     rights.monitor(connection.clone());
-    let client_files = rights
-        .permits(connection, Right::ClientFiles, &account)
-        .await?;
-    wire::write_message(&mut send, &auth::result_message(true), peer_limit).await?;
     tracing::info!(
         remote = %crate::transport_process::remote(connection),
         account = ?account,
@@ -715,6 +759,10 @@ struct Control<'a> {
     peer_limit: u64,
 }
 
+fn authentication_timeout() -> Failure {
+    Failure::new(Code::Timeout, "pre-authentication deadline")
+}
+
 /// User authentication (§12) until `deadline`: AUTH_REQUEST after AUTH_REQUEST, each
 /// decided by the Authorizer; failures are answered after the failure delay, and the
 /// last allowed failure closes the Connection with AUTH_FAILED.
@@ -734,13 +782,7 @@ async fn authenticate(
             .await
             .map_err(|_| {
                 audit.event(0, "authentication", "timeout", Code::Timeout as u64);
-                Failure::new(
-                    Code::Timeout,
-                    format!(
-                        "not authenticated within {} s",
-                        deadlines.auth.as_secs_f32()
-                    ),
-                )
+                authentication_timeout()
             })??;
         let received = Instant::now();
         let request = AuthRequest::from_message(&message)?;
@@ -751,12 +793,28 @@ async fn authenticate(
             ))
             .into());
         }
-        let decision = timeout_at(deadline, shared.authorizer.login(&request, exporter))
-            .await
-            .map_err(|_| Failure::new(Code::Timeout, "authorization deadline"))??;
+        let decision = match timeout_at(deadline, shared.authorizer.login(&request, exporter)).await
+        {
+            Ok(decision) => decision?,
+            Err(_) => {
+                audit.event(0, "authentication", "timeout", Code::Timeout as u64);
+                return Err(authentication_timeout().into());
+            }
+        };
         let op = crate::audit::reference();
+        let admitted = if decision.is_some() {
+            match timeout_at(deadline, audit.admit(op, "authentication")).await {
+                Ok(admitted) => admitted,
+                Err(_) => {
+                    audit.event(0, "authentication", "timeout", Code::Timeout as u64);
+                    return Err(authentication_timeout().into());
+                }
+            }
+        } else {
+            false
+        };
         let success = match decision {
-            Some((grant, label)) if audit.admit(op, "authentication").await => {
+            Some((grant, label)) if admitted => {
                 let fingerprint = request.public_key().fingerprint();
                 audit.actor = Some(Arc::new((request.account.clone(), fingerprint)));
                 audit.event(op, "authentication", "accepted", 0);
@@ -777,7 +835,13 @@ async fn authenticate(
                     attempt = failures,
                     "authentication failed"
                 );
-                sleep_until(received + deadlines.failure_delay).await;
+                if timeout_at(deadline, sleep_until(received + deadlines.failure_delay))
+                    .await
+                    .is_err()
+                {
+                    audit.event(0, "authentication", "timeout", Code::Timeout as u64);
+                    return Err(authentication_timeout().into());
+                }
                 if failures >= MAX_FAILED_ATTEMPTS {
                     return Err(Failure::new(Code::AuthFailed, "too many failed attempts").into());
                 }
@@ -787,12 +851,16 @@ async fn authenticate(
         if let Some(accepted) = success {
             return Ok(accepted);
         }
-        wire::write_message(
-            control.send,
-            &auth::result_message(false),
-            control.peer_limit,
+        timeout_at(
+            deadline,
+            wire::write_message(
+                control.send,
+                &auth::result_message(false),
+                control.peer_limit,
+            ),
         )
-        .await?;
+        .await
+        .map_err(|_| authentication_timeout())??;
     }
 }
 
@@ -1970,8 +2038,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_authentication_does_not_extend_deadline() {
+        let peer = Peer::start(SHORT).await;
+        let (mut send, mut recv) = peer.hello().await;
+        let stranger = UserKey::generate();
+        let started = Instant::now();
+        for _ in 0..3 {
+            send.write_all(&peer.request(&stranger, "alice"))
+                .await
+                .unwrap();
+            assert!(!auth_result(&mut recv).await);
+        }
+        assert_eq!(peer.closed_with().await, Some(Code::Timeout));
+        assert!(started.elapsed() < SHORT.auth + SHORT.failure_delay * 2);
+    }
+
+    #[tokio::test]
     async fn no_hello_times_out() {
         let peer = Peer::start(SHORT).await;
+        assert_eq!(peer.closed_with().await, Some(Code::Timeout));
+    }
+
+    #[tokio::test]
+    async fn partial_hello_does_not_extend_deadline() {
+        let peer = Peer::start(SHORT).await;
+        let (mut send, _recv) = peer.connection.open_bi().await.unwrap();
+        // A two-byte frame with only its array prefix keeps the read incomplete.
+        send.write_all(&[2, 0x82]).await.unwrap();
         assert_eq!(peer.closed_with().await, Some(Code::Timeout));
     }
 

@@ -23,7 +23,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::watch,
+    sync::mpsc,
 };
 #[cfg(windows)]
 pub(crate) use windows::{TASK_ROLE, task_entry};
@@ -33,9 +33,13 @@ const STARTUP: Duration = Duration::from_secs(15);
 struct Peer {
     binding: [u8; 32],
     address: SocketAddr,
-    credit: watch::Sender<u32>,
+    deadline: tokio::time::Instant,
+    updates: mpsc::UnboundedSender<u32>,
 }
 static PEERS: LazyLock<Mutex<HashMap<usize, Peer>>> = LazyLock::new(Default::default);
+
+const STAGE_HELLO: u32 = u32::MAX;
+const STAGE_AUTHENTICATION: u32 = u32::MAX - 1;
 
 pub(crate) fn remote(c: &Connection) -> SocketAddr {
     PEERS
@@ -53,8 +57,25 @@ pub(crate) fn binding(c: &Connection) -> Result<[u8; 32], Failure> {
 pub(crate) fn credit(c: &Connection, n: u32) {
     c.set_max_concurrent_bi_streams(n.into());
     if let Some(p) = PEERS.lock().unwrap().get(&c.stable_id()) {
-        p.credit.send_replace(n);
+        let _ = p.updates.send(n);
     }
+}
+
+/// Tell the restartable public listener which pre-authentication partition owns
+/// its permit. The returned absolute deadline was measured by that listener.
+pub(crate) fn preauth_stage(
+    c: &Connection,
+    stage: crate::preauth::Stage,
+) -> Option<tokio::time::Instant> {
+    let peers = PEERS.lock().unwrap();
+    let peer = peers.get(&c.stable_id())?;
+    let update = match stage {
+        crate::preauth::Stage::Handshake => return Some(peer.deadline),
+        crate::preauth::Stage::Hello => STAGE_HELLO,
+        crate::preauth::Stage::Authentication => STAGE_AUTHENTICATION,
+    };
+    peer.updates.send(update).ok()?;
+    Some(peer.deadline)
 }
 fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
@@ -106,7 +127,7 @@ async fn core(incoming: quinn::Incoming, shared: Arc<server::Shared>) -> io::Res
     let mut updates = tokio::time::timeout(STARTUP, c.accept_uni())
         .await?
         .map_err(err)?;
-    let (exporter, addr) = match tokio::time::timeout(STARTUP, async {
+    let (exporter, addr, remaining) = match tokio::time::timeout(STARTUP, async {
         match updates.read_u8().await? {
             0 => {
                 let code = if updates.read_u8().await? == 1 {
@@ -126,7 +147,9 @@ async fn core(incoming: quinn::Incoming, shared: Arc<server::Shared>) -> io::Res
             1 => {
                 let mut exporter = [0; 32];
                 updates.read_exact(&mut exporter).await.map_err(err)?;
-                Ok(Some((exporter, read_address(&mut updates).await?)))
+                let address = read_address(&mut updates).await?;
+                let remaining = Duration::from_millis(updates.read_u64().await?);
+                Ok(Some((exporter, address, remaining)))
             }
             _ => Err(err("invalid transport registration")),
         }
@@ -136,14 +159,16 @@ async fn core(incoming: quinn::Incoming, shared: Arc<server::Shared>) -> io::Res
         Some(registration) => registration,
         None => return Ok(()),
     };
-    let (credit, mut changes) = watch::channel(1u32);
+    let deadline = tokio::time::Instant::now() + remaining.min(crate::preauth::ABSOLUTE);
+    let (outbound, mut updates_out) = mpsc::unbounded_channel();
     let id = c.stable_id();
     PEERS.lock().unwrap().insert(
         id,
         Peer {
             binding: exporter,
             address: addr,
-            credit,
+            deadline,
+            updates: outbound,
         },
     );
     let addresses = async {
@@ -155,8 +180,7 @@ async fn core(incoming: quinn::Incoming, shared: Arc<server::Shared>) -> io::Res
     };
     let stream_limits = async {
         let mut send = c.open_uni().await.map_err(err)?;
-        while changes.changed().await.is_ok() {
-            let n = *changes.borrow_and_update();
+        while let Some(n) = updates_out.recv().await {
             send.write_u32(n).await?;
         }
         Ok::<(), io::Error>(())
@@ -490,51 +514,76 @@ async fn public_endpoint(
 async fn bridge(
     incoming: quinn::Incoming,
     private: Endpoint,
-    slot: crate::preauth::Permit,
+    mut slot: crate::preauth::Permit,
 ) -> io::Result<()> {
     let remote = incoming.remote_address();
-    let handshake = quic::accept(incoming).await;
-    let inner = private
+    let absolute = slot.absolute_deadline();
+    let handshake_deadline = slot.deadline(crate::preauth::HANDSHAKE_IDLE);
+    let handshake = match tokio::time::timeout_at(handshake_deadline, quic::accept(incoming)).await
+    {
+        Ok(handshake) => handshake,
+        Err(_) => Err(quic::Error::Connection(quinn::ConnectionError::TimedOut)),
+    };
+    let mut stage_deadline = None;
+    if handshake.is_ok() {
+        if !slot.advance(crate::preauth::Stage::Hello) {
+            if let Ok(outer) = handshake {
+                outer.close(Code::LimitExceeded.varint(), b"");
+            }
+            return Ok(());
+        }
+        stage_deadline = Some(slot.deadline(crate::preauth::HELLO_IDLE));
+    }
+    let setup_deadline = stage_deadline.unwrap_or(handshake_deadline);
+    let connecting = private
         .connect(link::address(true), "localhost")
-        .map_err(err)?
-        .await
         .map_err(err)?;
-    let mut metadata = inner.open_uni().await.map_err(err)?;
+    let inner = tokio::time::timeout_at(setup_deadline, connecting)
+        .await
+        .map_err(err)?
+        .map_err(err)?;
+    let mut metadata = tokio::time::timeout_at(setup_deadline, inner.open_uni())
+        .await
+        .map_err(err)?
+        .map_err(err)?;
     let outer = match handshake {
         Ok(c) => c,
         Err(e) => {
-            metadata.write_u8(0).await?;
-            metadata
-                .write_u8(u8::from(matches!(
-                    e,
-                    quic::Error::Connection(quinn::ConnectionError::TimedOut)
-                )))
-                .await?;
-            write_address(&mut metadata, remote).await?;
-            metadata.finish().map_err(err)?;
-            let _ = tokio::time::timeout(STARTUP, inner.closed()).await;
+            tokio::time::timeout_at(handshake_deadline, async {
+                metadata.write_u8(0).await?;
+                metadata
+                    .write_u8(u8::from(matches!(
+                        e,
+                        quic::Error::Connection(quinn::ConnectionError::TimedOut)
+                    )))
+                    .await?;
+                write_address(&mut metadata, remote).await?;
+                metadata.finish().map_err(err)
+            })
+            .await
+            .map_err(err)??;
+            let _ = tokio::time::timeout_at(handshake_deadline, inner.closed()).await;
             return Ok(());
         }
     };
-    metadata.write_u8(1).await?;
-    metadata
-        .write_all(&auth::exporter(&outer).map_err(err)?)
-        .await
-        .map_err(err)?;
+    let remaining = absolute.saturating_duration_since(tokio::time::Instant::now());
+    let remaining_millis = remaining.as_millis().min(u64::MAX as u128) as u64;
     let mut last = outer.remote_address();
-    write_address(&mut metadata, last).await?;
-    let stream_limits = async {
-        let mut slot = Some(slot);
-        let mut credit = inner.accept_uni().await.map_err(err)?;
-        while let Ok(n) = credit.read_u32().await {
-            // Only the core grants additional streams after authentication.
-            if n > 1 {
-                drop(slot.take());
-            }
-            outer.set_max_concurrent_bi_streams(n.into());
-        }
-        Ok::<(), io::Error>(())
-    };
+    tokio::time::timeout_at(stage_deadline.unwrap(), async {
+        metadata.write_u8(1).await?;
+        metadata
+            .write_all(&auth::exporter(&outer).map_err(err)?)
+            .await
+            .map_err(err)?;
+        write_address(&mut metadata, last).await?;
+        metadata.write_u64(remaining_millis).await
+    })
+    .await
+    .map_err(err)??;
+    let mut credit = tokio::time::timeout_at(stage_deadline.unwrap(), inner.accept_uni())
+        .await
+        .map_err(err)?
+        .map_err(err)?;
     let addresses = async {
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         loop {
@@ -548,20 +597,66 @@ async fn bridge(
             }
         }
     };
-    tokio::select! {
-        _=outer.closed()=>{},
-        _=inner.closed()=>{},
-        _=addresses=>{},
-        _=stream_limits=>{},
-        _=streams(&outer,&inner)=>{},
-        _=streams(&inner,&outer)=>{},
+    let outer_streams = streams(&outer, &inner);
+    let inner_streams = streams(&inner, &outer);
+    tokio::pin!(addresses, outer_streams, inner_streams);
+    let mut slot = Some(slot);
+    let mut close = None;
+    loop {
+        let current_deadline = stage_deadline;
+        let idle = async move {
+            if let Some(deadline) = current_deadline {
+                tokio::time::sleep_until(deadline).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _=idle=>{close=Some(Code::Timeout);break},
+            update=credit.read_u32()=>{
+                let Ok(update)=update else {break};
+                let stage=match update {
+                    STAGE_HELLO=>Some(crate::preauth::Stage::Hello),
+                    STAGE_AUTHENTICATION=>Some(crate::preauth::Stage::Authentication),
+                    _=>None,
+                };
+                if let Some(stage)=stage {
+                    if let Some(active)=slot.as_mut()
+                        && active.stage()!=stage
+                    {
+                        if !active.advance(stage) {
+                            close=Some(Code::LimitExceeded);
+                            break;
+                        }
+                        stage_deadline=Some(active.deadline(stage.idle()));
+                    }
+                } else {
+                    // Only the core grants additional streams after authentication.
+                    if update > 1 {
+                        drop(slot.take());
+                        stage_deadline=None;
+                    }
+                    outer.set_max_concurrent_bi_streams(update.into());
+                }
+            },
+            _=outer.closed()=>break,
+            _=inner.closed()=>break,
+            _=&mut addresses=>break,
+            _=&mut outer_streams=>break,
+            _=&mut inner_streams=>break,
+        }
     }
-    match (outer.close_reason(), inner.close_reason()) {
-        (Some(e), _) => propagate(&inner, e),
-        (_, Some(e)) => propagate(&outer, e),
-        _ => {
-            outer.close(Code::InternalError.varint(), b"");
-            inner.close(Code::InternalError.varint(), b"");
+    if let Some(code) = close {
+        outer.close(code.varint(), b"");
+        inner.close(code.varint(), b"");
+    } else {
+        match (outer.close_reason(), inner.close_reason()) {
+            (Some(e), _) => propagate(&inner, e),
+            (_, Some(e)) => propagate(&outer, e),
+            _ => {
+                outer.close(Code::InternalError.varint(), b"");
+                inner.close(Code::InternalError.varint(), b"");
+            }
         }
     }
     Ok(())

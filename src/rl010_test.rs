@@ -16,7 +16,7 @@ fn readings(
     batch: bool,
     pending: usize,
 ) -> (Readings, Readings) {
-    summarize(process.samples.try_iter(), separate, batch, pending)
+    summarize(process.samples.try_iter(), separate, batch, pending, false)
 }
 
 fn summarize(
@@ -24,6 +24,7 @@ fn summarize(
     separate: bool,
     batch: bool,
     pending: usize,
+    pending_private: bool,
 ) -> (Readings, Readings) {
     let mut peak = Readings::new();
     let mut tail = BTreeMap::<String, Vec<Counts>>::new();
@@ -54,7 +55,11 @@ fn summarize(
         for sample in samples.iter().rev().take(5) {
             assert_eq!(&sample[..3], &last[..3], "unstable {role}");
         }
-        let expected = if role == "public" { pending } else { 0 };
+        let expected = if role == "public" || pending_private {
+            pending
+        } else {
+            0
+        };
         assert_eq!(&last[1..3], &[expected, expected], "{role}: {last:?}");
         idle.insert(role, *last);
     }
@@ -143,6 +148,7 @@ async fn exercise(profile: TransportProfile, separate: bool) {
             separate,
             true,
             0,
+            false,
         );
         println!("{profile:?}/{separate} batch={batch} peak={peak:?} idle={idle:?}");
         assert!(peak["public"][2] >= 4 && peak["public"][1] >= 4);
@@ -199,6 +205,84 @@ fn matrix(load: bool) {
             }
         }
     });
+}
+
+struct PendingAuthentication {
+    _endpoint: Endpoint,
+    connection: quinn::Connection,
+    _send: quinn::SendStream,
+    _recv: quinn::RecvStream,
+    relay: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for PendingAuthentication {
+    fn drop(&mut self) {
+        self.connection.close(NO_ERROR, b"");
+        self.relay.abort();
+    }
+}
+
+/// Complete TLS and CLIENT_HELLO through a relay with a chosen public source,
+/// then retain both control directions without sending AUTH_REQUEST.
+async fn pending_authentication(
+    source: &str,
+    addr: SocketAddr,
+    key: &PublicKey,
+    profile: TransportProfile,
+) -> PendingAuthentication {
+    let relay = Relay::bind(format!("{source}:0")).await.unwrap();
+    let target = relay.local_addr().unwrap();
+    let relay_task = tokio::spawn(async move {
+        let mut client = None;
+        let mut packet = [0; 65535];
+        loop {
+            let (n, from) = relay.recv_from(&mut packet).await.unwrap();
+            let to = if from == addr {
+                client.expect("server replied before the relayed Initial")
+            } else {
+                if let Some(client) = client {
+                    assert_eq!(from, client);
+                } else {
+                    client = Some(from);
+                }
+                addr
+            };
+            relay.send_to(&packet[..n], to).await.unwrap();
+        }
+    });
+    let endpoint = client(target).unwrap();
+    let (cfg, _) = offer(profile, key, Aes);
+    let connection = timeout(
+        Duration::from_secs(8),
+        connect_tls(&endpoint, target, "localhost", cfg),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    let offer = crate::hello::ClientHello::ours();
+    crate::wire::write_message(
+        &mut send,
+        &offer.to_message(),
+        crate::wire::DEFAULT_MESSAGE_LIMIT,
+    )
+    .await
+    .unwrap();
+    let answer = crate::wire::read_message(&mut recv, crate::wire::DEFAULT_MESSAGE_LIMIT)
+        .await
+        .unwrap()
+        .unwrap();
+    crate::hello::ServerHello::from_message(&answer)
+        .unwrap()
+        .check(&offer)
+        .unwrap();
+    PendingAuthentication {
+        _endpoint: endpoint,
+        connection,
+        _send: send,
+        _recv: recv,
+        relay: relay_task,
+    }
 }
 
 async fn stress(profile: TransportProfile, separate: bool) {
@@ -258,29 +342,28 @@ async fn stress(profile: TransportProfile, separate: bool) {
         }
         warm.get_or_insert(idle);
     }
-    // Eight independent source addresses fill the listener. Probe from a ninth.
+    // Eight independent source addresses complete HELLO and withhold AUTH_REQUEST.
+    // The reserved authentication capacity must still admit a ninth source.
     let mut held = Vec::new();
-    for i in 0..65 {
-        let socket = Relay::bind(format!("127.0.0.{}:0", 2 + i / 8))
-            .await
-            .unwrap();
-        let packet = initial(&key, profile).await;
-        socket.send_to(&packet, addr).await.unwrap();
-        held.push((socket, peer_close(&packet)));
-        sleep(Duration::from_millis(5)).await;
+    for group in 2..=9 {
+        let attempts = if group <= 3 { 8 } else { 1 };
+        for _ in 0..attempts {
+            held.push(
+                pending_authentication(&format!("127.0.0.{group}"), addr, &key, profile).await,
+            );
+        }
     }
     sleep(Duration::from_secs(1)).await;
-    let (peak, full) = readings(&process, separate, false, 64);
-    println!("{profile:?}/{separate} global={full:?}");
-    assert_eq!(peak["public"][2], 64);
-    assert_eq!(
-        held[64].0.try_recv_from(&mut [0; 2048]).unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
-    for (socket, close) in &held[..64] {
-        socket.send_to(close, addr).await.unwrap();
-        sleep(Duration::from_millis(10)).await;
+    let (peak, fair) = summarize(process.samples.try_iter(), separate, false, 22, separate);
+    println!("{profile:?}/{separate} fair={fair:?}");
+    assert_eq!(peak["public"][2], 22);
+    control().await.unwrap();
+    for pending in &held {
+        pending.connection.close(NO_ERROR, b"");
     }
+    // Keep each relay alive long enough to forward its queued close flight.
+    sleep(Duration::from_secs(1)).await;
+    drop(held);
     sleep(Duration::from_secs(7)).await;
     let (_, idle) = read(&process, separate, false);
     for (role, v) in idle {
