@@ -1,6 +1,15 @@
 # RL002 — A2 review
 
-2026-12-28 · Codex · **A2 BLOCKED**. The [ledger](RL002_PL006.csv) now covers 44 of 446 PL006 occurrences across the recorded revisions. The remaining 402 occurrences, further PK003 variants and native checks are open. This review uses draft-118 and program 0.7.33-23, source commit `a4a615f2117c777abe82777d28e8099fe7ecd802`. See `recheck_23` and `native_g4_23` in [results](RL002_RESULTS.json) for the individual runs and SHA-256 digests.
+2026-12-28 · Codex · **A2 BLOCKED**. The [ledger](RL002_PL006.csv) now covers 46 of 446 PL006 occurrences across the recorded revisions. The remaining 400 occurrences, further PK003 variants and native checks are open. This review uses draft-118 and program 0.7.33-23, source commit `a4a615f2117c777abe82777d28e8099fe7ecd802`. See `recheck_23` and `native_g4_23` in [results](RL002_RESULTS.json) for the individual runs and SHA-256 digests.
+
+## Mount negotiation on -23
+
+2026-12-28 · Both profiles passed on Windows 11 and the Debian 13.8 VM over loopback. See `mount_hello_23` in [results](RL002_RESULTS.json). The 240 Server exchanges cover two profiles, four backend conditions and 30 offers per condition.
+
+- **L1574.1 · Client · BOTH.** A peer captured CLIENT_HELLO from login with and without a consent interface. Without it neither Client offered 2 or 3. With it Windows offered 2 only and Debian offered both. The Linux offer of 3 is nested inside the branch offering 2.
+- **L1574.2 · Server · BOTH.** Cross absent capability 2 and limits 0, 1, 65535 and 65536 with absent capability 3, null, text “1” and unsigned 0, 2 and 1. Only Debian with a working backend selected 3, only for unsigned 1 with a valid limit and selected 2. Removing CAP_SYS_ADMIN or masking /dev/fuse in a private mount namespace independently suppressed 3. L1580.2 remains open for failures during installation.
+
+Apply the [probe](../tools/rl002-mount.patch) to a disposable source copy and the [profile patch](../tools/rl002-mount-enhanced.patch) on top for Enhanced. Use separate Cargo targets or force recompilation in the same source directory. Run the binary test harness with `rl002_mount_ --test-threads=1 --nocapture` and RL002_BACKEND=false on Windows, true as root on Debian. Repeat only rl002_mount_selection in fresh Debian processes with false under `setpriv --bounding-set=-sys_admin` and separately with a read-only bind of /proc/version over /dev/fuse inside a private mount namespace. Keep artifacts in target/rl002/mount23. The recorded runs exclude an initial reused Windows build and a mismatched Enhanced test key on Debian.
 
 ## Native G4 on -23
 
@@ -70,7 +79,7 @@ cargo test --locked --offline --bin stpt -- hello:: server_hello_rejects_unoffer
 
 - L1638.3 · SHARED. In both directions `State::outgoing` uses one deadline for opening the QUIC stream and waiting for CONNECTED (default 10 seconds). In `nonroot.log`, `stream_credit_starvation_is_bounded_and_rule_cancel_releases_listener` passed. With zero Client credit and a 300 ms fixture deadline, the TCP socket accepted by the Server reached EOF within one second. All 64 flow slots were available again. After rule cancellation a new connection was refused. The Client uses the same path without a separate timing measurement.
 - L1636.1 and L1638.2 · SAMPLE. Mode selection and quotas have partial coverage. Full parameter coverage and service availability under load remain open.
-- L1636.2 and L1638.1 · SOURCE. The Client grants 64 bidirectional streams in `client::perform` before opening the rule. Wire ordering remains to be verified. L1574.1 · SOURCE. In `login_to_offer` the Client adds capability 3 inside the branch offering 2. Tests of selected profiles do not capture the original offer.
+- L1636.2 and L1638.1 · SOURCE. The Client grants 64 bidirectional streams in `client::perform` before opening the rule. Wire ordering remains to be verified.
 
 ## Terminal on -22
 
@@ -115,8 +124,8 @@ Repeated the entire pair table below with unpatched working-tree dev builds on W
 
 The [ledger](RL002_PL006.csv) follows the English PL006 index. Each of 304 MUST (M) and 142 MUST NOT (N) entries has a line, left-to-right ordinal, section and Client and Server results for both profiles. A dash excludes a role from the current check. The original clause conditions apply. Shared format rules include emission and receiver validation.
 
-- PASS is scoped to the listed branch and revision. SHARED (20) uses common code across profiles. BOTH (24) uses explicit profile exercises. These cover 44 distinct occurrences.
-- BLOCKED includes 36 partial observations (SAMPLE), 6 source observations (SOURCE), one isolated wire 1 result (V1) and 359 inspection routes (ROUTE). ROUTE names modules and related tests to inspect. Binding assertions to individual conditions remains open. CLI success cannot qualify the remaining branches.
+- PASS is scoped to the listed branch and revision. SHARED (20) uses common code across profiles. BOTH (26) uses explicit profile exercises. These cover 46 distinct occurrences.
+- BLOCKED includes 35 partial observations (SAMPLE), 5 source observations (SOURCE), one isolated wire 1 result (V1) and 359 inspection routes (ROUTE). ROUTE names modules and related tests to inspect. Binding assertions to individual conditions remains open. CLI success cannot qualify the remaining branches.
 
 L232.1 covers rejection of zero lengths with 1-, 2-, 4- and 8-byte prefixes in both directions. On send, `Message::encode` always produces a two-element array. Terminal, Channel and forwarding paths use `Codec::encode` with that encoder or a worker. `Parser::request` rejects empty replies before framing.
 

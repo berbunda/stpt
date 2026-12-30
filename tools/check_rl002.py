@@ -155,7 +155,7 @@ def verify_linux(history, rows):
                 "L502.2": "SHARED", "L666.1": "SHARED", "L666.2": "SAMPLE"}
     check({r[0]: r[7] for r in rows if r[0] in expected} == result["occurrences"] == expected,
           "Linux HELLO ledger mismatch")
-    forwarding = {"L1574.1": "SOURCE", "L1636.1": "SAMPLE", "L1636.2": "SOURCE",
+    forwarding = {"L1636.1": "SAMPLE", "L1636.2": "SOURCE",
                   "L1638.1": "SOURCE", "L1638.2": "SAMPLE", "L1638.3": "SHARED"}
     reviewed = {r[0]: r for r in rows if r[0] in forwarding}
     check({key: row[7] for key, row in reviewed.items()} == forwarding,
@@ -312,6 +312,48 @@ def verify_native_mounts(history, rows):
     print("Verified native Debian G4 lifecycle and service loss on -23 in both profiles")
 
 
+def verify_mount_hello(history, rows):
+    result = history["mount_hello_23"]
+    expected = {"L1574.1": ["PASS", "PASS", "-", "-", "BOTH"],
+                "L1574.2": ["-", "-", "PASS", "PASS", "BOTH"]}
+    check(result["occurrences"] == list(expected) and
+          {r[0]: r[3:8] for r in rows if r[0] in expected} == expected,
+          "Mount HELLO ledger mismatch")
+    check(result["version"] == history["native_g4_23"]["version"], "Mount HELLO version")
+    folder = ROOT / "target/rl002/mount23"
+    hashes = result["sha256"]
+    profiles = ("baseline", "enhanced")
+    for template in ("test-{}", "{}.exe"):
+        check(len({hashes[template.format(p)] for p in profiles}) == 2, "Reused profile build")
+    for name in ("rl002-mount.patch", "rl002-mount-enhanced.patch"):
+        check(hashlib.sha256((ROOT / "tools" / name).read_bytes()).hexdigest() ==
+              result["fixtures"][name], name)
+    if "--logs" not in sys.argv:
+        return
+    for name in ("source.tar", "native.log", *(pattern.format(p) for p in profiles
+                  for pattern in ("test-{}", "{}.exe", "win-{}.log", "{}.tar"))):
+        with (folder / name).open("rb") as stream:
+            check(hashlib.file_digest(stream, "sha256").hexdigest() == hashes[name], name)
+    native = (folder / "native.log").read_text(encoding="utf-8")
+    check(native.endswith("RL002_VM_CLEAN\n") and native.count("profile=") == 2,
+          "Incomplete native mount run")
+    for profile in profiles:
+        check(f"test-{profile}: OK" in native, profile)
+        section = native.split(f"profile={profile}\n")[1].split("profile=")[0]
+        normal, restricted = section.split("no-sys-admin\n")
+        for case in restricted.split("no-device\n"):
+            check("selection backend=false cases=30" in case and
+                  "test result: ok. 1 passed; 0 failed" in case, profile)
+        check("no-device\n" in restricted, profile)
+        windows = (folder / f"win-{profile}.log").read_text(encoding="utf-8-sig")
+        for log, mount in ((windows, "false"), (normal, "true")):
+            check("offer consent=false access=false mount=false" in log and
+                  f"offer consent=true access=true mount={mount}" in log and
+                  f"selection backend={mount} cases=30" in log and
+                  "test result: ok. 2 passed; 0 failed" in log, profile)
+    print("Verified mount HELLO on Windows and native Debian in both profiles")
+
+
 def main():
     subprocess.run([sys.executable, PROTOCOL / "check_pl006.py"], check=True)
     index = (PROTOCOL / "PL006_INDEX.md").read_text(encoding="utf-8")
@@ -355,6 +397,7 @@ def main():
     verify_linux(history, rows)
     verify_recheck(history["recheck_23"], rows, platforms, cells)
     verify_native_mounts(history, rows)
+    verify_mount_hello(history, rows)
     if "--logs" in sys.argv:
         verify_followup(history, ROOT / "target/rl002")
         print("Verified 11 followup logs and 8 reattach and joint_native_cli digests")

@@ -1564,5 +1564,30 @@
       "native.log": "129b758875fb0f21b61e328e7916af0e9f85217b31d526baf452d44d9a0b5cae",
       "build.log": "ebd4e667f5ad75ae89acbf1af1997066317c7c68449b1a21d9cabb74207cbf17"
     }
+  },
+  "mount_hello_23": {
+    "version": "0.7.33-23",
+    "date": "2026-12-28",
+    "revision": "db988982efeb9babffbb40e13c526d0b8b159a2a",
+    "occurrences": [
+      "L1574.1",
+      "L1574.2"
+    ],
+    "fixtures": {
+      "rl002-mount.patch": "cb5073b84df6ce76b942f944fea93d97adbb7c4d660eb816746a9a9f749dbe37",
+      "rl002-mount-enhanced.patch": "8b18f53f46a0c9a7ca8364b4b87ba254d0b7bd037f605295824096cbccc99b7b"
+    },
+    "sha256": {
+      "baseline.tar": "e79d1a250252d4512264d8be475f6e600436ec89869da4893ddb3432fcb2400d",
+      "baseline.exe": "884c0ed1191c5316253b15a46b464f06fa2b17d984604ccbb8837a5cb0944e4b",
+      "test-baseline": "8a587f6c5b2406df615100a98d03cc15fafa099a56248a66f11482a21ecf5c4d",
+      "win-baseline.log": "48d64c3049420f1fa642f8912318f0a1230fd5e342523a0dcef98b53ecbe4373",
+      "source.tar": "9babf0f2b4f2fdf7476f610afe96421b3aa88b3844f85caa4d0dc0e5805af14b",
+      "native.log": "ebf781a52c7ce00b9cff92061e610b13347a17f445dc08609f1176b58b050976",
+      "enhanced.tar": "d01ea40392a0815ca74f81b8e4424ecc224bf70258bbd6f9d4bdcca436ddc8ea",
+      "enhanced.exe": "3dbfbe4b6e96d467a060cfc7ce7492bc60931ae7d8741aec9d87d26fa7f9c1a6",
+      "test-enhanced": "c838a3a5a2be7b71f61367eb0e4e254a134718c43a66685db585f18238512b12",
+      "win-enhanced.log": "7b1a6d6d46be0b278bff314a09d6b96d9641cfb398eda22adc5747052d1e1895"
+    }
   }
 }

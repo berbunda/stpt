@@ -1,12 +1,13 @@
 //! File Channel lifecycle and bounded relay to an Account-owned filesystem worker.
 //! Payload grammar: file_protocol; operations: file_worker; CLI: file_client.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use quinn::{Connection, RecvStream, SendStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::cbor::Value;
 use crate::hello::Capabilities;
@@ -15,8 +16,291 @@ use crate::wire::{self, Code, DEFAULT_MESSAGE_LIMIT, Failure, Message, StreamErr
 pub const CAPABILITY: u64 = 1;
 pub const KIND: u64 = 2;
 pub const DEFAULT_SERVER_CAP: u32 = 8;
+pub const GLOBAL_WORKER_CAP: u32 = 32;
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const BULK_PRIORITY: i32 = -1;
+const MAX_OPERATION_LIFETIME: Duration = Duration::from_secs(48 * 60 * 60);
+const TRANSFER_RATE_GRACE: Duration = Duration::from_secs(60);
+const TRANSFER_RATE_WINDOW: Duration = Duration::from_secs(30);
+const MIN_TRANSFER_BYTES_PER_SECOND: u64 = 64 * 1024;
+const MIN_TRANSFER_WINDOW_BYTES: u64 =
+    MIN_TRANSFER_BYTES_PER_SECOND * TRANSFER_RATE_WINDOW.as_secs();
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OperationExpiry {
+    Idle,
+    Lifetime,
+    Throughput,
+}
+
+pub(crate) struct TransferWindow {
+    started: Instant,
+    bytes: u64,
+    remaining: u64,
+    paused_at: Option<Instant>,
+}
+
+impl TransferWindow {
+    fn new(now: Instant, remaining: u64) -> Self {
+        Self {
+            started: now + TRANSFER_RATE_GRACE,
+            bytes: 0,
+            remaining,
+            paused_at: None,
+        }
+    }
+
+    fn pause(&mut self, now: Instant) {
+        self.paused_at = Some(now);
+    }
+
+    fn resume(&mut self, now: Instant, remaining: u64) {
+        if let Some(paused_at) = self.paused_at.take() {
+            self.started += now.duration_since(paused_at);
+        }
+        self.remaining = remaining;
+    }
+
+    fn advance(&mut self, now: Instant) -> bool {
+        if now < self.started + TRANSFER_RATE_WINDOW {
+            return true;
+        }
+        let complete_windows =
+            now.duration_since(self.started).as_secs() / TRANSFER_RATE_WINDOW.as_secs();
+        if self.bytes < MIN_TRANSFER_WINDOW_BYTES || complete_windows > 1 {
+            return false;
+        }
+        self.started += TRANSFER_RATE_WINDOW;
+        self.bytes = 0;
+        true
+    }
+
+    fn record(&mut self, now: Instant, bytes: u64) -> bool {
+        if now < self.started {
+            self.remaining = self.remaining.saturating_sub(bytes);
+            return true;
+        }
+        if !self.advance(now) {
+            return false;
+        }
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.remaining = self.remaining.saturating_sub(bytes);
+        true
+    }
+}
+
+struct OperationProgress {
+    active: bool,
+    hard_deadline: Instant,
+    last_progress: Instant,
+    transfer: Option<TransferWindow>,
+    retained_transfer: Option<TransferWindow>,
+    expiry: Option<OperationExpiry>,
+}
+
+impl OperationProgress {
+    fn new(now: Instant, hard_deadline: Instant) -> Self {
+        Self {
+            active: true,
+            hard_deadline,
+            last_progress: now,
+            transfer: None,
+            retained_transfer: None,
+            expiry: None,
+        }
+    }
+
+    fn with_retained(
+        now: Instant,
+        hard_deadline: Instant,
+        retained_transfer: Option<TransferWindow>,
+    ) -> Self {
+        Self {
+            retained_transfer,
+            ..Self::new(now, hard_deadline)
+        }
+    }
+
+    fn begin(&mut self, now: Instant) {
+        *self = Self::new(now, now + MAX_OPERATION_LIFETIME);
+    }
+
+    fn start_transfer(&mut self, now: Instant, remaining: u64) {
+        if remaining == 0 {
+            self.retained_transfer = None;
+            self.transfer = None;
+        } else if let Some(mut retained) = self.retained_transfer.take() {
+            retained.resume(now, remaining);
+            self.transfer = Some(retained);
+        } else {
+            self.transfer = Some(TransferWindow::new(now, remaining));
+        }
+    }
+
+    fn check(&mut self, now: Instant, idle: Duration) -> Option<OperationExpiry> {
+        if let Some(expiry) = self.expiry {
+            return Some(expiry);
+        }
+        if !self.active {
+            return None;
+        }
+        let expiry = if now >= self.hard_deadline {
+            Some(OperationExpiry::Lifetime)
+        } else if self
+            .transfer
+            .as_mut()
+            .is_some_and(|rate| !rate.advance(now))
+        {
+            Some(OperationExpiry::Throughput)
+        } else if now.duration_since(self.last_progress) >= idle {
+            Some(OperationExpiry::Idle)
+        } else {
+            None
+        };
+        self.expiry = expiry;
+        expiry
+    }
+
+    fn record(
+        &mut self,
+        now: Instant,
+        idle: Duration,
+        active: bool,
+        payload: u64,
+    ) -> Option<OperationExpiry> {
+        if let Some(expiry) = self.check(now, idle) {
+            return Some(expiry);
+        }
+        if payload > 0
+            && self
+                .transfer
+                .as_mut()
+                .is_some_and(|rate| !rate.record(now, payload))
+        {
+            self.expiry = Some(OperationExpiry::Throughput);
+            return self.expiry;
+        }
+        if self
+            .transfer
+            .as_ref()
+            .is_some_and(|rate| rate.remaining == 0)
+        {
+            self.transfer = None;
+        }
+        self.last_progress = now;
+        self.active = active;
+        if !active {
+            self.transfer = None;
+        }
+        None
+    }
+}
+
+fn payload_bytes(message: &Message) -> u64 {
+    match (message.kind, message.field(2)) {
+        (crate::file_protocol::DATA, Some(Value::Bytes(bytes))) => bytes.len() as u64,
+        _ => 0,
+    }
+}
+
+#[derive(Clone)]
+pub struct WorkerPool {
+    global: Arc<Semaphore>,
+    accounts: Arc<Mutex<HashMap<String, AccountSemaphores>>>,
+    per_account: usize,
+}
+
+struct AccountSemaphores {
+    workers: Weak<Semaphore>,
+    lookups: Weak<Semaphore>,
+}
+
+struct AccountQuota {
+    workers: Arc<Semaphore>,
+    lookups: Arc<Semaphore>,
+}
+
+struct WorkerSlots {
+    global: OwnedSemaphorePermit,
+    account: OwnedSemaphorePermit,
+}
+
+struct WorkerAdmission {
+    _lookup: OwnedSemaphorePermit,
+    _workers: Arc<Semaphore>,
+    slots: Option<WorkerSlots>,
+}
+
+impl WorkerAdmission {
+    fn complete(mut self) -> Option<WorkerSlots> {
+        self.slots.take()
+    }
+}
+
+impl WorkerPool {
+    pub fn new(max_per_account: u32) -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(GLOBAL_WORKER_CAP as usize)),
+            accounts: Default::default(),
+            // One global slot is always outside any single Account's quota.
+            per_account: max_per_account.min(GLOBAL_WORKER_CAP - 1) as usize,
+        }
+    }
+
+    pub(crate) fn global(&self) -> Arc<Semaphore> {
+        self.global.clone()
+    }
+
+    fn account(&self, account: &str) -> AccountQuota {
+        let mut accounts = self.accounts.lock().unwrap();
+        if let Some(entry) = accounts.get_mut(account)
+            && let Some(workers) = entry.workers.upgrade()
+        {
+            let lookups = entry.lookups.upgrade().unwrap_or_else(|| {
+                let lookups = Arc::new(Semaphore::new(self.per_account));
+                entry.lookups = Arc::downgrade(&lookups);
+                lookups
+            });
+            return AccountQuota { workers, lookups };
+        }
+        accounts.retain(|_, entry| {
+            entry.workers.strong_count() > 0 || entry.lookups.strong_count() > 0
+        });
+        let quota = AccountQuota {
+            workers: Arc::new(Semaphore::new(self.per_account)),
+            lookups: Arc::new(Semaphore::new(self.per_account)),
+        };
+        accounts.insert(
+            account.to_owned(),
+            AccountSemaphores {
+                workers: Arc::downgrade(&quota.workers),
+                lookups: Arc::downgrade(&quota.lookups),
+            },
+        );
+        quota
+    }
+
+    fn admit(&self, account: &str, resuming: bool) -> Option<WorkerAdmission> {
+        let quota = self.account(account);
+        let lookup = quota.lookups.clone().try_acquire_owned().ok()?;
+        let slots = if resuming {
+            // A parked worker already owns its Account and global slots.
+            None
+        } else {
+            let account_slot = quota.workers.clone().try_acquire_owned().ok()?;
+            let global = self.global.clone().try_acquire_owned().ok()?;
+            Some(WorkerSlots {
+                global,
+                account: account_slot,
+            })
+        };
+        Some(WorkerAdmission {
+            _lookup: lookup,
+            _workers: quota.workers,
+            slots,
+        })
+    }
+}
 
 pub fn parameters(max_channels: u64) -> Value {
     Value::Map(vec![
@@ -107,7 +391,7 @@ pub struct Service<'a> {
     pub account: &'a str,
     pub max_size: u64,
     pub timeout: Duration,
-    pub workers: Arc<Semaphore>,
+    pub workers: WorkerPool,
     pub resume: Arc<crate::file_resume::Store>,
 }
 
@@ -245,7 +529,28 @@ async fn worker_relay(
 ) -> Result<(), Failure> {
     use crate::file_protocol as p;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let request_started = Instant::now();
+    let initial_hard_deadline = request_started + MAX_OPERATION_LIFETIME;
     let request = p::Request::parse(&initial)?;
+    let resume_mode = request
+        .resume
+        .as_ref()
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_uint);
+    let retained = request.kind == 2 && resume_mode.is_some_and(|n| n <= 1);
+    let resuming = retained && resume_mode == Some(1);
+    if resuming {
+        service.resume.expire();
+    }
+    let operation_hard_deadline = if resuming {
+        service
+            .resume
+            .hard_deadline(&request)
+            .unwrap_or(initial_hard_deadline)
+    } else {
+        initial_hard_deadline
+    };
     let exchange = std::sync::Mutex::new(p::Exchange::new(&request)?);
     let begin = |kind, resume| {
         let name = match (kind, resume) {
@@ -262,14 +567,26 @@ async fn worker_relay(
         };
         crate::audit::Operation::begin(service.audit, name)
     };
-    let Some(op) = begin(request.kind, request.resume.is_some()).await else {
-        abort(&mut send, &mut recv, Code::InternalError);
-        return Ok(());
+    let op = match timeout_at(
+        operation_hard_deadline.min(request_started + service.timeout),
+        begin(request.kind, request.resume.is_some()),
+    )
+    .await
+    {
+        Ok(Some(op)) => op,
+        Ok(None) => {
+            abort(&mut send, &mut recv, Code::InternalError);
+            return Ok(());
+        }
+        Err(_) => {
+            abort(&mut send, &mut recv, Code::Timeout);
+            return Ok(());
+        }
     };
     let operation = std::sync::Mutex::new(op);
-    let _worker_slot = match service.workers.try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
+    let admission = match service.workers.admit(service.account, resuming) {
+        Some(admission) => admission,
+        None => {
             operation
                 .lock()
                 .unwrap()
@@ -279,15 +596,14 @@ async fn worker_relay(
         }
     };
     let account = service.account.to_owned();
-    // Keep admission charged even if an NSS lookup outlives cancellation.
-    let lookup = tokio::task::spawn_blocking(move || {
-        (crate::process::Account::lookup(&account), _worker_slot)
-    });
+    // Keep this Account's admission charged even if an NSS lookup outlives cancellation.
+    let lookup =
+        tokio::task::spawn_blocking(move || (crate::process::Account::lookup(&account), admission));
     let joined = tokio::select! {
-        result=timeout(service.timeout,lookup)=>match result {Ok(r)=>r,Err(_)=>{operation.lock().unwrap().finish("timeout",Code::Timeout as u64);abort(&mut send,&mut recv,Code::Timeout);return Ok(());}},
+        result=timeout_at(operation_hard_deadline.min(Instant::now()+service.timeout),lookup)=>match result {Ok(r)=>r,Err(_)=>{service.resume.expire();operation.lock().unwrap().finish("timeout",Code::Timeout as u64);abort(&mut send,&mut recv,Code::Timeout);return Ok(());}},
         _=send.stopped()=>{operation.lock().unwrap().finish("cancelled",0);abort(&mut send,&mut recv,Code::NoError);return Ok(());},
     };
-    let (account, _worker_slot) = match joined {
+    let (account, admission) = match joined {
         Ok(result) => result,
         Err(_) => {
             operation
@@ -309,24 +625,29 @@ async fn worker_relay(
             return Ok(());
         }
     };
-    let retained = request.kind == 2
-        && request
-            .resume
-            .as_ref()
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_uint)
-            .is_some_and(|n| n <= 1);
+    let worker_slots = admission.complete();
     let (lease, parked) = if retained {
         match service.resume.acquire(&account, &request) {
             Ok((l, w)) => (Some(l), w),
             Err(status) => {
                 operation.lock().unwrap().finish("refused", status as u64);
-                service
-                    .codec
-                    .write(&mut send, &p::result(request.id, status, None), peer_limit)
-                    .await
-                    .map_err(|_| Failure::new(Code::InternalError, "resume refusal"))?;
+                let response = p::result(request.id, status, None);
+                let refusal = service.codec.write(&mut send, &response, peer_limit);
+                match timeout_at(
+                    operation_hard_deadline.min(Instant::now() + service.timeout),
+                    refusal,
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => {
+                        return Err(Failure::new(Code::InternalError, "resume refusal"));
+                    }
+                    Err(_) => {
+                        abort(&mut send, &mut recv, Code::Timeout);
+                        return Ok(());
+                    }
+                }
                 let _ = send.finish();
                 return Ok(());
             }
@@ -336,9 +657,17 @@ async fn worker_relay(
     };
     let lease = std::sync::Mutex::new(lease);
     let mut worker = if let Some(w) = parked {
-        drop(_worker_slot);
+        debug_assert!(worker_slots.is_none());
         w
     } else {
+        let Some(worker_slots) = worker_slots else {
+            operation
+                .lock()
+                .unwrap()
+                .finish("failed", Code::InternalError as u64);
+            abort(&mut send, &mut recv, Code::InternalError);
+            return Ok(());
+        };
         let mut child = match account.file_worker(peer_limit, service.max_size) {
             Ok(c) => c,
             Err(_) => {
@@ -355,12 +684,29 @@ async fn worker_relay(
             input: child.stdin.take(),
             output: child.stdout.take(),
             child: Some(child),
-            permit: Some(_worker_slot),
+            permit: Some(worker_slots.global),
+            account_permit: Some(worker_slots.account),
+            hard_deadline: operation_hard_deadline,
+            transfer: None,
         }
     };
+    let hard_deadline = worker.hard_deadline;
+    if Instant::now() >= hard_deadline {
+        operation
+            .lock()
+            .unwrap()
+            .finish("timeout", Code::Timeout as u64);
+        abort(&mut send, &mut recv, Code::Timeout);
+        return Ok(());
+    }
+    let retained_transfer = worker.transfer.take();
     let stdin = worker.input.as_mut().unwrap();
     let stdout = worker.output.as_mut().unwrap();
-    let progress = std::sync::Mutex::new((true, tokio::time::Instant::now()));
+    let progress = std::sync::Mutex::new(OperationProgress::with_retained(
+        request_started,
+        hard_deadline,
+        retained_transfer,
+    ));
     let stopped = send.stopped();
     let result = {
         let input = async {
@@ -373,6 +719,14 @@ async fn worker_relay(
                 .write_all(&first)
                 .await
                 .map_err(|_| StreamError::Reset(Code::InternalError.varint()))?;
+            if progress
+                .lock()
+                .unwrap()
+                .record(Instant::now(), service.timeout, true, 0)
+                .is_some()
+            {
+                return Err(StreamError::Reset(Code::Timeout.varint()));
+            }
             loop {
                 let Some(mut message) =
                     service.codec.read(&mut recv, DEFAULT_MESSAGE_LIMIT).await?
@@ -396,6 +750,7 @@ async fn worker_relay(
                 };
                 exchange.lock().unwrap().incoming(&message)?;
                 if message.kind == wire::FILE_REQUEST {
+                    progress.lock().unwrap().begin(Instant::now());
                     let q = p::Request::parse(&message)?;
                     let Some(op) = begin(q.kind, q.resume.is_some()).await else {
                         return Err(StreamError::Reset(Code::InternalError.varint()));
@@ -412,7 +767,7 @@ async fn worker_relay(
                         .body
                         .push((Value::Uint(7), Value::Array(vec![Value::Uint(99)])));
                 }
-                progress.lock().unwrap().0 = true;
+                let payload = payload_bytes(&message);
                 let b = message.encode();
                 stdin
                     .write_all(&(b.len() as u32).to_be_bytes())
@@ -422,7 +777,15 @@ async fn worker_relay(
                     .write_all(&b)
                     .await
                     .map_err(|_| StreamError::Reset(Code::InternalError.varint()))?;
-                progress.lock().unwrap().1 = tokio::time::Instant::now();
+                let active = exchange.lock().unwrap().active();
+                if progress
+                    .lock()
+                    .unwrap()
+                    .record(Instant::now(), service.timeout, active, payload)
+                    .is_some()
+                {
+                    return Err(StreamError::Reset(Code::Timeout.varint()));
+                }
             }
         };
         let output = async {
@@ -461,7 +824,16 @@ async fn worker_relay(
                         Err(StreamError::Reset(code.varint()))
                     };
                 }
-                exchange.lock().unwrap().outgoing(&m)?;
+                let (active, remaining) = {
+                    let mut exchange = exchange.lock().unwrap();
+                    exchange.outgoing(&m)?;
+                    let remaining = if m.kind == p::ACCEPTED {
+                        exchange.transfer_remaining()
+                    } else {
+                        None
+                    };
+                    (exchange.active(), remaining)
+                };
                 if matches!(m.kind, p::ACCEPTED | p::RESULT) {
                     observe_worker_reply(&mut operation.lock().unwrap(), &m);
                 }
@@ -476,18 +848,29 @@ async fn worker_relay(
                     l.token(token.clone());
                 }
                 service.codec.write(&mut send, &m, peer_limit).await?;
+                let now = Instant::now();
                 let mut state = progress.lock().unwrap();
-                state.1 = tokio::time::Instant::now();
-                state.0 = exchange.lock().unwrap().active();
+                if let Some(remaining) = remaining {
+                    state.start_transfer(now, remaining);
+                }
+                if state
+                    .record(now, service.timeout, active, payload_bytes(&m))
+                    .is_some()
+                {
+                    return Err(StreamError::Reset(Code::Timeout.varint()));
+                }
             }
         };
         let deadline = async {
             let mut tick = tokio::time::interval(service.timeout.min(Duration::from_secs(1)));
             loop {
                 tick.tick().await;
-                let (active, last) = *progress.lock().unwrap();
-                if active && last.elapsed() >= service.timeout {
-                    return;
+                if let Some(expiry) = progress
+                    .lock()
+                    .unwrap()
+                    .check(Instant::now(), service.timeout)
+                {
+                    return expiry;
                 }
             }
         };
@@ -507,21 +890,26 @@ async fn worker_relay(
                     Err(error)=>Err(quinn::WriteError::from(error).into()),
                     _=>Err(StreamError::Reset(Code::NoError.varint())),
                 },
-                ()=&mut deadline=>break Err(StreamError::Reset(Code::Timeout.varint())),
+                _=&mut deadline=>break Err(StreamError::Reset(Code::Timeout.varint())),
             }
         }
     };
-    let eligible = matches!(&result,Err(StreamError::Reset(c)) if *c==Code::Timeout.varint())
-        || matches!(
-            &result,
-            Err(StreamError::Lost(
-                quinn::ConnectionError::TimedOut
-                    | quinn::ConnectionError::Reset
-                    | quinn::ConnectionError::TransportError(_)
-            ))
-        );
+    let mut progress = progress.into_inner().unwrap();
+    let timeout_can_retain = matches!(progress.expiry, None | Some(OperationExpiry::Idle));
+    let eligible = timeout_can_retain
+        && Instant::now() < progress.hard_deadline
+        && (matches!(&result,Err(StreamError::Reset(c)) if *c==Code::Timeout.varint())
+            || matches!(
+                &result,
+                Err(StreamError::Lost(
+                    quinn::ConnectionError::TimedOut
+                        | quinn::ConnectionError::Reset
+                        | quinn::ConnectionError::TransportError(_)
+                ))
+            ));
     if eligible && exchange.lock().unwrap().retaining() {
         if let Some(lease) = lease.into_inner().unwrap() {
+            worker.hard_deadline = progress.hard_deadline;
             let checkpoint = async {
                 let b = Message::new(1, vec![]).encode();
                 stdin.write_all(&(b.len() as u32).to_be_bytes()).await?;
@@ -540,9 +928,19 @@ async fn worker_relay(
                 Ok::<_, std::io::Error>(())
             };
             if matches!(
-                timeout(Duration::from_secs(2), checkpoint).await,
+                timeout_at(
+                    progress
+                        .hard_deadline
+                        .min(Instant::now() + Duration::from_secs(2)),
+                    checkpoint,
+                )
+                .await,
                 Ok(Ok(()))
             ) {
+                if let Some(transfer) = progress.transfer.as_mut() {
+                    transfer.pause(Instant::now());
+                }
+                worker.transfer = progress.transfer.take();
                 lease.park(worker);
             }
         }
@@ -550,12 +948,27 @@ async fn worker_relay(
         drop(lease);
         // EOF lets the Account-owned worker remove private staging.
         worker.input.take();
-        if result.is_ok()
-            && matches!(timeout(Duration::from_secs(2),worker.child.as_mut().unwrap().wait()).await,Ok(Ok(status)) if status.success())
-        {
-            let _ = send.finish();
-            let _ = timeout(OPEN_TIMEOUT, send.stopped()).await;
-            return Ok(());
+        if result.is_ok() {
+            let wait = timeout_at(
+                progress
+                    .hard_deadline
+                    .min(Instant::now() + Duration::from_secs(2)),
+                worker.child.as_mut().unwrap().wait(),
+            )
+            .await;
+            if matches!(wait, Ok(Ok(status)) if status.success()) {
+                let _ = send.finish();
+                let _ = timeout_at(
+                    progress.hard_deadline.min(Instant::now() + OPEN_TIMEOUT),
+                    send.stopped(),
+                )
+                .await;
+                return Ok(());
+            }
+            if wait.is_err() && Instant::now() >= progress.hard_deadline {
+                abort(&mut send, &mut recv, Code::Timeout);
+                return Ok(());
+            }
         }
     }
     match result {
@@ -796,6 +1209,182 @@ pub(crate) mod tests {
             entries.push((Value::Nint(0), Value::Null));
         }
         assert_eq!(selected(&vec![(CAPABILITY, extended)]), Some(2));
+    }
+
+    #[test]
+    fn account_worker_quota_spans_connections_and_reserves_global_capacity() {
+        let pool = WorkerPool::new(DEFAULT_SERVER_CAP);
+        let alice: Vec<_> = (0..DEFAULT_SERVER_CAP)
+            .map(|_| pool.admit("alice", false).unwrap().complete().unwrap())
+            .collect();
+        assert!(pool.admit("alice", false).is_none());
+        assert!(pool.admit("bob", false).is_some());
+        drop(alice);
+
+        let pool = WorkerPool::new(u32::MAX);
+        let alice: Vec<_> = (0..GLOBAL_WORKER_CAP - 1)
+            .map(|_| pool.admit("alice", false).unwrap().complete().unwrap())
+            .collect();
+        assert!(pool.admit("alice", false).is_none());
+        assert!(pool.admit("bob", false).is_some());
+        drop(alice);
+    }
+
+    #[test]
+    fn parked_worker_retains_account_quota() {
+        let pool = WorkerPool::new(1);
+        let slots = pool.admit("alice", false).unwrap().complete().unwrap();
+        let worker = crate::file_resume::Worker {
+            child: None,
+            input: None,
+            output: None,
+            permit: Some(slots.global),
+            account_permit: Some(slots.account),
+            hard_deadline: Instant::now() + MAX_OPERATION_LIFETIME,
+            transfer: None,
+        };
+        assert!(pool.admit("alice", false).is_none());
+        assert!(pool.admit("bob", false).is_some());
+        drop(worker);
+        assert!(pool.admit("alice", false).is_some());
+    }
+
+    #[test]
+    fn cancellation_and_worker_drop_release_all_permits() {
+        let pool = WorkerPool::new(1);
+        let admission = pool.admit("alice", false).unwrap();
+        assert_eq!(
+            pool.global.available_permits(),
+            GLOBAL_WORKER_CAP as usize - 1
+        );
+        assert!(pool.admit("alice", false).is_none());
+        drop(admission);
+        assert_eq!(pool.global.available_permits(), GLOBAL_WORKER_CAP as usize);
+
+        let slots = pool.admit("alice", false).unwrap().complete().unwrap();
+        let worker = crate::file_resume::Worker {
+            child: None,
+            input: None,
+            output: None,
+            permit: Some(slots.global),
+            account_permit: Some(slots.account),
+            hard_deadline: Instant::now() + MAX_OPERATION_LIFETIME,
+            transfer: None,
+        };
+        drop(worker);
+        assert_eq!(pool.global.available_permits(), GLOBAL_WORKER_CAP as usize);
+        assert!(pool.admit("alice", false).is_some());
+    }
+
+    #[test]
+    fn absolute_lifetime_survives_progress_and_resume() {
+        let started = Instant::now();
+        let hard_deadline = started + MAX_OPERATION_LIFETIME;
+        let mut progress = OperationProgress::new(started, hard_deadline);
+        assert_eq!(
+            progress.record(
+                hard_deadline - Duration::from_secs(1),
+                MAX_OPERATION_LIFETIME,
+                true,
+                1,
+            ),
+            None
+        );
+        assert_eq!(
+            progress.record(hard_deadline, MAX_OPERATION_LIFETIME, true, 1,),
+            Some(OperationExpiry::Lifetime)
+        );
+
+        let resumed = started + Duration::from_secs(60 * 60);
+        let mut progress = OperationProgress::new(resumed, hard_deadline);
+        assert_eq!(
+            progress.check(hard_deadline, MAX_OPERATION_LIFETIME),
+            Some(OperationExpiry::Lifetime)
+        );
+    }
+
+    #[test]
+    fn transfer_windows_reject_slow_and_allow_healthy_payloads() {
+        let started = Instant::now();
+        let hard_deadline = started + MAX_OPERATION_LIFETIME;
+        let idle = Duration::from_secs(60 * 60);
+        let first_sample = started + TRANSFER_RATE_GRACE + Duration::from_secs(10);
+        let first_boundary = started + TRANSFER_RATE_GRACE + TRANSFER_RATE_WINDOW;
+
+        let mut slow = OperationProgress::new(started, hard_deadline);
+        slow.start_transfer(started, MIN_TRANSFER_WINDOW_BYTES * 2);
+        assert_eq!(
+            slow.record(first_sample, idle, true, MIN_TRANSFER_WINDOW_BYTES - 1),
+            None
+        );
+        assert_eq!(
+            slow.check(first_boundary, idle),
+            Some(OperationExpiry::Throughput)
+        );
+
+        let mut healthy = OperationProgress::new(started, hard_deadline);
+        healthy.start_transfer(started, MIN_TRANSFER_WINDOW_BYTES * 2);
+        assert_eq!(
+            healthy.record(first_sample, idle, true, MIN_TRANSFER_WINDOW_BYTES),
+            None
+        );
+        assert_eq!(healthy.check(first_boundary, idle), None);
+        assert_eq!(
+            healthy.record(
+                first_boundary + Duration::from_secs(10),
+                idle,
+                true,
+                MIN_TRANSFER_WINDOW_BYTES,
+            ),
+            None
+        );
+        assert!(healthy.transfer.is_none());
+
+        let mut short = OperationProgress::new(started, hard_deadline);
+        short.start_transfer(started, 1);
+        assert_eq!(
+            short.record(first_boundary - Duration::from_secs(1), idle, true, 1,),
+            None
+        );
+        assert_eq!(short.check(first_boundary, idle), None);
+    }
+
+    #[test]
+    fn resumed_transfer_continues_original_rate_window() {
+        let started = Instant::now();
+        let hard_deadline = started + MAX_OPERATION_LIFETIME;
+        let idle = Duration::from_secs(60 * 60);
+        let mut original = OperationProgress::new(started, hard_deadline);
+        original.start_transfer(started, MIN_TRANSFER_WINDOW_BYTES * 2);
+        let first_sample = started + TRANSFER_RATE_GRACE + Duration::from_secs(10);
+        assert_eq!(
+            original.record(first_sample, idle, true, MIN_TRANSFER_WINDOW_BYTES / 2,),
+            None
+        );
+        let paused_at = first_sample + Duration::from_secs(5);
+        let mut retained = original.transfer.take().unwrap();
+        retained.pause(paused_at);
+
+        let resumed_at = paused_at + Duration::from_secs(60 * 60);
+        let remaining = retained.remaining;
+        let mut resumed =
+            OperationProgress::with_retained(resumed_at, hard_deadline, Some(retained));
+        resumed.start_transfer(resumed_at, remaining);
+        let shifted_boundary =
+            started + TRANSFER_RATE_GRACE + TRANSFER_RATE_WINDOW + Duration::from_secs(60 * 60);
+        assert_eq!(
+            resumed.record(
+                shifted_boundary - Duration::from_secs(1),
+                idle,
+                true,
+                MIN_TRANSFER_WINDOW_BYTES / 2 - 1,
+            ),
+            None
+        );
+        assert_eq!(
+            resumed.check(shifted_boundary, idle),
+            Some(OperationExpiry::Throughput)
+        );
     }
 
     pub(crate) struct Pair {

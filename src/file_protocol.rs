@@ -495,6 +495,10 @@ impl Exchange {
     pub fn active(&self) -> bool {
         self.phase != Phase::Idle
     }
+    pub fn transfer_remaining(&self) -> Option<u64> {
+        matches!(self.phase, Phase::Upload | Phase::Download)
+            .then(|| self.length.saturating_sub(self.count))
+    }
     pub fn incoming(&mut self, m: &Message) -> Result<(), Failure> {
         if self.phase == Phase::Idle {
             let q = Request::parse(m)?;
