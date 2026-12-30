@@ -1,7 +1,8 @@
 //! File Channel lifecycle and bounded relay to an Account-owned filesystem worker.
 //! Payload grammar: file_protocol; operations: file_worker; CLI: file_client.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use quinn::{Connection, RecvStream, SendStream};
@@ -15,8 +16,120 @@ use crate::wire::{self, Code, DEFAULT_MESSAGE_LIMIT, Failure, Message, StreamErr
 pub const CAPABILITY: u64 = 1;
 pub const KIND: u64 = 2;
 pub const DEFAULT_SERVER_CAP: u32 = 8;
+pub const GLOBAL_WORKER_CAP: u32 = 32;
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const BULK_PRIORITY: i32 = -1;
+
+#[derive(Clone)]
+pub struct WorkerPool {
+    global: Arc<Semaphore>,
+    accounts: Arc<Mutex<HashMap<String, AccountSemaphores>>>,
+    per_account: usize,
+}
+
+struct AccountSemaphores {
+    workers: Weak<Semaphore>,
+    lookups: Weak<Semaphore>,
+}
+
+struct AccountQuota {
+    workers: Arc<Semaphore>,
+    lookups: Arc<Semaphore>,
+}
+
+struct WorkerSlots {
+    global: OwnedSemaphorePermit,
+    account: OwnedSemaphorePermit,
+}
+
+struct WorkerAdmission {
+    _lookup: OwnedSemaphorePermit,
+    _workers: Arc<Semaphore>,
+    slots: Option<WorkerSlots>,
+}
+
+impl WorkerAdmission {
+    fn complete(mut self) -> Option<WorkerSlots> {
+        self.slots.take()
+    }
+}
+
+impl WorkerPool {
+    pub fn new(max_per_account: u32) -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(GLOBAL_WORKER_CAP as usize)),
+            accounts: Default::default(),
+            // One global slot is always outside any single Account's quota.
+            per_account: max_per_account.min(GLOBAL_WORKER_CAP - 1) as usize,
+        }
+    }
+
+    pub(crate) fn global(&self) -> Arc<Semaphore> {
+        self.global.clone()
+    }
+
+    fn account(&self, account: &str) -> AccountQuota {
+        let mut accounts = self.accounts.lock().unwrap();
+        if let Some(entry) = accounts.get_mut(account)
+            && let Some(workers) = entry.workers.upgrade()
+        {
+            let lookups = entry.lookups.upgrade().unwrap_or_else(|| {
+                let lookups = Arc::new(Semaphore::new(self.per_account));
+                entry.lookups = Arc::downgrade(&lookups);
+                lookups
+            });
+            return AccountQuota { workers, lookups };
+        }
+        accounts.retain(|_, entry| {
+            entry.workers.strong_count() > 0 || entry.lookups.strong_count() > 0
+        });
+        let quota = AccountQuota {
+            workers: Arc::new(Semaphore::new(self.per_account)),
+            lookups: Arc::new(Semaphore::new(self.per_account)),
+        };
+        accounts.insert(
+            account.to_owned(),
+            AccountSemaphores {
+                workers: Arc::downgrade(&quota.workers),
+                lookups: Arc::downgrade(&quota.lookups),
+            },
+        );
+        quota
+    }
+
+    fn admit(&self, account: &str, resuming: bool) -> Option<WorkerAdmission> {
+        let quota = self.account(account);
+        let lookup = quota
+            .lookups
+            .clone()
+            .try_acquire_owned()
+            .ok()?;
+        let slots = if resuming {
+            // A parked worker already owns its Account and global slots.
+            None
+        } else {
+            let account_slot = quota
+                .workers
+                .clone()
+                .try_acquire_owned()
+                .ok()?;
+            let global = self
+                .global
+                .clone()
+                .try_acquire_owned()
+                .ok()?;
+            Some(WorkerSlots {
+                global,
+                account: account_slot,
+            })
+        };
+        Some(WorkerAdmission {
+            _lookup: lookup,
+            _workers: quota.workers,
+            slots,
+        })
+    }
+}
 
 pub fn parameters(max_channels: u64) -> Value {
     Value::Map(vec![
@@ -107,7 +220,7 @@ pub struct Service<'a> {
     pub account: &'a str,
     pub max_size: u64,
     pub timeout: Duration,
-    pub workers: Arc<Semaphore>,
+    pub workers: WorkerPool,
     pub resume: Arc<crate::file_resume::Store>,
 }
 
@@ -267,9 +380,17 @@ async fn worker_relay(
         return Ok(());
     };
     let operation = std::sync::Mutex::new(op);
-    let _worker_slot = match service.workers.try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
+    let resume_mode = request
+        .resume
+        .as_ref()
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_uint);
+    let retained = request.kind == 2 && resume_mode.is_some_and(|n| n <= 1);
+    let resuming = retained && resume_mode == Some(1);
+    let admission = match service.workers.admit(service.account, resuming) {
+        Some(admission) => admission,
+        None => {
             operation
                 .lock()
                 .unwrap()
@@ -279,15 +400,15 @@ async fn worker_relay(
         }
     };
     let account = service.account.to_owned();
-    // Keep admission charged even if an NSS lookup outlives cancellation.
+    // Keep this Account's admission charged even if an NSS lookup outlives cancellation.
     let lookup = tokio::task::spawn_blocking(move || {
-        (crate::process::Account::lookup(&account), _worker_slot)
+        (crate::process::Account::lookup(&account), admission)
     });
     let joined = tokio::select! {
         result=timeout(service.timeout,lookup)=>match result {Ok(r)=>r,Err(_)=>{operation.lock().unwrap().finish("timeout",Code::Timeout as u64);abort(&mut send,&mut recv,Code::Timeout);return Ok(());}},
         _=send.stopped()=>{operation.lock().unwrap().finish("cancelled",0);abort(&mut send,&mut recv,Code::NoError);return Ok(());},
     };
-    let (account, _worker_slot) = match joined {
+    let (account, admission) = match joined {
         Ok(result) => result,
         Err(_) => {
             operation
@@ -309,14 +430,7 @@ async fn worker_relay(
             return Ok(());
         }
     };
-    let retained = request.kind == 2
-        && request
-            .resume
-            .as_ref()
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .and_then(Value::as_uint)
-            .is_some_and(|n| n <= 1);
+    let worker_slots = admission.complete();
     let (lease, parked) = if retained {
         match service.resume.acquire(&account, &request) {
             Ok((l, w)) => (Some(l), w),
@@ -336,9 +450,17 @@ async fn worker_relay(
     };
     let lease = std::sync::Mutex::new(lease);
     let mut worker = if let Some(w) = parked {
-        drop(_worker_slot);
+        debug_assert!(worker_slots.is_none());
         w
     } else {
+        let Some(worker_slots) = worker_slots else {
+            operation
+                .lock()
+                .unwrap()
+                .finish("failed", Code::InternalError as u64);
+            abort(&mut send, &mut recv, Code::InternalError);
+            return Ok(());
+        };
         let mut child = match account.file_worker(peer_limit, service.max_size) {
             Ok(c) => c,
             Err(_) => {
@@ -355,7 +477,8 @@ async fn worker_relay(
             input: child.stdin.take(),
             output: child.stdout.take(),
             child: Some(child),
-            permit: Some(_worker_slot),
+            permit: Some(worker_slots.global),
+            account_permit: Some(worker_slots.account),
         }
     };
     let stdin = worker.input.as_mut().unwrap();
@@ -796,6 +919,42 @@ pub(crate) mod tests {
             entries.push((Value::Nint(0), Value::Null));
         }
         assert_eq!(selected(&vec![(CAPABILITY, extended)]), Some(2));
+    }
+
+    #[test]
+    fn account_worker_quota_spans_connections_and_reserves_global_capacity() {
+        let pool = WorkerPool::new(DEFAULT_SERVER_CAP);
+        let alice: Vec<_> = (0..DEFAULT_SERVER_CAP)
+            .map(|_| pool.admit("alice", false).unwrap().complete().unwrap())
+            .collect();
+        assert!(pool.admit("alice", false).is_none());
+        assert!(pool.admit("bob", false).is_some());
+        drop(alice);
+
+        let pool = WorkerPool::new(u32::MAX);
+        let alice: Vec<_> = (0..GLOBAL_WORKER_CAP - 1)
+            .map(|_| pool.admit("alice", false).unwrap().complete().unwrap())
+            .collect();
+        assert!(pool.admit("alice", false).is_none());
+        assert!(pool.admit("bob", false).is_some());
+        drop(alice);
+    }
+
+    #[test]
+    fn parked_worker_retains_account_quota() {
+        let pool = WorkerPool::new(1);
+        let slots = pool.admit("alice", false).unwrap().complete().unwrap();
+        let worker = crate::file_resume::Worker {
+            child: None,
+            input: None,
+            output: None,
+            permit: Some(slots.global),
+            account_permit: Some(slots.account),
+        };
+        assert!(pool.admit("alice", false).is_none());
+        assert!(pool.admit("bob", false).is_some());
+        drop(worker);
+        assert!(pool.admit("alice", false).is_some());
     }
 
     pub(crate) struct Pair {

@@ -12,15 +12,16 @@ pub struct Worker {
     pub input: Option<ChildStdin>,
     pub output: Option<ChildStdout>,
     pub permit: Option<OwnedSemaphorePermit>,
+    pub account_permit: Option<OwnedSemaphorePermit>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
         self.input.take();
         self.output.take();
         if let Some(mut child) = self.child.take() {
-            let permit = self.permit.take();
+            let permits = (self.permit.take(), self.account_permit.take());
             tokio::spawn(async move {
-                let _permit = permit;
+                let _permits = permits;
                 if tokio::time::timeout(Duration::from_secs(2), child.wait())
                     .await
                     .is_err()
@@ -220,6 +221,7 @@ mod tests {
             input: None,
             output: None,
             permit: None,
+            account_permit: None,
         });
         let (lease, worker) = store.acquire(&account, &resume).unwrap();
         assert!(worker.is_some());

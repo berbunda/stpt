@@ -143,7 +143,7 @@ async fn history_scenarios(h: Arc<crate::history::Service>, cli: Option<std::ffi
     let p = Peer::serve_accounts(&owner, &[foreign], |authorizer| Shared {
         forwarding: Default::default(),
         forward_budget: Default::default(),
-        file_workers: Arc::new(tokio::sync::Semaphore::new(32)),
+        file_workers: crate::files::WorkerPool::new(crate::files::DEFAULT_SERVER_CAP),
         file_resume: Default::default(),
         max_file_size: crate::file_protocol::DEFAULT_MAX_SIZE,
         file_timeout: Duration::from_secs(60),

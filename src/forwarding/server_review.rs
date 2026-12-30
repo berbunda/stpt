@@ -134,7 +134,7 @@ mod rg_review {
         Peer::serve(Deadlines::DEFAULT, &account, |authorizer| Shared {
             forwarding,
             forward_budget: Default::default(),
-            file_workers: Arc::new(tokio::sync::Semaphore::new(32)),
+            file_workers: crate::files::WorkerPool::new(0),
             file_resume: Default::default(),
             max_file_size: crate::file_protocol::DEFAULT_MAX_SIZE,
             file_timeout: Duration::from_secs(60),
