@@ -12,22 +12,33 @@ pub struct Worker {
     pub input: Option<ChildStdin>,
     pub output: Option<ChildStdout>,
     pub permit: Option<OwnedSemaphorePermit>,
+    pub account_permit: Option<OwnedSemaphorePermit>,
+    pub hard_deadline: tokio::time::Instant,
+    pub(crate) transfer: Option<crate::files::TransferWindow>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
         self.input.take();
         self.output.take();
         if let Some(mut child) = self.child.take() {
-            let permit = self.permit.take();
+            let permits = (self.permit.take(), self.account_permit.take());
+            let hard_deadline = self.hard_deadline;
             tokio::spawn(async move {
-                let _permit = permit;
-                if tokio::time::timeout(Duration::from_secs(2), child.wait())
+                let _permits = permits;
+                let cleanup_deadline =
+                    hard_deadline.min(tokio::time::Instant::now() + Duration::from_secs(2));
+                if tokio::time::timeout_at(cleanup_deadline, child.wait())
                     .await
                     .is_err()
                 {
                     tracing::warn!("file worker cleanup stalled");
                     let _ = child.start_kill();
-                    let _ = child.wait().await;
+                    if tokio::time::timeout(Duration::from_secs(2), child.wait())
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("file worker reap stalled after kill");
+                    }
                 }
             });
         }
@@ -47,9 +58,30 @@ impl Store {
         self.0.lock().unwrap().clear();
     }
     pub fn expire(&self) {
+        let now = tokio::time::Instant::now();
         self.0.lock().unwrap().retain(|_, r| {
-            r.worker.is_none() || r.interrupted.elapsed() < Duration::from_secs(3600)
+            r.worker.as_ref().is_none_or(|worker| {
+                now < worker.hard_deadline && r.interrupted.elapsed() < Duration::from_secs(3600)
+            })
         });
+    }
+    pub fn hard_deadline(&self, q: &Request) -> Option<tokio::time::Instant> {
+        let crate::cbor::Value::Bytes(token) = q
+            .resume
+            .as_ref()
+            .and_then(crate::cbor::Value::as_array)?
+            .get(1)?
+        else {
+            return None;
+        };
+        self.0
+            .lock()
+            .unwrap()
+            .values()
+            .find(|record| record.token.as_ref() == Some(token))?
+            .worker
+            .as_ref()
+            .map(|worker| worker.hard_deadline)
     }
     pub fn acquire(
         self: &Arc<Self>,
@@ -220,7 +252,11 @@ mod tests {
             input: None,
             output: None,
             permit: None,
+            account_permit: None,
+            hard_deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+            transfer: None,
         });
+        assert!(store.hard_deadline(&resume).is_some());
         let (lease, worker) = store.acquire(&account, &resume).unwrap();
         assert!(worker.is_some());
         assert!(matches!(

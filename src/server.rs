@@ -71,7 +71,7 @@ impl Default for Deadlines {
 pub struct Shared {
     pub forwarding: crate::forwarding::Config,
     pub forward_budget: Arc<crate::forwarding::runtime::Global>,
-    pub file_workers: Arc<tokio::sync::Semaphore>,
+    pub file_workers: crate::files::WorkerPool,
     pub file_resume: Arc<crate::file_resume::Store>,
     pub max_file_size: u64,
     pub file_timeout: Duration,
@@ -181,7 +181,11 @@ pub fn run(
         let shared = Arc::new(Shared {
             forwarding: config.forwarding.clone(),
             forward_budget: Default::default(),
-            file_workers: Arc::new(tokio::sync::Semaphore::new(32)),
+            file_workers: crate::files::WorkerPool::new(
+                config
+                    .max_file_channels
+                    .unwrap_or(crate::files::DEFAULT_SERVER_CAP),
+            ),
             file_resume: Default::default(),
             max_file_size: config
                 .max_file_size
@@ -246,7 +250,10 @@ pub fn run(
         }
         if timeout(
             Duration::from_secs(3),
-            shared.file_workers.clone().acquire_many_owned(32),
+            shared
+                .file_workers
+                .global()
+                .acquire_many_owned(crate::files::GLOBAL_WORKER_CAP),
         )
         .await
         .is_err()
@@ -810,7 +817,7 @@ struct ChannelContext {
     #[cfg(target_os = "linux")]
     mount: bool,
     reverse: Option<std::sync::Arc<tokio::sync::Semaphore>>,
-    file_workers: Arc<tokio::sync::Semaphore>,
+    file_workers: crate::files::WorkerPool,
     file_resume: Arc<crate::file_resume::Store>,
     max_file_size: u64,
     file_timeout: Duration,
@@ -1151,7 +1158,7 @@ mod tests {
             Self::serve_accounts(account, others, |authorizer| Shared {
                 forwarding: Default::default(),
                 forward_budget: Default::default(),
-                file_workers: Arc::new(tokio::sync::Semaphore::new(32)),
+                file_workers: crate::files::WorkerPool::new(crate::files::DEFAULT_SERVER_CAP),
                 file_resume: Default::default(),
                 max_file_size: crate::file_protocol::DEFAULT_MAX_SIZE,
                 file_timeout: Duration::from_secs(60),
@@ -1169,7 +1176,7 @@ mod tests {
             Self::serve(Deadlines::DEFAULT, account, |authorizer| Shared {
                 forwarding: Default::default(),
                 forward_budget: Default::default(),
-                file_workers: Arc::new(tokio::sync::Semaphore::new(32)),
+                file_workers: crate::files::WorkerPool::new(crate::files::DEFAULT_SERVER_CAP),
                 file_resume: Default::default(),
                 max_file_size: crate::file_protocol::DEFAULT_MAX_SIZE,
                 file_timeout: Duration::from_secs(60),
