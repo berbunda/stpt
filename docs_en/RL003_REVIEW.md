@@ -2,7 +2,7 @@
 
 2026-12-19 · STPT 0.7.33-11 through 0.7.33-18 · Windows 11, Debian 12 (offline Docker) and Debian 13.8, amd64
 
-The [PL007 finding](https://github.com/berbunda/stpt-protocol/blob/main/docs_en/PL007_REVIEW.md) concerned unbounded dispatch. [Admission](../src/preauth.rs) now precedes task creation in both modes. IP quotas include shared NAT clients. They bound simultaneous work and provide no rate guarantee or reserved capacity when the listener is full. Keep upstream rate limits.
+The [PL007 finding](https://github.com/berbunda/stpt-protocol/blob/main/docs_en/PL007_REVIEW.md) concerned unbounded dispatch. [Admission](../src/preauth.rs) precedes task creation in both modes and retains a hard 64-permit ceiling. IPv4 addresses (including mapped forms) and native IPv6 /64 prefixes share eight-per-group and eight-per-second budgets. Handshake, HELLO and authentication use separate partitions; the final eight places in each partition and in the global pool are available only to source groups not already represented there. Fixed stage deadlines shorten at half and three-quarter occupancy without extending the absolute 60-second permit lifetime. Upstream rate limits remain useful as defense in depth.
 
 ## A3 candidate 0.7.33-18
 
