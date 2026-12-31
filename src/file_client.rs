@@ -1,6 +1,7 @@
 //! Explicit Client file operations; peer names are only displayed, never local paths.
 use crate::cbor::Value;
 use crate::cli::{FsAction, Remote};
+use crate::display::escape_text;
 use crate::file_checkpoint::Checkpoint;
 use crate::file_protocol::{self as p, Status};
 use crate::files::Channel;
@@ -551,20 +552,6 @@ fn escape(bytes: &[u8]) -> String {
         .flat_map(|b| std::ascii::escape_default(*b))
         .map(char::from)
         .collect()
-}
-fn escape_text(text: &str) -> String {
-    let mut output = String::new();
-    for c in text.chars() {
-        if c.is_control()
-            || c == '\\'
-            || matches!(c,'\u{61c}'|'\u{200e}'|'\u{200f}'|'\u{2028}'|'\u{2029}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
-        {
-            output.extend(c.escape_default());
-        } else {
-            output.push(c);
-        }
-    }
-    output
 }
 fn metadata_columns(m: &p::Metadata, enabled: bool) -> String {
     if !enabled {

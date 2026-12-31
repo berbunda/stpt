@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::client::Connection;
+use crate::display::escape_text;
 use crate::error::Error;
 use crate::listing::{self, EXITED, Listed, RUNNING};
 use crate::terminal::{self, Exit};
@@ -140,11 +141,17 @@ fn table(sessions: &[Listed], now: u64) -> String {
             id.truncate(SHORT_ID);
             [
                 id,
-                s.name.clone().unwrap_or_else(|| "-".into()),
+                s.name
+                    .as_deref()
+                    .map(escape_text)
+                    .unwrap_or_else(|| "-".into()),
                 state(s),
                 age(now.saturating_sub(s.created)),
                 attachments(s),
-                s.command.clone().unwrap_or_else(|| "(login shell)".into()),
+                s.command
+                    .as_deref()
+                    .map(escape_text)
+                    .unwrap_or_else(|| "(login shell)".into()),
             ]
         })
         .collect();
@@ -271,6 +278,26 @@ mod tests {
              120000000000  build  exited 2  2h   -         make -j4\n"
         );
         assert_eq!(table(&[], 0), "ID  NAME  STATE  AGE  ATTACHED  COMMAND\n");
+    }
+
+    #[test]
+    fn table_escapes_untrusted_text_before_layout() {
+        let mut hostile = session(0xab, Some("ops\n\u{202e}"));
+        hostile.command =
+            Some("echo 東京\n\r\u{1b}]52;c;Y2xpcA==\u{7}\\\u{85}\u{2028}\u{202e}".into());
+
+        let text = table(&[hostile], 1000);
+        let mut lines = text.lines();
+        let header = lines.next().unwrap();
+        let row = lines.next().unwrap();
+        assert!(lines.next().is_none());
+        assert_eq!(text.matches('\n').count(), 2);
+        assert_eq!(header.find("STATE"), row.find("running"));
+        assert!(row.contains("ops\\n\\u{202e}"));
+        assert!(row.contains(r"echo 東京\n\r\u{1b}]52;c;Y2xpcA==\u{7}\\\u{85}\u{2028}\u{202e}"));
+        for control in ['\r', '\u{1b}', '\u{7}', '\u{85}', '\u{2028}', '\u{202e}'] {
+            assert!(!text.contains(control));
+        }
     }
 
     #[test]

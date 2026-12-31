@@ -18,6 +18,7 @@ mod console;
 mod control;
 mod cover;
 mod destination;
+mod display;
 mod error;
 
 mod file_checkpoint;
