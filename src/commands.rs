@@ -9,10 +9,26 @@ use crate::client::Connection;
 use crate::error::Error;
 use crate::listing::{self, EXITED, Listed, RUNNING};
 use crate::terminal::{self, Exit};
-use crate::wire::Code;
+use crate::wire::{Code, Failure};
 
 /// Characters of the Session ID shown in the list; a unique prefix names a Session.
 const SHORT_ID: usize = 12;
+
+/// More than the Server's 64 Sessions per Account, while bounding an untrusted
+/// aggregate assembled across response pages.
+const MAX_SESSION_LIST: usize = 256;
+
+fn extend_session_list(sessions: &mut Vec<Listed>, page: Vec<Listed>) -> Result<(), Failure> {
+    if sessions
+        .len()
+        .checked_add(page.len())
+        .is_none_or(|total| total > MAX_SESSION_LIST)
+    {
+        return Err(Failure::violation("Session list too large"));
+    }
+    sessions.extend(page);
+    Ok(())
+}
 
 /// All Sessions of the Account, page by page (§15.10).
 pub async fn list_all(connection: &mut Connection) -> Result<Vec<Listed>, Error> {
@@ -25,13 +41,14 @@ pub async fn list_all(connection: &mut Connection) -> Result<Vec<Listed>, Error>
         if let Some(code) = connection.failed_result(&result).await? {
             return Err(Error::Request("sessions", code));
         }
-        let (page, more) = match listing::list_of(&result) {
+        let (page, more) = match listing::list_of(&result, after) {
             Ok(page) => page,
             Err(failure) => return Err(connection.failed(failure.into()).await),
         };
-        let progress = !page.is_empty();
-        sessions.extend(page);
-        if !more || !progress {
+        if let Err(failure) = extend_session_list(&mut sessions, page) {
+            return Err(connection.failed(failure.into()).await);
+        }
+        if !more {
             return Ok(sessions);
         }
     }
@@ -228,6 +245,15 @@ mod tests {
             Err(Error::NoSuchSession(_))
         ));
         assert!(matches!(find(all, "x"), Err(Error::NoSuchSession(_))));
+    }
+
+    #[test]
+    fn session_list_has_an_aggregate_limit() {
+        let mut sessions = vec![session(1, None); MAX_SESSION_LIST - 1];
+        assert!(extend_session_list(&mut sessions, vec![session(2, None)]).is_ok());
+        assert_eq!(sessions.len(), MAX_SESSION_LIST);
+        assert!(extend_session_list(&mut sessions, vec![session(2, None)]).is_err());
+        assert_eq!(sessions.len(), MAX_SESSION_LIST);
     }
 
     #[test]

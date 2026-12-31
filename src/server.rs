@@ -2863,7 +2863,7 @@ mod tests {
                 let request = listing::list_request(id as u64, only, after);
                 let result = ask(&mut a, &request).await;
                 assert_eq!(code_of(&result), Code::NoError);
-                let (entries, more) = listing::list_of(&result).unwrap();
+                let (entries, more) = listing::list_of(&result, after).unwrap();
                 assert!(!more);
                 assert_eq!(entries.iter().map(|e| e.id).collect::<Vec<_>>(), expected);
             }
@@ -2886,7 +2886,7 @@ mod tests {
 
             let result = ask(&mut a, &listing::list_request(1, None, None)).await;
             assert_eq!(code_of(&result), Code::NoError);
-            let (sessions, more) = listing::list_of(&result).unwrap();
+            let (sessions, more) = listing::list_of(&result, None).unwrap();
             assert!(!more);
             let [session] = sessions.as_slice() else {
                 panic!("{sessions:?}")
@@ -2928,7 +2928,7 @@ mod tests {
             };
             assert_eq!(output(&mut recv_a).await.2, hangup);
             let result = ask(&mut a, &listing::list_request(5, None, None)).await;
-            assert!(listing::list_of(&result).unwrap().0.is_empty());
+            assert!(listing::list_of(&result, None).unwrap().0.is_empty());
             let again = listing::terminate_request(6, created.session, false);
             assert_eq!(code_of(&ask(&mut a, &again).await), Code::SessionNotFound);
             let only = listing::list_request(7, Some(created.session), None);
@@ -3170,7 +3170,7 @@ mod tests {
             read_until(&mut recv, "moved").await;
 
             let result = ask(&mut a, &listing::list_request(1, None, None)).await;
-            let (sessions, _) = listing::list_of(&result).unwrap();
+            let (sessions, _) = listing::list_of(&result, None).unwrap();
             assert_eq!(sessions[0].id, created.session);
             let attachments = &sessions[0].attachments;
             assert_eq!(attachments.len(), 1);
@@ -3194,7 +3194,7 @@ mod tests {
             // More than a tick of the reaper.
             tokio::time::sleep(Duration::from_millis(1500)).await;
             let result = ask(&mut a, &listing::list_request(1, None, None)).await;
-            let (sessions, _) = listing::list_of(&result).unwrap();
+            let (sessions, _) = listing::list_of(&result, None).unwrap();
             assert!(sessions.iter().any(|s| s.id == created.session));
             let (_send, mut recv) = a.attach(attach_to(created.session)).await;
             attached(&mut recv).await;

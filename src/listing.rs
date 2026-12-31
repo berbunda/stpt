@@ -270,8 +270,12 @@ pub fn list_result(request: u64, sessions: Vec<Value>, more: bool) -> Message {
     Message::new(REQUEST_RESULT, body)
 }
 
-/// The Sessions of a successful SESSION_LIST result and whether more follow.
-pub fn list_of(result: &Message) -> Result<(Vec<Listed>, bool), Failure> {
+/// The Sessions after `after` in a successful SESSION_LIST result and whether more
+/// follow.
+pub fn list_of(
+    result: &Message,
+    after: Option<SessionId>,
+) -> Result<(Vec<Listed>, bool), Failure> {
     let invalid = || Failure::violation("invalid Session list");
     let sessions = result
         .field(2)
@@ -282,11 +286,20 @@ pub fn list_of(result: &Message) -> Result<(Vec<Listed>, bool), Failure> {
         Some(Value::Bool(more)) => *more,
         Some(_) => return Err(invalid()),
     };
-    let sessions = sessions
-        .iter()
-        .map(Listed::from_value)
-        .collect::<Result<_, _>>()?;
-    Ok((sessions, more))
+    if more && sessions.is_empty() {
+        return Err(invalid());
+    }
+    let mut previous = after;
+    let mut decoded = Vec::with_capacity(sessions.len());
+    for value in sessions {
+        let session = Listed::from_value(value)?;
+        if previous.is_some_and(|id| session.id <= id) {
+            return Err(invalid());
+        }
+        previous = Some(session.id);
+        decoded.push(session);
+    }
+    Ok((decoded, more))
 }
 
 #[cfg(test)]
@@ -333,7 +346,36 @@ mod tests {
         let entry = listed();
         let result = list_result(5, vec![entry.to_value()], true);
         let decoded = Message::decode(&result.encode()).unwrap();
-        assert_eq!(list_of(&decoded).unwrap(), (vec![entry], true));
+        assert_eq!(list_of(&decoded, None).unwrap(), (vec![entry], true));
+    }
+
+    #[test]
+    fn session_list_requires_forward_progress() {
+        let page = |ids: &[u8], more, after| {
+            let entries = ids
+                .iter()
+                .map(|id| {
+                    let mut entry = listed();
+                    entry.id = SessionId([*id; 16]);
+                    entry.to_value()
+                })
+                .collect();
+            list_of(&list_result(1, entries, more), after)
+        };
+        assert!(page(&[], true, None).is_err());
+        assert!(page(&[2, 2], false, None).is_err());
+        assert!(page(&[3, 2], false, None).is_err());
+        assert!(page(&[2], true, Some(SessionId([2; 16]))).is_err());
+
+        let (sessions, more) = page(&[2, 3], true, Some(SessionId([1; 16]))).unwrap();
+        assert_eq!(
+            sessions
+                .iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>(),
+            [SessionId([2; 16]), SessionId([3; 16])]
+        );
+        assert!(more);
     }
 
     #[test]

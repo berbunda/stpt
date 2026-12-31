@@ -305,7 +305,7 @@ mod tests {
             assert_eq!(decoded.kind, crate::wire::REQUEST_RESULT);
             assert_eq!(control::request_id(&decoded), Ok(id));
             assert_eq!(decoded.field(1), Some(&Value::Uint(0)));
-            listing::list_of(&decoded).unwrap()
+            listing::list_of(&decoded, cursor).unwrap()
         };
         let limit = result_size(&sessions[..2], true);
         assert!(result_size(&sessions, false) > limit);

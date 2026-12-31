@@ -525,7 +525,10 @@ fn rl007_history_result_scope() {
 fn request_result_payload_depends_on_pending_request() {
     use Value::{Array, Bool, Text, Uint};
     let mut result = crate::listing::list_result(7, vec![], false);
-    assert_eq!(crate::listing::list_of(&result).unwrap(), (vec![], false));
+    assert_eq!(
+        crate::listing::list_of(&result, None).unwrap(),
+        (vec![], false)
+    );
     assert_eq!(
         crate::history::decode(&result, 0).unwrap_err().code,
         Code::ProtocolViolation
@@ -549,7 +552,7 @@ fn request_result_payload_depends_on_pending_request() {
         (vec![(1, "line")], false)
     );
     assert_eq!(
-        crate::listing::list_of(&history).unwrap_err().code,
+        crate::listing::list_of(&history, None).unwrap_err().code,
         Code::ProtocolViolation
     );
 }
